@@ -5,7 +5,7 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/ttlab}
 [ $# -gt 0 ] && shift
-[ $# -eq 0 ] && set -- --opt 3
+[ $# -eq 0 ] && set -- --opt 3 --lto thin
 blood build "$@" -o "$out" "$here"
 [ "$(uname)" = Darwin ] || exit 0
 python3 -I "$here/stack.py" "$out" 0x40000000
