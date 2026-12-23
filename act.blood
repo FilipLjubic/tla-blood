@@ -1165,7 +1165,9 @@ pub fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
     if sh.leaf {
         let y = if x & 7 == T_OBJ { cx.v.canon(x)? } else { x }
         if y & 7 > T_OBJ { return err("A variable is assigned something that is not a value")? }
+        let known = cx.fresh
         let c = cx.code(sh.slot, y)
+        if cx.fresh != known && cx.v.endless(y) { return err("A state holds ${cx.v.show(y)}, whose elements cannot be listed")? }
         cx.put(sh.slot, 0, c)
         return
     }

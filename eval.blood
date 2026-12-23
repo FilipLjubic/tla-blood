@@ -166,7 +166,7 @@ priv fn Cx.evali_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
         if v & 7 != T_NONE { v } else { cx.slot_slow(fp + y.a.to_u64(), v) }
     } else if y.op == .Field {
         let ya = cx.ir[y.a.to_u64()]
-        if ya.op == .Var || ya.op == .VarP {
+        if (ya.op == .Var && (ya.b == 0 || !cx.primed)) || ya.op == .VarP {
             let next = ya.op == .VarP || cx.primed
             if !cx.init && !(next && !cx.given) && !cx.blind {
                 cx.field_var_r(ya.a.to_u64(), y.b, next)
@@ -1534,7 +1534,10 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             let v = cx.st[fp + x.a.to_u64()]
             if v & 7 != T_NONE { v } else { cx.slot_slow(fp + x.a.to_u64(), v) }
         }
-        .Var => cx.var_value_r(x.a.to_u64(), cx.primed)
+        .Var => if x.b != 0 && cx.primed && cx.sink == SINK_ANY {
+            // The variable of an instance, which ENABLED chooses on its own.
+            cx.var_value_r(cx.vars.len() + (x.b - 1).to_u64(), true)
+        } else { cx.var_value_r(x.a.to_u64(), cx.primed) }
         .VarP => cx.var_value_r(x.a.to_u64(), true)
         .And => {
             if x.lvl > 0 && !cx.init { return cx.junction(x, fp, 0) }
@@ -1642,7 +1645,7 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
         }
         .Field => {
             let ya = cx.ir[x.a.to_u64()]
-            if ya.op == .Var || ya.op == .VarP {
+            if (ya.op == .Var && (ya.b == 0 || !cx.primed)) || ya.op == .VarP {
                 let next = ya.op == .VarP || cx.primed
                 if !cx.init && !(next && !cx.given) && !cx.blind {
                     return cx.field_var_r(ya.a.to_u64(), x.b, next)
@@ -2524,12 +2527,15 @@ priv fn Cx.entry_made(mut cx: Cx, n: u32, fp: u64, i: u32, key: u64) -> u64 fail
     while y.op == .Except {
         let at = y.b.to_u64()
         for _ in 0..y.c {
+            // The new values are worked out at once, only the function is not.
+            if cx.xs[at] != 1 || cx.xs[at + 1] != NONE { return UNDEF }
+            let _ = cx.evalf(cx.xs[at + 2], g)?
             if set == NONE && cx.same(cx.evalc(cx.xs[at + 3], g)?, k)? {
-                if y.c != 1 || cx.xs[at] != 1 || cx.xs[at + 1] != NONE { return UNDEF }
+                if y.c != 1 { return UNDEF }
                 set = cx.xs[at + 2]
                 h = g
             }
-            at += 3 + cx.xs[at].to_u64()
+            at += 4
         }
         let (made, at_made) = cx.maker(y.a, g)?
         g = at_made
@@ -3303,7 +3309,7 @@ priv fn Cx.unlisted(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
             if s is .Err(e) { if !cx.unlisted(part, g)? { fail e }; open = true }
         }
         open
-    } else { false }
+    } else if y.op == .Subset { cx.unlisted(y.a, g)? } else { false }
     cx.sp = sp
     r
 }

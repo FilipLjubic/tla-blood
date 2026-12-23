@@ -533,7 +533,8 @@ priv fn Cx.config_bind(mut cx: Cx, name: u32, module: str, allow_unqual: bool) -
         let q = cx.cfg.consts[i].module
         if q != NONE && cx.v.names.text(q) == module {
             pick = i
-            break
+            // A replacement goes before a value.
+            if cx.cfg.consts[i].alias != NONE { break }
         }
         if q == NONE && allow_unqual && pick == NONE.to_u64() { pick = i }
     }
@@ -1874,8 +1875,8 @@ priv fn Cx.apply_bind(mut cx: Cx, b: Bind, name: u32, args: Vec<Arg>, n: u32) ->
     } else {
         cx.detach(cx.apply_syntax(b.a, b.b, b.c, args, n)?)
     }
-    if owner != NONE { return cx.stand_in(owner, name, res) }
     let x = cx.ir[res.to_u64()]
+    if owner != NONE { return cx.stand_in(owner, name, res) }
     let here = cx.ctxs[cx.cur.to_u64()]
     if args.len() == 0 && x.op != .Var && x.lvl > 0 && !cx.insts[here.inst.to_u64()].root {
         for v in cx.ast.modules[here.module.to_u64()].variables {
@@ -1892,7 +1893,9 @@ priv fn Cx.stand_in(mut cx: Cx, owner: u32, name: u32, node: u32) -> u32 {
         cx.vvar_ids.insert(key, cx.vvars_n.to_u32())
         cx.vvars_n += 1
     }
-    cx.vvar_of.insert(node, cx.vvar_ids.get_cloned(key) ?? 0)
+    let id = cx.vvar_ids.get_cloned(key) ?? 0
+    cx.vvar_of.insert(node, id)
+    if cx.ir[node.to_u64()].op == .Var { cx.ir[node.to_u64()].b = id + 1 }
     cx.stands.insert(node, key)
     node
 }
@@ -2609,8 +2612,8 @@ priv fn Cx.lower_bang(mut cx: Cx, n: u32, args: Vec<Arg>, s: u32) -> u32 fails {
         let mp = cx.ast.defs[cx.minsts[m.to_u64()].def.to_u64()].params.len()
         let iargs: Vec<Arg> = []
         if p.k == .Call {
-            iargs = cx.arg_list(p.b, p.c, scope)
-            if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+            iargs = cx.arg_list(p.b, p.c, s)
+            for k in 0..iargs.len() { iargs[k].ctx = old }
         } else if mp > 0 && apos + mp <= args.len() {
             for k in 0..mp { iargs.push(args[apos + k]) }
             apos += mp

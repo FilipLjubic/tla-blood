@@ -3387,6 +3387,14 @@ pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
     let lets: Vec<u32> = []
     let (fair, props) = cx.temporal(r.safety.watched, mut pool, mut lets)?
     if props.len() > 0 { let _ = normalize_temporal(mut pool, fair, props)? }
+    // The formulas of the properties are tried on initial states, those of fairness with the steps.
+    let (wf, raw) = (std.mem.replace(mut cx.plan.fair, []), std.mem.replace(mut cx.plan.fair_raw, []))
+    pool = TPool.new()
+    lets.clear()
+    let again = try cx.temporal(r.safety.watched, mut pool, mut lets)
+    cx.plan.fair = move wf
+    cx.plan.fair_raw = move raw
+    if again is .Err(e) { fail Stop { rc: e.rc, msg: e.msg.clone() } }
     let state_atoms: Vec<u32> = []
     let all = false
     for i in 0..pool.atoms.len() {

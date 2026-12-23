@@ -1076,6 +1076,16 @@ pub fn Vals.canon(mut v: Vals, x: u64) -> u64 fails { Stop } {
     v.explicit(x)?
 }
 
+/// Whether a value in canonical form holds a set that is only described: endless, or too big to list.
+pub fn Vals.endless(v: Vals, x: u64) -> bool {
+    if x & 7 != T_OBJ { return false }
+    let o = v.objs[x >> 3]
+    if o.kind >= O_SUBSET { return true }
+    if o.kind == O_RANGE { return false }
+    for i in 0..o.words.to_u64() { if v.endless(v.data[o.at + i]) { return true } }
+    false
+}
+
 /// The explicit set `x` stands for; fails when it has no finite list of elements.
 @overflow(wrap)
 pub fn Vals.explicit(mut v: Vals, x: u64) -> u64 fails { Stop } {

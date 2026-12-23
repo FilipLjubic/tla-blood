@@ -743,18 +743,30 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         .BagOfAll => {
             let t = cx.eval(cx.xs[at], fp)?
             let b = cx.fcn_arg(cx.xs[at + 1], fp)?
-            let r = cx.v.empty_seq
             let o = cx.v.obj(b)
+            let keys: Vec<u64> = []
+            let counts: Vec<u64> = []
             for i in 0..o.n.to_u64() {
                 let y = cx.apply_op(t, [cx.v.key_at(o, i)])?
                 let k = cx.canon(y)?
-                let base = cx.v.tmp.len()
-                cx.v.tmp.push(k)
-                cx.v.tmp.push(cx.v.val_at(o, i))
-                let one = cx.v.mk_fcn(base)
-                r = cx.bag_merge(r, one, 1)?
+                let count = cx.v.val_at(o, i)
+                let at: u64 = 0
+                while at < keys.len() && !cx.same(keys[at], k)? { at += 1 }
+                if at == keys.len() {
+                    keys.push(k)
+                    counts.push(count)
+                } else {
+                    // Only counts that are added up have to be numbers.
+                    if counts[at] & 7 != T_INT || count & 7 != T_INT { return err("Attempted to add the counts ${cx.show(counts[at])} and ${cx.show(count)} of a bag")? }
+                    let sum = int_of(counts[at]) + int_of(count)
+                    if sum > 2_147_483_647 { return err("Overflow when computing a sum")? }
+                    counts[at] = vint(sum)
+                }
             }
-            r
+            let base = cx.v.tmp.len()
+            for k in keys { cx.v.tmp.push(k) }
+            for c in counts { cx.v.tmp.push(c) }
+            cx.v.mk_fcn_unsorted(base)?
         }
         .BagCardinality => {
             let b = cx.fcn_arg(cx.xs[at], fp)?
