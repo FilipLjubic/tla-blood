@@ -293,7 +293,7 @@ priv fn Cx.restore(mut cx: Cx, s: Saved) {
 pub fn Cx.node(mut cx: Cx, op: I, a: u32, b: u32, c: u32, lvl: u8, fl: u8, low: u32) -> u32 {
     let at = cx.ir.len().to_u32()
     let fold = lvl == 0 && low > cx.depth && fl & (FL_REC | FL_IMPURE | FL_PRIME | FL_RAND) == 0
-    cx.ir.push(Ir { op, lvl, fl: if fold { fl | FL_FOLD } else { fl & 62 }, a, b, c })
+    cx.ir.push(Ir { op, lvl, fl: if fold { fl | FL_FOLD } else { fl & 254 }, a, b, c })
     cx.low.push(low)
     at
 }
@@ -309,13 +309,23 @@ priv fn Cx.done(mut cx: Cx, op: I, a: u32, b: u32, c: u32, base: u64, lvl0: u8, 
         let k = cx.kids[i].to_u64()
         let n = cx.ir[k]
         if n.lvl > lvl { lvl = n.lvl }
-        fl = fl | (n.fl & 62)
+        fl = fl | (n.fl & 254)
         if cx.low[k] < low { low = cx.low[k] }
     }
+    if op == .Choose || op == .Case || ((op == .Div || op == .Mod) && !cx.nonzero(b)) { fl = fl | FL_RISKY }
+    if op == .Field { fl = fl | FL_FIELD }
     let at = cx.node(op, a, b, c, lvl, fl, low)
     if cx.ir[at.to_u64()].fl & FL_FOLD == 0 { for i in base..cx.kids.len() { cx.wrap(cx.kids[i]) } }
     cx.kids.truncate(base)
     at
+}
+
+/// Whether `n` holds something that is made to fail for some arguments.
+pub fn Cx.risky(cx: Cx, n: u32) -> bool { cx.ir[n.to_u64()].fl & (FL_RISKY | FL_REC) != 0 }
+
+priv fn Cx.nonzero(cx: Cx, n: u32) -> bool {
+    let x = cx.ir[n.to_u64()]
+    x.op == .Const && cx.consts[x.a.to_u64()] != vint(0)
 }
 
 /// Turns a closed constant node into one that is evaluated once. In an action it still counts as the
@@ -1864,7 +1874,15 @@ priv fn Cx.apply_bind(mut cx: Cx, b: Bind, name: u32, args: Vec<Arg>, n: u32) ->
     } else {
         cx.detach(cx.apply_syntax(b.a, b.b, b.c, args, n)?)
     }
-    if owner == NONE { res } else { cx.stand_in(owner, name, res) }
+    if owner != NONE { return cx.stand_in(owner, name, res) }
+    let x = cx.ir[res.to_u64()]
+    let here = cx.ctxs[cx.cur.to_u64()]
+    if args.len() == 0 && x.op != .Var && x.lvl > 0 && !cx.insts[here.inst.to_u64()].root {
+        for v in cx.ast.modules[here.module.to_u64()].variables {
+            if v == name { cx.stands.insert(res, (cx.cur.to_u64() << 32) | name.to_u64()) }
+        }
+    }
+    res
 }
 
 /// Notes that `node` stands for variable `name` of the instance with context `owner`.
@@ -1875,6 +1893,7 @@ priv fn Cx.stand_in(mut cx: Cx, owner: u32, name: u32, node: u32) -> u32 {
         cx.vvars_n += 1
     }
     cx.vvar_of.insert(node, cx.vvar_ids.get_cloned(key) ?? 0)
+    cx.stands.insert(node, key)
     node
 }
 
@@ -1897,6 +1916,7 @@ priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
         if k.op != .Const || cx.consts[k.a.to_u64()] & 7 == T_STR { cx.can_halt = true }
     }
     let rand = f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
+    let risky = f == .Head || f == .Tail || f == .SubSeq || f == .Assert || f == .AssertError || f == .TLCGet || f == .BagPlus || f == .BagMinus || f == .BagUnion || f == .BagSubEq || f == .SubBag || f == .JsonDeserialize || f == .NdJsonDeserialize
     if f == .Nat { return cx.konst(cx.v.mk(O_NAT, cx.v.tmp.len())) }
     if f == .Int { return cx.konst(cx.v.mk(O_INT, cx.v.tmp.len())) }
     if f == .Real { return cx.konst(cx.v.mk(O_REAL, cx.v.tmp.len())) }
@@ -1908,7 +1928,7 @@ priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
     for x in nodes { cx.kids.push(x) }
     let at = cx.xlist(nodes)
     cx.fns.push(f)
-    cx.done(.B, cx.fns.len().to_u32() - 1, at, nodes.len().to_u32(), base, 0, if impure { FL_IMPURE } else if rand { FL_RAND } else { 0 })
+    cx.done(.B, cx.fns.len().to_u32() - 1, at, nodes.len().to_u32(), base, 0, if risky { FL_RISKY } else { 0 } | if impure { FL_IMPURE } else if rand { FL_RAND } else { 0 })
 }
 
 /// Operators that are part of the language.
@@ -2135,7 +2155,7 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
     cx.ops[o.to_u64()].body = body
     cx.ops[o.to_u64()].nslots = cx.nslots
     cx.ops[o.to_u64()].lvl = b.lvl
-    cx.ops[o.to_u64()].fl = (b.fl & (FL_IMPURE | FL_PRIME | FL_RAND)) | rec
+    cx.ops[o.to_u64()].fl = (b.fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD)) | rec
     // Locals of the defining frame stay free in the operator.
     cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
     let is_inline_rec = op.def != NONE && cx.ast.defs[op.def.to_u64()].recursive && op.ctx != NONE && cx.insts[cx.ctxs[op.ctx.to_u64()].inst.to_u64()].inline
@@ -2221,7 +2241,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
         cx.kids.push(set)
         let link = if op0.frame == 0 && op0.scope == NONE { 0 } else { cx.flevel - op0.frame + 1 }
         cx.low0 = done.low
-        return cx.done(.FcnOp, o, set, link, base, done.lvl, done.fl & 30)
+        return cx.done(.FcnOp, o, set, link, base, done.lvl, done.fl & 222)
     }
     if args.len().to_u32() != nparams {
         let what = if op0.def != NONE { cx.name(cx.ast.defs[op0.def.to_u64()].name) } else { "operator" }
@@ -2261,7 +2281,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     let base = cx.kids.len()
     for k in kids { cx.kids.push(k) }
     let at = cx.xlist(list)
-    let fl: u8 = if op.state == 1 { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) | if op.memo { 0 } else { op.fl & FL_REC } }
+    let fl: u8 = if op.state == 1 { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD) | if op.memo { 0 } else { op.fl & FL_REC } }
     cx.low0 = op.low
     cx.done(.Call, o, at, args.len().to_u32(), base, op.lvl, fl)
 }
@@ -2299,7 +2319,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
         cx.ops[o.to_u64()].body = body
         cx.ops[o.to_u64()].nslots = cx.nslots
         cx.ops[o.to_u64()].lvl = cx.ir[body.to_u64()].lvl
-        cx.ops[o.to_u64()].fl = cx.ir[body.to_u64()].fl & (FL_IMPURE | FL_PRIME | FL_RAND)
+        cx.ops[o.to_u64()].fl = cx.ir[body.to_u64()].fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD)
         cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
         cx.restore(saved)
     } else if x.k == .Name {
@@ -2351,7 +2371,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
     cx.cur = old
     let op = cx.ops[o.to_u64()]
     let up = if op.scope == NONE { 0 } else { cx.flevel - op.frame + 1 }
-    let r = cx.node(.Lam, o, up, 0, op.lvl, op.fl & 30, op.low)
+    let r = cx.node(.Lam, o, up, 0, op.lvl, op.fl & 222, op.low)
     r
 }
 

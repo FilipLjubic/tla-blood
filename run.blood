@@ -863,7 +863,7 @@ priv fn Cx.settled(cx: Cx, r: Run, beside: bool) -> bool {
 }
 
 /// How group `c` stands for the successor in `cs`: 0 holds whenever this leaf applies, 1 must be looked
-/// at every time, 2 never holds.
+/// at every time, 2 never holds, 3 is a constraint that cannot be evaluated.
 priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool) -> u8 {
     let res: u8 = 0
     for x in 0..r.members[c].len() {
@@ -878,20 +878,20 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
         }
         if cx.act_impure(r.checks[i.to_u64()].act) {
             r.checks[i.to_u64()].wide = true
-            res = 1
+            if res == 0 { res = 1 }
             continue
         }
         if beside && r.checks[i.to_u64()].direct {
-            res = 1
+            if res == 0 { res = 1 }
             continue
         }
         let good = try cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, true)
         match move good {
-            .Err(_) => { res = 1 }
+            .Err(_) => { res = if r.kinds[c] == CONSTRAINT || r.kinds[c] == ACT_CONSTRAINT { 3 } else { 1 } }
             .Ok(ok) => {
                 if !beside { cx.note(mut r, i.to_u64()) }
                 if cx.impure { r.checks[i.to_u64()].wide = true }
-                if cx.impure || !cx.settled(r, beside) { res = 1 } else if !ok { return 2 }
+                if cx.impure || !cx.settled(r, beside) { if res == 0 { res = 1 } } else if !ok { return if res == 3 { 3 } else { 2 } }
             }
         }
     }
@@ -935,12 +935,15 @@ priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
     let list = std.mem.replace(mut r.asks, [])
     list.clear()
     let marks: u64 = 0
+    let outs: Vec<u32> = []
+    let wrong = false
     if r.pair {
         cx.swap_in(mut r, p, n, true)
         for c in 0..r.members.len() {
             if r.kinds[c] != ACT_CONSTRAINT && r.kinds[c] != IMPLIED { continue }
             let v = cx.verdict(mut r, c, p, n, true)
-            if v == 2 && r.kinds[c] == ACT_CONSTRAINT { marks = marks | OUT } else if v != 0 { list.push(c.to_u32()) }
+            if v == 3 { wrong = true }
+            if v == 2 && r.kinds[c] == ACT_CONSTRAINT { outs.push(c.to_u32()) } else if v != 0 { list.push(c.to_u32()) }
         }
         cx.swap_out(mut r, p, n, true)
     }
@@ -949,8 +952,10 @@ priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
     for c in 0..r.members.len() {
         if r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == IMPLIED { continue }
         let v = cx.verdict(mut r, c, p, n, false)
-        if v == 2 && r.kinds[c] == CONSTRAINT { marks = marks | OUT } else if v != 0 { list.push(c.to_u32()) }
+        if v == 3 { wrong = true }
+        if v == 2 && r.kinds[c] == CONSTRAINT { outs.push(c.to_u32()) } else if v != 0 { list.push(c.to_u32()) }
     }
+    if wrong { for c in outs { list.push(c) } } else if outs.len() > 0 { marks = OUT }
     r.saved = move saved
     cx.swap_out(mut r, p, n, false)
     let need = r.need_of(list, marks)
@@ -1004,7 +1009,17 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
 priv fn Cx.at_fault(mut cx: Cx, mut r: Run, i: u64, beside: bool, move got: Result<bool, Stop>) -> bool fails { Stop } {
     let kind = r.checks[i].kind
     let model = kind == CONSTRAINT || kind == ACT_CONSTRAINT
-    if model && got is .Ok(_) { return false }
+    if model && got is .Ok(_) {
+        // What is written before it may not be possible to evaluate, which counts first.
+        let fine = true
+        for j in 0..i {
+            if !fine || r.checks[j].kind != kind || cx.ir[r.checks[j].act.node.to_u64()].fl & (FL_RISKY | FL_REC | FL_FIELD) == 0 { continue }
+            let before = try cx.holds(r.checks[j].act, r.checks[j].root, beside, r.memo && !r.checks[j].direct)
+            if before is .Ok(false) { return false }
+            if before is .Err(_) { fine = false }
+        }
+        if fine { return false }
+    }
     let name = r.checks[i].name
     let all = if kind == INVARIANT { cx.plan.invs.clone() } else if kind == IMPLIED { cx.plan.implied.clone() } else if kind == CONSTRAINT { cx.plan.constraints.clone() } else { cx.plan.act_constraints.clone() }
     let names: Vec<u32> = if kind == INVARIANT { cx.plan.inv_names.clone() } else if kind == IMPLIED { cx.plan.implied_names.clone() } else { [] }
@@ -2117,7 +2132,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.sp0 = cx.sp
     cx.recluster(mut r, INFINITE)
     cx.level = 1
-    if total > 16 && !r.keyed && !r.has_possible && !r.safety.active && !r.probe.active && cx.plan.constraints.len() == 0 && cx.plan.implied_init.len() == 0 && !cx.can_halt {
+    if total > 16 && !r.keyed && !r.has_possible && !r.safety.active && !r.probe.all && cx.plan.constraints.len() == 0 && cx.plan.implied_init.len() == 0 && !cx.can_halt {
         let invs: Vec<u32> = []
         for c in 0..r.members.len() { if r.kinds[c] == INVARIANT { invs.push(c.to_u32()) } }
         let init_need = r.need_of(invs, 0)
@@ -2266,7 +2281,11 @@ priv fn Run.nth_new(r: Run, i: u64, w: u64) -> u64 {
 priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     let all: Vec<(u8, u32, Act)> = []
     for a in cx.plan.act_constraints { all.push((ACT_CONSTRAINT, NONE, a)) }
-    for a in cx.plan.constraints.clone() { all.push((CONSTRAINT, NONE, a)) }
+    for a in cx.plan.constraints.clone() {
+        let parts: Vec<Act> = []
+        cx.split_and(a.node, a.fp, a.size, a, CONSTRAINT, NONE, mut parts)?
+        for x in parts { all.push((CONSTRAINT, NONE, x)) }
+    }
     for i in 0..cx.plan.invs.len() {
         let a = cx.plan.invs[i]
         let parts: Vec<Act> = []
@@ -2298,7 +2317,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     }
     if ok && r.has_possible { cx.note_possible_init(mut r)? }
     if !new { return true }
-    if ok && r.probe.active {
+    if ok && r.probe.active && (r.s.n == 1 || r.probe.all) {
         cx.queue = r.s.n
         cx.probe_state(mut r, r.s.n - 1)?
     }

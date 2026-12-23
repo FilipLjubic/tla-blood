@@ -390,7 +390,7 @@ pub fn Cx.shape_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
 }
 
 /// The variable of an instantiated module that `n` was written for, or NONE.
-priv fn Cx.stands_for(cx: Cx, n: u32) -> u32 { cx.vvar_of.get_cloned(n) ?? NONE }
+priv fn Cx.stands_for(cx: Cx, n: u32) -> u64 { cx.stands.get_cloned(n) ?? NONE.to_u64() }
 
 /// `a` = `b` for a step, where one side is the next value of a function that is defined from the state
 /// and the other its old value, possibly with one entry replaced: compared entry by entry. 0 no, 1 yes,

@@ -3288,13 +3288,15 @@ struct SafetyTracker {
 
 pub struct LiveProbe {
     pub active: bool
+    /// Whether some formula has to be tried on every state, since it may fail on some of them only.
+    pub all: bool
     pool: TPool
     state_atoms: Vec<u32>
     cur_s: u64
 }
 
 pub fn LiveProbe.new() -> LiveProbe {
-    LiveProbe { active: false, pool: TPool.new(), state_atoms: [], cur_s: INFINITE }
+    LiveProbe { active: false, all: false, pool: TPool.new(), state_atoms: [], cur_s: INFINITE }
 }
 
 pub struct SafetyMon {
@@ -3384,12 +3386,14 @@ pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
     let (fair, props) = cx.temporal(r.safety.watched, mut pool, mut lets)?
     if props.len() > 0 { let _ = normalize_temporal(mut pool, fair, props)? }
     let state_atoms: Vec<u32> = []
+    let all = false
     for i in 0..pool.atoms.len() {
         let k = pool.atoms[i].kind
         if k == L_ATOM_STATE || k == L_ATOM_ENABLED { state_atoms.push(i.to_u32()) }
+        if k == L_ATOM_STATE && cx.risky(pool.atoms[i].act.node) || k == L_ATOM_ENABLED && cx.risky(pool.atoms[i].en_act.node) { all = true }
     }
     if state_atoms.len() > 0 {
-        r.probe = LiveProbe { active: true, pool, state_atoms, cur_s: INFINITE }
+        r.probe = LiveProbe { active: true, all, pool, state_atoms, cur_s: INFINITE }
     } else {
         cx.ir.truncate(ir_len)
         cx.low.truncate(ir_len)
@@ -3406,6 +3410,8 @@ pub fn Cx.probe_state(mut cx: Cx, mut r: Run, s: u64) fails { Stop } {
     let sh = ((s & 15) * 2).to_u32()
     for i in 0..lp.state_atoms.len() {
         let idx = lp.state_atoms[i].to_u64()
+        let node = if lp.pool.atoms[idx].kind == L_ATOM_ENABLED { lp.pool.atoms[idx].en_act.node } else { lp.pool.atoms[idx].act.node }
+        if s > 0 && !cx.risky(node) { continue }
         while lp.pool.atoms[idx].cache.len() <= wi { lp.pool.atoms[idx].cache.push(0) }
         if ((lp.pool.atoms[idx].cache[wi] >> sh) & 3) != 0 { continue }
         if lp.cur_s != s {

@@ -100,6 +100,10 @@ pub const FL_PRIME: u8 = 8
 pub const FL_RAND: u8 = 16
 /// Mentions a parameter of the operator it is in, which may stand for something that changes.
 pub const FL_PARAM: u8 = 32
+/// It holds a division, a CHOOSE or something else that is made to fail for some arguments.
+pub const FL_RISKY: u8 = 64
+/// It takes a field of a record.
+pub const FL_FIELD: u8 = 128
 
 @derive(Copy)
 pub struct Ir {
