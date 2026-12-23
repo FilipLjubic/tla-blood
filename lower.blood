@@ -1412,9 +1412,10 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
     let inner = s
     let pairs: Vec<u32> = []
     let kids: Vec<u32> = []
+    let rec_ops: Vec<u32> = []
     for i in 0..x.b {
         let d = cx.ast.extra[(x.a + i).to_u64()]
-        let (name, body, inst, fcn, selfref) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].fcn, cx.ast.defs[d.to_u64()].selfref)
+        let (name, body, inst, fcn, selfref, is_rec) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].fcn, cx.ast.defs[d.to_u64()].selfref, cx.ast.defs[d.to_u64()].recursive)
         if inst != NONE {
             cx.minsts.push(ModInst { def: d, ctx: cx.cur, scope: inner, made: NONE })
             inner = cx.push_scope(inner, name, S_INST, 0, cx.minsts.len().to_u32() - 1, 0, 0, 0)
@@ -1423,8 +1424,12 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
         if cx.ast.defs[d.to_u64()].params.len() > 0 || selfref {
             let op = cx.new_op(d, NONE, cx.cur, inner, cx.flevel)
             inner = cx.push_scope(inner, name, S_OP, 0, op, 0, 0, 0)
-            // The definition may call itself.
+            // The definition may call itself (or another RECURSIVE definition in this LET).
             cx.ops[op.to_u64()].scope = inner
+            if is_rec {
+                rec_ops.push(op)
+                for ro in rec_ops { cx.ops[ro.to_u64()].scope = inner }
+            }
             if fcn { cx.fcn_params(op, d) }
             continue
         }
