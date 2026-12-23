@@ -566,51 +566,73 @@ priv fn Cx.outside(mut cx: Cx, u: u64, b: u64) -> u64 fails { Stop } {
     c
 }
 
-/// Elements that matter for binder number `i` of `x`, whose body should come out as `want`.
-priv fn Cx.matter(mut cx: Cx, x: Ir, i: u64, want: bool, u: u64, fp: u64) -> u64 fails { Stop } {
-    let binder = x.a + 3 * i.to_u32()
-    let f = cx.free_at.get_cloned(binder) ?? NONE
-    if f == NONE {
-        let w = Walk { used: [], bound: [], ops: [], lost: false }
-        cx.walk(x.c, 0, 0, mut w)
-        for j in i..x.b.to_u64() { cx.walk_binder(x.a.to_u64() + 3 * j, 0, mut w) }
-        let out: Vec<(u32, u32)> = []
-        for p in w.used {
-            let bound = false
-            if p.0 == 0 { for s in w.bound { if s == p.1 { bound = true } } }
-            for q in out { if q.0 == p.0 && q.1 == p.1 { bound = true } }
-            if !bound { out.push(p) }
-        }
-        f = cx.frees.len().to_u32()
-        cx.frees.push(move out)
-        cx.free_at.insert(binder, f)
-        cx.lost.push(w.lost)
+/// A formula that says whether an element counts: `body`, with the element in the first of the `n` binders at
+/// `xs[t..]` in frame `fp`, has to come out as `want`.
+@derive(Copy)
+pub struct Under {
+    pub t: u64
+    pub n: u64
+    pub body: u32
+    pub fp: u64
+    pub want: bool
+}
+
+/// The body of `x` for its binders from number `i` on.
+pub fn under(x: Ir, i: u64, fp: u64, want: bool) -> Under { Under { t: x.a.to_u64() + 3 * i, n: x.b.to_u64() - i, body: x.c, fp, want } }
+
+/// The variables that `w` depends on besides the ones it binds, as a number in `frees`.
+priv fn Cx.frees_of(mut cx: Cx, w: Under) -> u64 {
+    let f = cx.free_at.get_cloned(w.t.to_u32()) ?? NONE
+    if f != NONE { return f.to_u64() }
+    let k = Walk { used: [], bound: [], ops: [], lost: false }
+    cx.walk(w.body, 0, 0, mut k)
+    for j in 0..w.n { cx.walk_binder(w.t + 3 * j, 0, mut k) }
+    let out: Vec<(u32, u32)> = []
+    for p in k.used {
+        let bound = false
+        if p.0 == 0 { for s in k.bound { if s == p.1 { bound = true } } }
+        for q in out { if q.0 == p.0 && q.1 == p.1 { bound = true } }
+        if !bound { out.push(p) }
     }
-    let key: Vec<u64> = [if want { 2 } else { 3 }, x.a.to_u64() + 3 * i, u]
+    cx.free_at.insert(w.t.to_u32(), cx.frees.len().to_u32())
+    cx.frees.push(move out)
+    cx.lost.push(k.lost)
+    cx.frees.len() - 1
+}
+
+/// Elements of universe `u` that matter for a binder, given that all formulas in `all` have to come out right.
+priv fn Cx.matter(mut cx: Cx, all: Vec<Under>, u: u64) -> u64 fails { Stop } {
+    let key: Vec<u64> = [u]
     let blind = cx.blind
-    let loose = cx.lost[f.to_u64()]
+    let loose = false
     cx.blind = true
-    for j in 0..cx.frees[f.to_u64()].len() {
-        let (up, slot) = cx.frees[f.to_u64()][j]
-        let g = fp
-        for _ in 0..up { g = cx.st[g - 1] }
-        let at = g + slot.to_u64()
-        if cx.st[at] & 7 == T_NONE && cx.st[at] != UNDEF {
-            // A definition: its value, when it has one apart from the state.
-            let sp = cx.sp
-            let tmp = cx.v.tmp.len()
-            cx.peeked = false
-            let r = try cx.slot(at)
-            if r is .Err(_) {
-                cx.sp = sp
-                cx.v.tmp.truncate(tmp)
+    for w in all {
+        key.push(if w.want { 2 } else { 3 })
+        key.push(w.t)
+        let f = cx.frees_of(w)
+        if cx.lost[f] { loose = true }
+        for j in 0..cx.frees[f].len() {
+            let (up, slot) = cx.frees[f][j]
+            let g = w.fp
+            for _ in 0..up { g = cx.st[g - 1] }
+            let at = g + slot.to_u64()
+            if cx.st[at] & 7 == T_NONE && cx.st[at] != UNDEF {
+                // A definition: its value, when it has one apart from the state.
+                let sp = cx.sp
+                let tmp = cx.v.tmp.len()
+                cx.peeked = false
+                let r = try cx.slot(at)
+                if r is .Err(_) {
+                    cx.sp = sp
+                    cx.v.tmp.truncate(tmp)
+                }
+                cx.peeked = false
             }
-            cx.peeked = false
+            let v = cx.st[at]
+            key.push(if v & 7 == T_NONE { UNDEF } else { v })
+            // These only mean something during one evaluation.
+            if v & 7 == T_LAZY && lazy_kind(v) > 1 || v & 7 == T_OP && (v >> 3) & 0xffff_ffff != 0 { loose = true }
         }
-        let v = cx.st[at]
-        key.push(if v & 7 == T_NONE { UNDEF } else { v })
-        // These only mean something during one evaluation.
-        if v & 7 == T_LAZY && lazy_kind(v) > 1 || v & 7 == T_OP && (v >> 3) & 0xffff_ffff != 0 { loose = true }
     }
     cx.blind = blind
     if loose { key = [4, u] }
@@ -618,26 +640,33 @@ priv fn Cx.matter(mut cx: Cx, x: Ir, i: u64, want: bool, u: u64, fp: u64) -> u64
     let n = cx.unis[u].dict.vals.len()
     if cx.cands[c].seen == n { return c }
     let how: Vec<u8> = []
-    let last = i + 1 == x.b.to_u64()
     for e in cx.cands[c].seen..n {
         if loose {
             how.push(1)
             continue
         }
-        let fits = try cx.bind(x.a.to_u64() + 3 * i, cx.unis[u].dict.vals[e], fp)
-        if fits is .Err(_) {
-            how.push(1)
-            continue
+        let res: u8 = 2
+        for w in all {
+            let fits = try cx.bind(w.t, cx.unis[u].dict.vals[e], w.fp)
+            if fits is .Err(_) {
+                res = 1
+                break
+            }
+            for j in 1..w.n {
+                let t = w.t + 3 * j
+                let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
+                for s in 0..width { cx.st[w.fp + cx.xs[t + 1].to_u64() + s] = UNDEF }
+            }
+            cx.blind = true
+            let q = cx.quick(w.body, w.fp)
+            cx.blind = blind
+            if q != 2 && (q == 1) != w.want {
+                res = 0
+                break
+            }
+            if q == 2 || w.n > 1 { res = 1 }
         }
-        for j in i + 1..x.b.to_u64() {
-            let t = x.a.to_u64() + 3 * j
-            let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
-            for s in 0..width { cx.st[fp + cx.xs[t + 1].to_u64() + s] = UNDEF }
-        }
-        cx.blind = true
-        let q = cx.quick(x.c, fp)
-        cx.blind = blind
-        how.push(if q == 2 { 1 } else if (q == 1) != want { 0 } else if last { 2 } else { 1 })
+        how.push(res)
     }
     cx.sort_out(c, how)
     c
@@ -737,15 +766,17 @@ priv fn Cx.walk_op(mut cx: Cx, o: u32, link: u32, skip: u32, base: u32, mut w: W
 
 // ---------------------------------------------------------------- binders over unbuilt sets
 
-/// `exists` for binder `i` over the unbuilt set `s` of the state.
-pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64) -> bool fails { Stop } {
+/// `exists` for binder `i` over the unbuilt set `s` of the state, of which only the elements that pass all
+/// `sifts` count.
+pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64, move sifts: Vec<Under>) -> bool fails { Stop } {
     cx.sighted()?
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
     let part = part_of(s)
     let last = i + 1 == x.b.to_u64()
-    let c = cx.matter(x, i, want, u, fp)?
-    if last && cx.cands[c].all_sure {
+    sifts.push(under(x, i, fp, want))
+    let c = cx.matter(sifts, u)?
+    if cx.cands[c].all_sure {
         for j in 0..cx.cands[c].list.len() {
             let e = cx.cands[c].list[j]
             if cx.peek(p, e, part) { return cx.has_elem(p, e, part) }
@@ -761,10 +792,21 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64) ->
     for j in 0..list.len() {
         if !cx.peek(p, list[j], part) { continue }
         let _ = cx.has_elem(p, list[j], part)
-        let r = last && sure[j]
+        let r = sure[j]
         if !r {
-            cx.bind(x.a.to_u64() + 3 * i, cx.elem_value(u, list[j]), fp)?
-            r = if last { cx.evalb(x.c, fp)? == want } else { cx.exists(x, fp, i + 1, want)? }
+            let v = cx.elem_value(u, list[j])
+            r = true
+            for k in 0..sifts.len() - 1 {
+                cx.bind(sifts[k].t, v, sifts[k].fp)?
+                if !cx.evalb(sifts[k].body, sifts[k].fp)? {
+                    r = false
+                    break
+                }
+            }
+            if r {
+                cx.bind(x.a.to_u64() + 3 * i, v, fp)?
+                r = if last { cx.evalb(x.c, fp)? == want } else { cx.exists(x, fp, i + 1, want)? }
+            }
         }
         if r {
             cx.decided(a)
@@ -777,12 +819,48 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64) ->
     false
 }
 
+/// Whether `n` is a filter once the operators and definitions in front of it are looked through.
+pub fn Cx.sifted(cx: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let y = cx.ir[at.to_u64()]
+        if y.op == .Filter {
+            if y.fl & (FL_IMPURE | FL_RAND) != 0 { return false }
+            let of = cx.ir[cx.xs[y.a.to_u64()].to_u64()].op
+            return of == .Var || of == .VarP || of == .App || of == .Field || of == .Loc || cx.sifted(cx.xs[y.a.to_u64()])
+        }
+        if y.op == .Let { at = y.c } else if y.op == .Call && !cx.ops[y.a.to_u64()].memo && cx.ops[y.a.to_u64()].fl & FL_REC == 0 { at = cx.ops[y.a.to_u64()].body } else { return false }
+    }
+}
+
+/// The set inside the filters that `n` stands for, with its frame; the filters go into `sifts`, innermost
+/// first. Frames opened on the way stay open.
+pub fn Cx.unfold(mut cx: Cx, n: u32, fp: u64, mut sifts: Vec<Under>) -> (u32, u64) fails { Stop } {
+    let at = n
+    let f = fp
+    while cx.sifted(at) {
+        let y = cx.ir[at.to_u64()]
+        if y.op == .Filter {
+            let _ = try sifts.insert(0, under(y, 0, f, true))
+            at = cx.xs[y.a.to_u64()]
+        } else if y.op == .Let {
+            cx.bind_lets(y, f)
+            at = y.c
+        } else {
+            let op = cx.ops[y.a.to_u64()]
+            f = cx.enter(y, op, f)?
+            at = op.body
+        }
+    }
+    (at, f)
+}
+
 /// The elements of the unbuilt set `s` that matter for binder `i` of `x`, in TLC's order.
 pub fn Cx.present(mut cx: Cx, x: Ir, i: u64, s: u64, fp: u64) -> Vec<u64> fails { Stop } {
     cx.sighted()?
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
-    let c = cx.matter(x, i, true, u, fp)?
+    let c = cx.matter([under(x, i, fp, true)], u)?
     let mask = cx.cands[c].mask.clone()
     cx.read_known(p, part_of(s), mask)
     let out: Vec<u64> = []
@@ -797,7 +875,7 @@ pub fn Cx.filter_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     cx.sighted()?
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
-    let c = cx.matter(x, 0, true, u, fp)?
+    let c = cx.matter([under(x, 0, fp, true)], u)?
     let mask = cx.cands[c].mask.clone()
     cx.read_known(p, part_of(s), mask)
     let list = cx.cands[c].list.clone()
@@ -820,7 +898,7 @@ pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     cx.sighted()?
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
-    let c = cx.matter(x, 0, true, u, fp)?
+    let c = cx.matter([under(x, 0, fp, true)], u)?
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
     // One that is unknown so far could come before the others.

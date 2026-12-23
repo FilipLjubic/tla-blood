@@ -573,8 +573,20 @@ pub fn Cx.exists(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> bool fails {
     let t = x.a.to_u64() + 3 * i
     let last = i + 1 == x.b.to_u64()
     if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
+    if cx.shapes.len() > 0 && cx.sifted(cx.xs[t]) {
+        let old = cx.sp
+        let sifts: Vec<Under> = []
+        let (n, g) = cx.unfold(cx.xs[t], fp, mut sifts)?
+        let from = cx.eval(n, g)?
+        if cx.is_bits(from) && lazy_kind(from) < 2 {
+            let r = cx.exists_bits(x, fp, i, want, from, sifts)?
+            cx.sp = old
+            return r
+        }
+        cx.sp = old
+    }
     let s0 = cx.eval(cx.xs[t], fp)?
-    if cx.is_bits(s0) && lazy_kind(s0) < 2 { return cx.exists_bits(x, fp, i, want, s0)? }
+    if cx.is_bits(s0) && lazy_kind(s0) < 2 { return cx.exists_bits(x, fp, i, want, s0, [])? }
     let s = cx.as_set(s0)?
     let n = cx.v.card(s)?
     let k = cx.v.kind(s)

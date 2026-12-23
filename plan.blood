@@ -146,14 +146,96 @@ priv fn rebound(pre: Vec<Part>, fp: u64, g: u64) -> Vec<Part> {
 /// Slots of a new frame that have no value yet must not look like they had one.
 priv fn Cx.blank(mut cx: Cx, fp: u64, from: u32, size: u32) { for i in from..size { cx.st[fp + i.to_u64()] = UNDEF } }
 
-/// The place that the first binder of `x` ranges over, directly or through a filter, as a shape, with the
-/// filter or NONE.
-priv fn Cx.ranges(mut cx: Cx, x: Ir, fp: u64) -> (u32, u32) {
+/// The set `n` without the filters and constant exceptions around it, which go into `sifts`.
+priv fn Cx.bare(cx: Cx, n: u32, mut sifts: Vec<u32>) -> u32 {
+    let at = n
+    loop {
+        let y = cx.ir[at.to_u64()]
+        if y.op == .Filter && y.lvl == 1 { sifts.push(at) } else if y.op == .Diff && y.lvl == 1 && cx.steady_set(y.b) { sifts.push(at) } else { return at }
+        at = if y.op == .Filter { cx.xs[y.a.to_u64()] } else { y.a }
+        if at == NONE { return at }
+    }
+}
+
+/// The place that the first binder of `x` ranges over, perhaps through `sifts`, as a shape, or NONE.
+priv fn Cx.ranges(mut cx: Cx, x: Ir, fp: u64, mut sifts: Vec<u32>) -> u32 {
     let s = cx.xs[x.a.to_u64()]
-    if s == NONE || cx.ir[s.to_u64()].lvl != 1 { return (NONE, NONE) }
-    let y = cx.ir[s.to_u64()]
-    if y.op == .Filter { return (cx.place_named(cx.xs[y.a.to_u64()], fp), s) }
-    (cx.place_named(s, fp), NONE)
+    if s == NONE || cx.ir[s.to_u64()].lvl != 1 { return NONE }
+    let at = cx.bare(s, mut sifts)
+    if at == NONE { NONE } else { cx.place_named(at, fp) }
+}
+
+/// The constant set that the first binder of `x` ranges over through at least one of `sifts`, or UNDEF.
+priv fn Cx.sifts_fixed(mut cx: Cx, x: Ir, fp: u64, size: u32, mut sifts: Vec<u32>) -> u64 fails { Stop } {
+    let s = cx.xs[x.a.to_u64()]
+    if s == NONE || cx.ir[s.to_u64()].lvl != 1 || cx.ir[s.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return UNDEF }
+    let at = cx.bare(s, mut sifts)
+    if sifts.len() == 0 || at == NONE || !cx.steady_set(at) { return UNDEF }
+    let v = cx.evals(at, fp)?
+    if !cx.v.finite(v) || cx.v.card(v)? > 4096 { return UNDEF }
+    // An element that does not fit is an error, but only once a step gets this far.
+    let old = cx.sp
+    let f = cx.copy_frame(fp, size)
+    for j in 0..cx.v.card(v)? {
+        let tests: Vec<u32> = []
+        let e = cx.v.nth(v, j)?
+        let fits = try cx.bind(x.a.to_u64(), e, f)
+        let there = try cx.sift_one(sifts, e, f, mut tests)
+        if fits is .Err(_) || there is .Err(_) { v = UNDEF }
+        if v == UNDEF { break }
+    }
+    cx.sp = old
+    v
+}
+
+/// Whether `v` may pass the `sifts` in frame `f`; what has to be looked at in the state goes into `tests`,
+/// in reverse order. Fails when that cannot even be asked for this element.
+priv fn Cx.sift_one(mut cx: Cx, sifts: Vec<u32>, v: u64, f: u64, mut tests: Vec<u32>) -> bool fails { Stop } {
+    for i in 0..sifts.len() {
+        let y = cx.ir[sifts[sifts.len() - 1 - i].to_u64()]
+        if y.op == .Diff {
+            let s = cx.evals(y.b, f)?
+            if cx.v.member(v, s)? { return false }
+            continue
+        }
+        cx.bind(y.a.to_u64(), v, f)?
+        let q = cx.apart(y.c, f)
+        if q == 0 { return false }
+        if q == 2 { cx.tests_for(y.a.to_u64(), y.c, v, mut tests) }
+    }
+    true
+}
+
+/// Each conjunct of `n` with the binder at `xs[t..]` set to `v`, put in front of `tests`. They bind it anew,
+/// as the frame may use that variable for other elements as well.
+priv fn Cx.tests_for(mut cx: Cx, t: u64, n: u32, v: u64, mut tests: Vec<u32>) {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .And {
+        for i in 0..x.b.to_u64() { cx.tests_for(t, cx.xs[x.a.to_u64() + i], v, mut tests) }
+        return
+    }
+    cx.consts.push(cx.v.mk1(O_SET, v))
+    cx.ir.push(Ir { op: .Const, lvl: 0, fl: 0, a: cx.consts.len().to_u32() - 1, b: 0, c: 0 })
+    cx.low.push(NONE)
+    let at = cx.xs.len().to_u32()
+    cx.xs.push(cx.ir.len().to_u32() - 1)
+    cx.xs.push(cx.xs[t + 1])
+    cx.xs.push(cx.xs[t + 2])
+    cx.ir.push(Ir { op: .Any, lvl: 1, fl: x.fl, a: at, b: 1, c: n })
+    cx.low.push(0)
+    let _ = try tests.insert(0, cx.ir.len().to_u32() - 1)
+}
+
+/// `body` under the condition that all of `tests` hold.
+priv fn Cx.unless(mut cx: Cx, tests: Vec<u32>, body: u32) -> u32 {
+    let out = body
+    for t in tests {
+        let lvl = cx.ir[out.to_u64()].lvl
+        cx.ir.push(Ir { op: .Imp, lvl: if lvl > 1 { lvl } else { 1 }, fl: 0, a: t, b: out, c: 0 })
+        cx.low.push(0)
+        out = cx.ir.len().to_u32() - 1
+    }
+    out
 }
 
 /// The action `pre` /\ `todo`, where `todo` is in reverse order, split into `out`. `of` tells which
@@ -222,10 +304,29 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
                     }
                     return
                 }
-            } else if of.place == NONE && cx.plan.view.node == NONE {
-                let (place, sift) = cx.ranges(x, p.fp)
+            }
+            let sifts: Vec<u32> = []
+            let from = cx.sifts_fixed(x, p.fp, p.size, mut sifts)?
+            if from != UNDEF && out.len() + cx.v.card(from)? <= most {
+                let n = cx.fewer(p.node)
+                for j in 0..cx.v.card(from)? {
+                    let f = cx.copy_frame(p.fp, p.size)
+                    let v = cx.v.nth(from, j)?
+                    cx.bind(x.a.to_u64(), v, f)?
+                    let tests: Vec<u32> = []
+                    if !cx.sift_one(sifts, v, f, mut tests)? { continue }
+                    let more = left.clone()
+                    more.push(Part { node: n, size: p.size, fp: f, item: NONE })
+                    for t in tests { cx.push_tests(t, p.size, f, mut more) }
+                    cx.split_parts(rebound(done, p.fp, f), more, most, of, mut out)?
+                }
+                return
+            }
+            if of.place == NONE && cx.plan.view.node == NONE {
+                sifts = []
+                let place = cx.ranges(x, p.fp, mut sifts)
                 if place != NONE {
-                    cx.grows.push(Grow { place, sift, done: 0, pre: move done, node: p.node, size: p.size, fp: p.fp, rest: move left, kind: GROW_ACT, name: NONE })
+                    cx.grows.push(Grow { place, sifts: move sifts, done: 0, pre: move done, node: p.node, size: p.size, fp: p.fp, rest: move left, kind: GROW_ACT, name: NONE })
                     cx.sprout(cx.grows.len() - 1, mut out)?
                     return
                 }
@@ -304,8 +405,8 @@ priv fn Cx.omits(cx: Cx, n: u32, v: u32) -> bool {
 /// Something quantified over the set at a place, which gets one copy per element that turns up.
 pub struct Grow {
     pub place: u32
-    /// The filter between the place and the quantifier, or NONE.
-    sift: u32
+    /// What is between the place and the quantifier.
+    sifts: Vec<u32>
     /// Elements that have their copy.
     done: u64
     pre: Vec<Part>
@@ -351,7 +452,8 @@ priv fn Cx.push_tests(mut cx: Cx, n: u32, size: u32, fp: u64, mut out: Vec<Part>
 pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
     let place = cx.grows[g].place
     let u = cx.places[cx.shapes[place.to_u64()].slot.to_u64()].uni.to_u64()
-    let (node, size, fp, kind, sift) = (cx.grows[g].node, cx.grows[g].size, cx.grows[g].fp, cx.grows[g].kind, cx.grows[g].sift)
+    let (node, size, fp, kind) = (cx.grows[g].node, cx.grows[g].size, cx.grows[g].fp, cx.grows[g].kind)
+    let sifts = cx.grows[g].sifts.clone()
     let first = cx.grows[g].done
     let n = cx.unis[u].dict.vals.len()
     cx.grows[g].done = n
@@ -362,39 +464,28 @@ pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
         let v = cx.unis[u].dict.vals[e]
         let of = Act { node: NONE, size: 0, fp: 0, place, elem: e.to_u32(), from: 0, n: 0, cells: NONE }
         let what = body
+        let tests: Vec<u32> = []
         let fits = try cx.bind(cx.ir[node.to_u64()].a.to_u64(), v, f)
         let bad = fits is .Err(_)
-        if !bad && sift != NONE {
-            let sifts = try cx.bind(cx.ir[sift.to_u64()].a.to_u64(), v, f)
-            bad = sifts is .Err(_)
+        if !bad {
+            let there = try cx.sift_one(sifts, v, f, mut tests)
+            match move there {
+                .Ok(b) => { if !b { continue } }
+                .Err(_) => { bad = true }
+            }
         }
         // An error, but only while the element is there.
-        if bad { what = node }
-        if !bad && sift != NONE {
-            let y = cx.ir[sift.to_u64()]
-            let q = cx.apart(y.c, f)
-            if q == 0 { continue }
-            if q == 2 {
-                let lvl = if act { 2u8 } else { 1u8 }
-                if act {
-                    let more = cx.grows[g].rest.clone()
-                    more.push(Part { node: body, size, fp: f, item: NONE })
-                    cx.push_tests(y.c, size, f, mut more)
-                    let pre = rebound(cx.grows[g].pre, fp, f)
-                    cx.split_parts(pre, more, INFINITE, of, mut out)?
-                    continue
-                }
-                cx.ir.push(Ir { op: .Imp, lvl, fl: 0, a: y.c, b: body, c: 0 })
-                cx.low.push(0)
-                what = cx.ir.len().to_u32() - 1
-            }
+        if bad {
+            what = node
+            tests.clear()
         }
         if act {
             let more = cx.grows[g].rest.clone()
             more.push(Part { node: what, size, fp: f, item: NONE })
+            for t in tests { cx.push_tests(t, size, f, mut more) }
             let pre = rebound(cx.grows[g].pre, fp, f)
             cx.split_parts(pre, more, INFINITE, of, mut out)?
-        } else { cx.split_and(what, f, size, of, kind, cx.grows[g].name, mut out)? }
+        } else { cx.split_and(cx.unless(tests, what), f, size, of, kind, cx.grows[g].name, mut out)? }
     }
 }
 
@@ -415,10 +506,24 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, of: Act, kind: u8, n
             for f in cx.spread_first(x, fp, size)? { cx.split_and(body, f, size, of, kind, name, mut out)? }
             return
         }
+        let sifts: Vec<u32> = []
+        let from = cx.sifts_fixed(x, fp, size, mut sifts)?
+        if from != UNDEF {
+            let body = cx.fewer(n)
+            for j in 0..cx.v.card(from)? {
+                let f = cx.copy_frame(fp, size)
+                let v = cx.v.nth(from, j)?
+                cx.bind(x.a.to_u64(), v, f)?
+                let tests: Vec<u32> = []
+                if cx.sift_one(sifts, v, f, mut tests)? { cx.split_and(cx.unless(tests, body), f, size, of, kind, name, mut out)? }
+            }
+            return
+        }
         if of.place == NONE && cx.shapes.len() > 0 {
-            let (place, sift) = cx.ranges(x, fp)
+            sifts = []
+            let place = cx.ranges(x, fp, mut sifts)
             if place != NONE {
-                cx.grows.push(Grow { place, sift, done: 0, pre: [], node: n, size, fp, rest: [], kind, name })
+                cx.grows.push(Grow { place, sifts: move sifts, done: 0, pre: [], node: n, size, fp, rest: [], kind, name })
                 return cx.sprout(cx.grows.len() - 1, mut out)?
             }
         }
