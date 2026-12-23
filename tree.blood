@@ -210,7 +210,7 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
     // An error may have left some of them assigned.
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
     cx.left = cx.nxt.len()
-    let _ = cx.act(a.node, a.fp, NONE)?
+    cx.act_all_ways(a)?
     let at = cx.trees.lv.len().to_u32()
     cx.trees.lv.push(cx.out.len().to_u32())
     cx.trees.lv.push(0)

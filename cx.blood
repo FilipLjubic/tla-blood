@@ -44,6 +44,18 @@ pub struct Act {
     pub node: u32
     pub size: u32
     pub fp: u64
+    /// Instead of `node`, the conjunction of `parts[from..from + n]`, when n > 0.
+    pub from: u32
+    pub n: u32
+}
+
+/// One conjunct of an action; `item` as in `Cont`.
+@derive(Copy)
+pub struct Part {
+    pub node: u32
+    pub size: u32
+    pub fp: u64
+    pub item: u32
 }
 
 pub struct Fair {
@@ -120,6 +132,8 @@ pub struct Cx {
     /// The evaluation did something that must not be remembered.
     pub impure: bool
     pub conts: Vec<Cont>
+    /// Conjuncts of actions that were split.
+    pub parts: Vec<Part>
     pub patches: Vec<Patch>
     pub memo_keys: Vec<u64>
     pub memo: Vec<(u64, u32, u64)>
@@ -163,10 +177,12 @@ pub struct Cx {
     pub printed: str
 }
 
+pub fn act_of(node: u32, size: u32, fp: u64) -> Act { Act { node, size, fp, from: 0, n: 0 } }
+
 pub fn Cx.new() -> Cx {
     let v = Vals.new()
     intern_ops(mut v.names)
-    let none = Act { node: NONE, size: 0, fp: 0 }
+    let none = act_of(NONE, 0, 0)
     Cx {
         plan: Plan {
             init: [], next: [], has_next: false, fair: [], invs: [], inv_names: [], constraints: [], act_constraints: [], implied: [],
@@ -176,7 +192,7 @@ pub fn Cx.new() -> Cx {
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
         insts: [], minsts: [], ops: [], vars: [], assumes: [], root_ctx: 0,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0,
-        st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], patches: [],
+        st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], patches: [],
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
         regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0, printed: ""

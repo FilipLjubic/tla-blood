@@ -48,6 +48,11 @@ pub struct Run {
     memo: bool
     insts: Vec<Act>
     roots: Vec<u64>
+    /// How often each instance was evaluated since the last look at them.
+    evals: Vec<u64>
+    /// Instances that are split as far as possible, and those that are not worth remembering.
+    split: Vec<bool>
+    direct: Vec<bool>
     gslot: Vec<u32>
     gi: Vec<Vec<u32>>
     checks: Vec<Check>
@@ -95,7 +100,7 @@ priv fn Run.new(memo: bool) -> Run {
         k: Kern {
             w: 1, go: Spots.new(true), ok: Spots.new(true), gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], f1: [], f2: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [],
         gslot: [], gi: [], checks: [], members: [], kinds: [], edge: 0, inv: 0, implied: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, canon: [], judged: [], renewed: 0, singly: 0, rep: Report.new()
@@ -251,7 +256,7 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
     for i in 0..r.insts.len() {
         let slot = NONE
         // A view makes the outcome depend on the order in which states are found.
-        if r.memo && cx.plan.view.node == NONE {
+        if r.memo && cx.plan.view.node == NONE && !r.direct[i] {
             if cx.trees.branch(r.roots[i]) is .Some(b) { if b.0.to_u64() < cx.ns && r.s.width[b.0.to_u64()] <= 10 { slot = b.0 } }
         }
         if slot == NONE {
@@ -281,6 +286,55 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
     for i in loose { r.k.lists.push(r.k.go.add(i)) }
 }
 
+/// Looks at the instances that keep being evaluated: splits them, or stops remembering what they did.
+/// `since` states were expanded since the last time.
+priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
+    let changed = false
+    let n = r.insts.len()
+    let gone: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let busy = r.evals[i] * 4 > since && since >= 200
+        r.evals[i] = 0
+        if !busy || !r.memo || r.direct[i] { continue }
+        if !r.split[i] {
+            r.split[i] = true
+            cx.fresh_eval()
+            let more = cx.split_deep(r.insts[i], 512)?
+            cx.sp0 = cx.sp
+            if more.len() < 2 { continue }
+            gone[i] = true
+            changed = true
+            for a in more {
+                r.insts.push(a)
+                r.roots.push(cx.trees.root())
+                r.evals.push(0)
+                r.split.push(true)
+                r.direct.push(false)
+            }
+        } else {
+            r.direct[i] = true
+            changed = true
+        }
+    }
+    if !changed { return false }
+    let to: u64 = 0
+    for i in 0..r.insts.len() {
+        if i < n && gone[i] { continue }
+        r.insts[to] = r.insts[i]
+        r.roots[to] = r.roots[i]
+        r.evals[to] = 0
+        r.split[to] = r.split[i]
+        r.direct[to] = r.direct[i]
+        to += 1
+    }
+    r.insts.truncate(to)
+    r.roots.truncate(to)
+    r.evals.truncate(to)
+    r.split.truncate(to)
+    r.direct.truncate(to)
+    true
+}
+
 /// Makes the list of instances to ask when group `p.g` has the code it has now; answers like `fill`.
 priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let g = r.p.g
@@ -288,7 +342,9 @@ priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let c = cx.cs[r.gslot[g].to_u64()]
     let picked: Vec<u32> = []
     for i in r.gi[g] {
+        let before = cx.trees.misses
         let _ = cx.act_leaf(r.insts[i.to_u64()], r.roots[i.to_u64()], true)?
+        r.evals[i.to_u64()] += cx.trees.misses - before
         if cx.impure || !cx.trees.dead(r.roots[i.to_u64()], c) { picked.push(i) }
     }
     if cx.fresh != r.fresh {
@@ -468,6 +524,23 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
     res
 }
 
+/// Checks that may turn out differently after the writes at `lv[p..]`, without trying them.
+priv fn Cx.needs_all(cx: Cx, r: Run, p: u64, n: u64) -> u64 {
+    if !r.learned { return r.edge | r.inv }
+    let need = r.edge
+    for c in 0..r.members.len() {
+        if r.kinds[c] != INVARIANT { continue }
+        for i in r.members[c] {
+            if r.checks[i.to_u64()].wide { need = need | 1u64 << c }
+            for j in 0..n {
+                let s = cx.trees.lv[p + 3 * j].to_u64()
+                if ~cx.trees.lv[p + 3 * j + 1] & r.checks[i.to_u64()].reads[s] != 0 { need = need | 1u64 << c }
+            }
+        }
+    }
+    need
+}
+
 /// Checks that the successor written at `lv[p..]` still needs each time this leaf applies.
 priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
     if !r.memo { return r.edge | r.inv }
@@ -604,7 +677,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 {
         }
         // A step to the state itself is found already.
         if !same || r.pair {
-            let need = cx.needs(mut r, p, n)
+            let need = if once && r.memo { cx.needs_all(r, p, n) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
             let outside = need & OUT != 0 && need & r.implied == 0
             if outside { need = need & r.inv } else if need & (OUT | r.edge) != 0 { care = true }
@@ -764,12 +837,14 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     cx.distinct = r.s.n
     let lv0 = cx.trees.lv.len()
     let rec0 = r.k.rec.len()
-    let leaf = cx.act_leaf(r.insts[i], r.roots[i], r.memo)?
+    let before = cx.trees.misses
+    let leaf = cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])?
+    r.evals[i] += cx.trees.misses - before
     if cx.fresh != r.fresh {
         r.fresh = cx.fresh
         if !cx.fits(r) { return 1 }
     }
-    let once = cx.impure || !r.memo
+    let once = cx.impure || !r.memo || r.direct[i]
     cx.masks(mut r, true)
     let rm = r.rm.clone()
     let a = cx.compile(mut r, leaf, once)
@@ -835,6 +910,9 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.sp0 = cx.sp
     r.insts = cx.plan.next.clone()
     r.roots = Vec.from_fn(r.insts.len(), { _ => cx.trees.root() })
+    r.evals = Vec.filled(r.insts.len(), 0)
+    r.split = Vec.filled(r.insts.len(), false)
+    r.direct = Vec.filled(r.insts.len(), false)
     cx.recluster(mut r, INFINITE)
     cx.level = 1
     for i in 0..total {
@@ -920,6 +998,8 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let hi = r.s.n
     let mark: u64 = 1
     let since: u64 = 0
+    let expanded: u64 = 0
+    let plan: u64 = 1
     r.rep.depth = if hi > 0 { 1 } else { 0 }
     while lo < hi {
         cx.level = r.rep.depth
@@ -932,12 +1012,21 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             if code == GO_DONE {
                 if !cx.flush(mut r)? { return cx.stopped(mut r) }
                 if r.p.id == mark {
-                    if mark == 1 { cx.regroup(mut r) } else {
-                        r.learned = r.memo
-                        cx.recluster(mut r, r.s.n - since)
-                        since = r.s.n
+                    let changed = false
+                    if mark == plan {
+                        if mark > 1 {
+                            changed = cx.adapt(mut r, mark - expanded)?
+                            r.learned = r.memo && mark > 256
+                            cx.recluster(mut r, r.s.n - since)
+                            since = r.s.n
+                        }
+                        expanded = mark
+                        plan = if mark == 1 { 256 } else { mark * 8 }
                     }
-                    mark = if mark == 1 { 2048 } else { mark * 8 }
+                    cx.regroup(mut r)
+                    r.cur = INFINITE
+                    // What new instances look at first shows after one state.
+                    mark = if changed { mark + 1 } else { plan }
                 }
                 if r.stale { r.renew() }
                 if r.p.id == hi { break }

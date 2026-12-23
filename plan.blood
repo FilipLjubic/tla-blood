@@ -6,7 +6,7 @@ priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
     let n = cx.top(name)?
     cx.wrap(n)
     let size = cx.nslots
-    (Act { node: n, size, fp: cx.frame(size, 0) }, size)
+    (act_of(n, size, cx.frame(size, 0)), size)
 }
 
 priv fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
@@ -54,7 +54,10 @@ priv fn Cx.spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Sto
 
 /// LET whose definitions are all constant.
 priv fn Cx.fixed_lets(cx: Cx, x: Ir) -> bool {
-    for i in 0..x.b.to_u64() { if cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()].lvl != 0 { return false } }
+    for i in 0..x.b.to_u64() {
+        let y = cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()]
+        if y.lvl != 0 || y.fl & FL_IMPURE != 0 { return false }
+    }
     true
 }
 
@@ -73,7 +76,88 @@ priv fn Cx.split_or(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
         cx.bind_lets(x, fp)
         return cx.split_or(x.c, fp, size, mut out)?
     }
-    out.push(Act { node: n, size, fp })
+    out.push(act_of(n, size, fp))
+}
+
+/// Splits an action further, also over what stands inside its conjuncts, into at most `most` pieces;
+/// the action itself when that is not possible.
+pub fn Cx.split_deep(mut cx: Cx, a: Act, most: u64) -> Vec<Act> fails { Stop } {
+    let todo: Vec<Part> = []
+    if a.n == 0 { todo.push(Part { node: a.node, size: a.size, fp: a.fp, item: NONE }) } else {
+        for i in 0..a.n { todo.push(cx.parts[(a.from + a.n - 1 - i).to_u64()]) }
+    }
+    let out: Vec<Act> = []
+    cx.split_parts([], todo, most, mut out)?
+    out
+}
+
+/// The action `pre` /\ `todo`, where `todo` is in reverse order, split into `out`.
+priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, mut out: Vec<Act>) fails { Stop } {
+    let done = pre.clone()
+    let left = todo.clone()
+    loop {
+        if left.len() == 0 { break }
+        let p = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        let x = cx.ir[p.node.to_u64()]
+        if p.item != NONE {
+            done.push(p)
+            continue
+        }
+        if x.op == .And {
+            let i = x.b.to_u64()
+            while i > 0 {
+                i -= 1
+                left.push(Part { node: cx.xs[x.a.to_u64() + i], size: p.size, fp: p.fp, item: NONE })
+            }
+            continue
+        }
+        if x.op == .Let {
+            done.push(Part { node: p.node, size: p.size, fp: p.fp, item: BIND_ITEM })
+            left.push(Part { node: x.c, size: p.size, fp: p.fp, item: NONE })
+            continue
+        }
+        if x.op == .Call {
+            let op = cx.ops[x.a.to_u64()]
+            let fixed = !op.memo && op.fl & FL_REC == 0 && x.lvl > 1
+            for i in 0..x.c.to_u64() {
+                let y = cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()]
+                if y.lvl != 0 || y.fl & FL_IMPURE != 0 { fixed = false }
+            }
+            if fixed {
+                let f = cx.enter(x, op, p.fp)?
+                left.push(Part { node: op.body, size: op.nslots, fp: f, item: NONE })
+                continue
+            }
+        }
+        if x.op == .Or && x.lvl > 1 && out.len() + x.b.to_u64() <= most {
+            for i in 0..x.b.to_u64() {
+                let more = left.clone()
+                more.push(Part { node: cx.xs[x.a.to_u64() + i], size: p.size, fp: p.fp, item: NONE })
+                cx.split_parts(done, more, most, mut out)?
+            }
+            return
+        }
+        if x.op == .Any && x.lvl > 1 && cx.fixed_binders(x, p.fp)? {
+            let frames = cx.spread(x, p.fp, p.size)?
+            if out.len() + frames.len() <= most {
+                for f in frames {
+                    let more = left.clone()
+                    more.push(Part { node: x.c, size: p.size, fp: f, item: NONE })
+                    cx.split_parts(done, more, most, mut out)?
+                }
+                return
+            }
+        }
+        done.push(p)
+    }
+    if done.len() == 1 && done[0].item == NONE {
+        out.push(act_of(done[0].node, done[0].size, done[0].fp))
+        return
+    }
+    let from = cx.parts.len().to_u32()
+    for p in done { cx.parts.push(p) }
+    out.push(Act { node: NONE, size: 0, fp: 0, from, n: done.len().to_u32() })
 }
 
 /// Splits a state formula into conjuncts.
@@ -100,7 +184,7 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
             return cx.split_and(op.body, f, op.nslots, mut out)?
         }
     }
-    out.push(Act { node: n, size, fp })
+    out.push(act_of(n, size, fp))
 }
 
 /// One conjunct of the specification formula.
@@ -111,7 +195,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         return
     }
     if x.lvl <= 1 {
-        cx.plan.init.push(Act { node: n, size, fp })
+        cx.plan.init.push(act_of(n, size, fp))
         return
     }
     if x.op == .All && cx.fixed_binders(x, fp)? {
@@ -133,7 +217,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         }
     }
     if x.op == .Wf || x.op == .Sf {
-        cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: Act { node: x.a, size, fp }, act: Act { node: x.b, size, fp } })
+        cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: act_of(x.a, size, fp), act: act_of(x.b, size, fp) })
         return
     }
     if x.op == .If && cx.ir[x.a.to_u64()].lvl == 0 { return cx.spec_part(if cx.evalb(x.a, fp)? { x.b } else { x.c }, fp, size)? }
@@ -152,7 +236,7 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
         return
     }
     if x.lvl <= 1 {
-        cx.plan.implied_init.push(Act { node: n, size, fp })
+        cx.plan.implied_init.push(act_of(n, size, fp))
         return
     }
     if x.op == .All && cx.fixed_binders(x, fp)? {
@@ -166,16 +250,16 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
     if x.op == .Always {
         let a = cx.ir[x.a.to_u64()]
         if a.op == .SqAct {
-            cx.plan.implied.push(Act { node: x.a, size, fp })
+            cx.plan.implied.push(act_of(x.a, size, fp))
             return
         }
         if a.lvl <= 1 {
-            cx.plan.invs.push(Act { node: x.a, size, fp })
+            cx.plan.invs.push(act_of(x.a, size, fp))
             cx.plan.inv_names.push(name)
             return
         }
     }
-    cx.plan.live.push(Act { node: n, size, fp })
+    cx.plan.live.push(act_of(n, size, fp))
 }
 
 /// Fills `cx.plan` from the configuration.
