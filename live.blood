@@ -3135,6 +3135,11 @@ pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
         }
         fair_ids.push(id)
     }
+    let raw_copy = cx.plan.fair_raw.clone()
+    for fr in raw_copy {
+        let id = cx.lower_temp(mut pool, fr.node, fr.fp, fr.size, mut lets, next_acts)?
+        fair_ids.push(id)
+    }
     let live_copy = cx.plan.live.clone()
     for pr in live_copy {
         let id = cx.lower_temp(mut pool, pr.node, pr.fp, pr.size, mut lets, next_acts)?

@@ -96,6 +96,7 @@ pub struct Plan {
     pub next: Vec<Act>
     pub has_next: bool
     pub fair: Vec<Fair>
+    pub fair_raw: Vec<Act>
     pub invs: Vec<Act>
     pub inv_names: Vec<u32>
     pub constraints: Vec<Act>
@@ -261,7 +262,7 @@ pub fn Cx.new() -> Cx {
     let none = act_of(NONE, 0, 0)
     Cx {
         plan: Plan {
-            init: [], next: [], has_next: false, fair: [], invs: [], inv_names: [], constraints: [], act_constraints: [], implied: [],
+            init: [], next: [], has_next: false, fair: [], fair_raw: [], invs: [], inv_names: [], constraints: [], act_constraints: [], implied: [],
             implied_init: [], implied_names: [], implied_init_names: [], live: [], live_names: [], view: none, view_vars: [], symmetry: UNDEF,
             posts: [], post_names: [], possible: [], possible_names: [], possible_is_action: []
         },

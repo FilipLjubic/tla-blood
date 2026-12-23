@@ -614,6 +614,11 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
             cx.plan.next = move out
             return
         }
+        if a.op == .Event || a.op == .Wf || a.op == .Sf {
+            cx.plan.fair_raw.push(act_of(n, size, fp))
+            return
+        }
+        return stop<()>(75, "TLC cannot handle the temporal formula [](...) in SPECIFICATION.")?
     }
     if x.op == .Wf || x.op == .Sf {
         cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: act_of(x.a, size, fp), act: act_of(x.b, size, fp) })
@@ -622,6 +627,10 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
     if x.op == .If && cx.ir[x.a.to_u64()].lvl == 0 { return cx.spec_part(if cx.evalb(x.a, fp)? { x.b } else { x.c }, fp, size)? }
     if x.op == .Imp && cx.ir[x.a.to_u64()].lvl == 0 {
         if cx.evalb(x.a, fp)? { cx.spec_part(x.b, fp, size)? }
+        return
+    }
+    if x.lvl == 3 {
+        cx.plan.fair_raw.push(act_of(n, size, fp))
         return
     }
     stop<()>(150, "The specification has a part of a form that is not supported")?
