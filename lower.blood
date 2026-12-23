@@ -1231,10 +1231,9 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
                 let sp = cx.sp
                 let cv = try cx.evalb(c, 0)
                 cx.sp = sp
-                match move cv {
-                    .Ok(true) => return cx.lower(x.b, s)?
-                    .Ok(false) => return cx.lower(x.c, s)?
-                    .Err(_) => {}
+                if cv is .Ok(yes) {
+                    if cx.ast_level(if yes { x.c } else { x.b }, cx.ctxs[cx.cur.to_u64()].module, 0) > 0 { cx.cut = true }
+                    return cx.lower(if yes { x.b } else { x.c }, s)?
                 }
             }
             let a = cx.lower(x.b, s)?

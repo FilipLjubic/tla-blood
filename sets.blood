@@ -177,6 +177,13 @@ priv fn Cx.read_known_cand(mut cx: Cx, p: u64, part: u64, c: u64) {
 
 priv fn Cx.read_all(mut cx: Cx, p: u64, part: u64) { for c in 0..cx.places[p].slots.len() { cx.touch_bits(3 * cx.places[p].slots[c].to_u64() + part, ALL) } }
 
+/// Puts the candidates `c` on top of those being gone through; where they begin.
+priv fn Cx.pick(mut cx: Cx, c: u64) -> u64 {
+    let base = cx.picks.len()
+    for j in 0..cx.cands[c].list.len() { cx.picks.push(cx.cands[c].list[j].to_u64() | if cx.cands[c].sure[j] { 1u64 << 32 } else { 0 }) }
+    base
+}
+
 /// Builds the set kept at shape `s`.
 pub fn Cx.build_set(mut cx: Cx, s: u64, part: u64) -> u64 {
     let p = cx.shapes[s].slot.to_u64()
@@ -908,15 +915,15 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64, mo
         if !r { cx.read_known_cand(p, part, c) }
         return r
     }
-    let list = cx.cands[c].list.clone()
-    let sure = cx.cands[c].sure.clone()
+    let base = cx.pick(c)
     let a = cx.alts()
-    for j in 0..list.len() {
-        if !cx.peek(p, list[j], part) { continue }
-        let _ = cx.has_elem(p, list[j], part)
-        let r = sure[j]
+    for j in base..base + clen {
+        let e = (cx.picks[j] & 0xffff_ffff).to_u32()
+        if !cx.peek(p, e, part) { continue }
+        let _ = cx.has_elem(p, e, part)
+        let r = cx.picks[j] >> 32 != 0
         if !r {
-            let v = cx.elem_value(u, list[j])
+            let v = cx.elem_value(u, e)
             r = true
             for k in 0..sifts.len() - 1 {
                 cx.bind(sifts[k].t, v, sifts[k].fp)?
@@ -931,11 +938,13 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64, mo
             }
         }
         if r {
+            cx.picks.truncate(base)
             cx.decided(a)
             return true
         }
         cx.next_alt(mut a)
     }
+    cx.picks.truncate(base)
     cx.undecided(a)
     cx.read_known_cand(p, part, c)
     false
@@ -1003,20 +1012,20 @@ pub fn Cx.filter_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
     let c = cx.matter([under(x, 0, fp, true)], u)?
-    let mask = cx.cands[c].mask.clone()
-    cx.read_known(p, part_of(s), mask)
-    let list = cx.cands[c].list.clone()
-    let sure = cx.cands[c].sure.clone()
+    cx.read_known_cand(p, part_of(s), c)
+    let from = cx.pick(c)
     let base = cx.v.tmp.len()
-    for j in 0..list.len() {
-        if !cx.peek(p, list[j], part_of(s)) { continue }
-        let e = cx.elem_value(u, list[j])
-        if !sure[j] {
+    for j in from..from + cx.cands[c].list.len() {
+        let i = (cx.picks[j] & 0xffff_ffff).to_u32()
+        if !cx.peek(p, i, part_of(s)) { continue }
+        let e = cx.elem_value(u, i)
+        if cx.picks[j] >> 32 == 0 {
             cx.bind(x.a.to_u64(), e, fp)?
             if !(cx.evalb(x.c, fp)?) { continue }
         }
         cx.v.tmp.push(e)
     }
+    cx.picks.truncate(from)
     cx.v.mk_sorted_set(base)
 }
 
@@ -1130,18 +1139,23 @@ pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
         cx.bind(x.a.to_u64(), v, fp)?
         return if cx.evalb(x.c, fp)? { v } else { UNDEF }
     }
-    let list = cx.cands[c].list.clone()
-    let sure = cx.cands[c].sure.clone()
+    let base = cx.pick(c)
     // One that is unknown so far could come before the others.
     cx.read_known(p, part_of(s), [])
-    for j in 0..list.len() {
-        if !cx.has_elem(p, list[j], part_of(s)) { continue }
-        let e = cx.elem_value(u, list[j])
-        if sure[j] { return e }
-        cx.bind(x.a.to_u64(), e, fp)?
-        if cx.evalb(x.c, fp)? { return e }
+    let out = UNDEF
+    for j in base..base + clen {
+        let i = (cx.picks[j] & 0xffff_ffff).to_u32()
+        if !cx.has_elem(p, i, part_of(s)) { continue }
+        let e = cx.elem_value(u, i)
+        if cx.picks[j] >> 32 == 0 {
+            cx.bind(x.a.to_u64(), e, fp)?
+            if !cx.evalb(x.c, fp)? { continue }
+        }
+        out = e
+        break
     }
-    UNDEF
+    cx.picks.truncate(base)
+    out
 }
 
 // ---------------------------------------------------------------- writing
@@ -1183,10 +1197,11 @@ pub fn Cx.write_set(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
     }
     if !is_set_kind(cx.v.kind(x)) || !cx.v.finite(x) { return cx.reshape(s)? }
     let e = cx.v.explicit(x)?
-    let want: Vec<u32> = Vec.filled(cx.unis[u].chunks, 0)
+    cx.want.clear()
+    for _ in 0..cx.unis[u].chunks { cx.want.push(0) }
     for i in 0..cx.v.set_len(e) {
         let j = cx.elem(u, cx.v.set_at(e, i))?.to_u64()
-        want[j / CHUNK] = want[j / CHUNK] | 1u32 << (j % CHUNK).to_u32()
+        cx.want[j / CHUNK] = cx.want[j / CHUNK] | 1u32 << (j % CHUNK).to_u32()
     }
-    for c in 0..cx.places[p].slots.len() { cx.put(cx.places[p].slots[c], 0, want[c]) }
+    for c in 0..cx.places[p].slots.len() { cx.put(cx.places[p].slots[c], 0, cx.want[c]) }
 }

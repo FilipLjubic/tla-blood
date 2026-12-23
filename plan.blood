@@ -3,6 +3,7 @@ namespace ttlab
 
 /// Top-level definition `name` in a frame of its own; the second part is the frame size.
 priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
+    cx.cut = false
     let n = cx.top(name)?
     cx.wrap(n)
     let size = cx.nslots
@@ -735,7 +736,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
 
 /// Whether the formula `n` that the configuration names is a constant and TRUE. Any other constant is refused.
 priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fails { Stop } {
-    if cx.ir[n.to_u64()].lvl != 0 { return false }
+    if cx.ir[n.to_u64()].lvl != 0 || cx.cut { return false }
     let sp = cx.sp
     cx.impure = false
     let r = try cx.evalf(n, fp)

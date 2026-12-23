@@ -23,20 +23,30 @@ pub fn Cx.alts(mut cx: Cx) -> Alts {
 pub fn Cx.next_alt(mut cx: Cx, mut a: Alts) {
     let n = cx.log.len()
     if n == a.prev { return }
+    if cx.pins.len() > a.pins { cx.mark_pinned(a, a.prev) }
     for i in a.prev..n {
         let (at, m) = cx.log[i]
-        if !cx.pinned(a, i) { cx.got[at.to_u64()] = cx.got[at.to_u64()] & ~m }
+        if cx.pins.len() == a.pins || !cx.marks[i - a.prev] { cx.got[at.to_u64()] = cx.got[at.to_u64()] & ~m }
     }
     a.prev = n
 }
 
-/// Whether read `i` belongs to a definition from outside the alternatives, whose value is kept.
-priv fn Cx.pinned(cx: Cx, a: Alts, i: u64) -> bool {
-    for j in a.pins..cx.pins.len() {
-        let p = cx.pins[j]
-        if p.2 < a.tick && p.0.to_u64() <= i && i < p.1.to_u64() { return true }
+/// Tells in `marks` which reads from `from` on belong to definitions from outside the alternatives, whose
+/// values are kept. Later pins never end before earlier ones.
+priv fn Cx.mark_pinned(mut cx: Cx, a: Alts, from: u64) {
+    let n = cx.log.len()
+    while cx.marks.len() < n - from { cx.marks.push(false) }
+    let j = cx.pins.len()
+    let least = n
+    let i = n
+    while i > from {
+        i -= 1
+        while j > a.pins && cx.pins[j - 1].1.to_u64() > i {
+            j -= 1
+            if cx.pins[j].2 < a.tick && cx.pins[j].0.to_u64() < least { least = cx.pins[j].0.to_u64() }
+        }
+        cx.marks[i - from] = least <= i
     }
-    false
 }
 
 /// The current alternative decides: what the ones before it looked at does not matter.
@@ -52,9 +62,10 @@ pub fn Cx.decided(mut cx: Cx, a: Alts) {
             }
         } else {
             let at: Vec<u32> = Vec.with_capacity(n + 1 - a.start)
+            cx.mark_pinned(a, a.start)
             for i in a.start..n {
                 at.push(to.to_u32())
-                if i >= a.prev || cx.pinned(a, i) {
+                if i >= a.prev || cx.marks[i - a.start] {
                     cx.log[to] = cx.log[i]
                     to += 1
                 }

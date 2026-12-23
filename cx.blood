@@ -168,6 +168,8 @@ pub struct Cx {
 
     pub kids: Vec<u32>
     pub low0: u32
+    /// A branch that looks at the state was left out of what was lowered.
+    pub cut: bool
     pub cur: u32
     pub depth: u32
     pub flevel: u32
@@ -187,6 +189,10 @@ pub struct Cx {
     pub tick: u64
     pub nested: u64
     pub pins: Vec<(u32, u32, u64)>
+    pub marks: Vec<bool>
+    /// Candidates being gone through, those of inner loops on top: elements, with bit 32 set for sure ones.
+    pub picks: Vec<u64>
+    want: Vec<u32>
     pub entries: Vec<Entry>
     pub primed: bool
     /// Next values come from the second part of `cs` instead of `nxt`.
@@ -318,10 +324,10 @@ pub fn Cx.new() -> Cx {
             posts: [], post_names: [], possible: [], possible_names: [], possible_is_action: []
         },
         sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
-        ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], src: [], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
+        ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], cut: false, src: [], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
         insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, ready_stack: [], ready_back: NONE,
-        st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], entries: no_entries(), primed: false, given: false, init: false, nxt: [], prior: [], mids: [], within: false, over: false, ghosts: 0, trail: [], tests: Tests.new(), left: 0, impure: false, conts: [], parts: [], sets: [], patches: [], grows: [], within_any: 0,
+        st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], marks: [], picks: [], want: [], entries: no_entries(), primed: false, given: false, init: false, nxt: [], prior: [], mids: [], within: false, over: false, ghosts: 0, trail: [], tests: Tests.new(), left: 0, impure: false, conts: [], parts: [], sets: [], patches: [], grows: [], within_any: 0,
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, calls: Map.new(), called: [], titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, epochs: 0, let_node: Map.new(), forking: Map.new(), forked: [], w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,

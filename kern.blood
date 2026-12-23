@@ -44,11 +44,13 @@ pub struct Spots {
     pub cells: Vec<u64>
     pub one: bool
     pub set_only: bool
+    /// Entries that a cache does not grow beyond.
+    most: u64
 }
 
-pub fn Spots.new(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: false } }
+pub fn Spots.new(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: false, most: 1 << 16 } }
 
-pub fn Spots.new_set(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: true } }
+pub fn Spots.new_set(one: bool, most: u64) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: true, most } }
 
 pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
     s.of.push(of)
@@ -155,7 +157,7 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
     if s.cells[c] != 0 {
         s.lost[i] += 1
         let size = 1u64 << (64 - s.hot[4 * i + 2])
-        if s.lost[i].to_u64() * 4 > size && size < 1 << 16 {
+        if s.lost[i].to_u64() * 4 > size && size < s.most {
             s.enlarge(i)
             c = s.cell(i, x)
         }
@@ -204,6 +206,8 @@ pub struct Kern {
     pub go: Spots
     pub ok: Spots
     pub part: Spots
+    /// Steps for which a check is known to hold, one cache per compiled successor and check.
+    pub step: Spots
     /// Instances grouped by the slot they look at first: `disp[gbase + code]` is a list of caches to
     /// ask, or 0 when it has not been made yet. From group `nv` on there is a list for each bit instead,
     /// asked while the bit is set.

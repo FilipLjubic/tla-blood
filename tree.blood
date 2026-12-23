@@ -66,6 +66,56 @@ pub fn Trees.walk(f: Trees, at: u64, cs: Vec<u32>, mut log: Vec<(u32, u32)>) -> 
     n
 }
 
+/// Where entry `e` of `cs` is in a packed state: part, word, shift, field.
+pub fn seat(part: u64, word: u64, shift: u64, field: u64) -> u64 { part << 62 | word << 38 | shift << 32 | field }
+
+/// `walk` for a formula about the packed state `a` alone; `seats` tells where the entries are.
+/// Adds the bits that it tests to `rm`.
+pub fn Trees.walk_packed(f: Trees, at: u64, seats: Vec<u64>, a: [u64], mut rm: Vec<u64>) -> u32 {
+    let n = f.t[at]
+    while n & LEAF == 0 && n != 0 {
+        let e = seats[f.t[n.to_u64()].to_u64()]
+        let m = f.t[n.to_u64() + 1]
+        let w = e >> 38 & 0xff_ffff
+        let by = e >> 32 & 63
+        let all = e & 0xffff_ffff
+        rm[w] = rm[w] | (m.to_u64() & all) << by
+        n = f.step(n.to_u64(), (a[w] >> by & all).to_u32() & m)
+    }
+    n
+}
+
+/// `walk_packed` for a step that keeps the bits `kept` of `a`: adds to `rm` what of `a` alone decides where
+/// this goes for steps that write the same.
+pub fn Trees.walk_step(f: Trees, at: u64, seats: Vec<u64>, a: [u64], b: [u64], kept: Vec<u64>, mut rm: Vec<u64>) -> u32 {
+    let n = f.t[at]
+    while n & LEAF == 0 && n != 0 {
+        let e = seats[f.t[n.to_u64()].to_u64()]
+        let m = f.t[n.to_u64() + 1]
+        let w = e >> 38 & 0xff_ffff
+        let by = e >> 32 & 63
+        let all = e & 0xffff_ffff
+        let part = e >> 62
+        let bits = (m.to_u64() & all) << by
+        let c: u64 = 0
+        if part == 0 {
+            c = a[w] >> by & all
+            rm[w] = rm[w] | bits
+        } else if part == 1 {
+            c = b[w] >> by & all
+            rm[w] = rm[w] | bits & kept[w]
+        } else {
+            c = (a[w] ^ b[w]) >> by & all
+            if part == 2 { rm[w] = rm[w] | bits & ~kept[w] } else {
+                if c != 0 { c = 1 }
+                if (all << by) & ~kept[w] != 0 { rm[w] = rm[w] | all << by }
+            }
+        }
+        n = f.step(n.to_u64(), c.to_u32() & m)
+    }
+    n
+}
+
 /// The entry that the tree at link `at` branches on, by whole values or by one bit, with the mask.
 pub fn Trees.branch(f: Trees, at: u64) -> Option<(u32, u32)> {
     let n = f.t[at]
@@ -211,6 +261,7 @@ pub fn Cx.fresh_eval(mut cx: Cx) {
     cx.impure = false
     cx.nested = 0
     cx.pins.clear()
+    cx.picks.clear()
     cx.v.rec_gen += 1
 }
 
