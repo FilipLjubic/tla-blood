@@ -785,7 +785,11 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails {
         return
     }
     if x.op == .All && cx.fixed_binders(x, fp)? {
-        for f in cx.spread(x, fp, size)? { cx.prop_part(x.c, f, size, name)? }
+        let frames = cx.spread(x, fp, size)?
+        if frames.len() == 0 {
+            return stop(77, "Temporal formula is a tautology (its negation is unsatisfiable).")?
+        }
+        for f in frames { cx.prop_part(x.c, f, size, name)? }
         return
     }
     if x.op == .Let && cx.fixed_lets(x) {
