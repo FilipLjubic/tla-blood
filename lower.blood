@@ -2184,12 +2184,32 @@ priv fn Cx.bang_arity(mut cx: Cx, x: Node, s: u32) -> u32 {
     if op == NONE {
         if cx.resolve(cx.cur, fp.a) is .Some(b) { if b.k == B_OP { op = b.a } }
     }
-    if op != NONE && cx.ops[op.to_u64()].def != NONE {
-        let d = cx.ops[op.to_u64()].def.to_u64()
-        let fctx = cx.ops[op.to_u64()].ctx
-        let cur_s = cx.ops[op.to_u64()].scope
-        let e = cx.ast.defs[d].body
-        if fp.k != .Call { need += cx.ast.defs[d].params.len().to_u32() }
+    let e = NONE
+    let fctx = cx.cur
+    let cur_s = NONE
+    if start_scope != NONE {
+        let le = cx.lookup(start_scope, fp.a)
+        if le != NONE && op == NONE {
+            let sc = cx.scopes[le.to_u64()]
+            if sc.kind == S_LET {
+                e = sc.b
+                fctx = sc.c
+                cur_s = sc.d
+            } else if sc.kind == S_SUB {
+                e = sc.a
+                fctx = sc.b
+                cur_s = sc.d
+            }
+        }
+    }
+    if e != NONE || (op != NONE && cx.ops[op.to_u64()].def != NONE) {
+        if e == NONE {
+            let d = cx.ops[op.to_u64()].def.to_u64()
+            fctx = cx.ops[op.to_u64()].ctx
+            cur_s = cx.ops[op.to_u64()].scope
+            e = cx.ast.defs[d].body
+            if fp.k != .Call { need += cx.ast.defs[d].params.len().to_u32() }
+        }
         for i in idx + 1..x.b {
             let p = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
             if p.k == .Num {
@@ -2247,6 +2267,8 @@ priv fn Cx.bang_arity(mut cx: Cx, x: Node, s: u32) -> u32 {
                 e = ln.b
             }
         }
+        let end_u = cx.unwrap_label(e)
+        if cx.ast.nodes[end_u.to_u64()].k == .Lambda { need += cx.ast.nodes[end_u.to_u64()].b }
     }
     cx.cur = old
     need
@@ -2442,6 +2464,11 @@ priv fn Cx.subexpr_step_num(mut cx: Cx, e: u32, k: u64, ctx: u32, mut s: u32) ->
             }
         }
         .Prime => { if idx == 0 { return y.a } }
+        .Bang => {
+            let first = cx.ast.nodes[cx.ast.extra[y.a.to_u64()].to_u64()]
+            if first.k == .Call && idx < first.c.to_u64() { return cx.ast.extra[first.b.to_u64() + idx] }
+            if first.k == .Name && idx == 0 { return cur }
+        }
         _ => {}
     }
     stop(150, "Subexpression index !$k is out of range (${cx.at(cur)})")?
@@ -2449,6 +2476,10 @@ priv fn Cx.subexpr_step_num(mut cx: Cx, e: u32, k: u64, ctx: u32, mut s: u32) ->
 
 priv fn Cx.binder_names(cx: Cx, y: Node) -> Vec<u32> {
     let out: Vec<u32> = []
+    if y.k == .Lambda {
+        for i in 0..y.b { out.push(cx.ast.extra[(y.a + i).to_u64()]) }
+        return out
+    }
     for i in 0..y.b {
         let bn = cx.ast.nodes[cx.ast.extra[(y.a + i).to_u64()].to_u64()]
         for j in 0..bn.b { out.push(cx.ast.extra[(bn.a + j).to_u64()]) }
@@ -2524,15 +2555,29 @@ priv fn Cx.lower_part(mut cx: Cx, x: Node, start_idx: u32, tail_args: Vec<Arg>, 
     let op = NONE
     let fctx = cx.cur
     let fscope: u32 = NONE
+    let e = NONE
+    let cur_s = NONE
+    let tpos: u64 = 0
     if def_scope != NONE {
         let le = cx.lookup(def_scope, first.a)
-        if le != NONE && cx.scopes[le.to_u64()].kind == S_OP {
-            op = cx.scopes[le.to_u64()].a
-            fctx = cx.ops[op.to_u64()].ctx
-            fscope = cx.ops[op.to_u64()].scope
+        if le != NONE {
+            let sc = cx.scopes[le.to_u64()]
+            if sc.kind == S_OP {
+                op = sc.a
+                fctx = cx.ops[op.to_u64()].ctx
+                fscope = cx.ops[op.to_u64()].scope
+            } else if sc.kind == S_LET {
+                e = sc.b
+                fctx = sc.c
+                cur_s = sc.d
+            } else if sc.kind == S_SUB {
+                e = sc.a
+                fctx = sc.b
+                cur_s = sc.d
+            }
         }
     }
-    if op == NONE {
+    if e == NONE && op == NONE {
         if cx.resolve(cx.cur, first.a) is .Some(b) {
             if b.k == B_OP {
                 op = b.a
@@ -2541,13 +2586,14 @@ priv fn Cx.lower_part(mut cx: Cx, x: Node, start_idx: u32, tail_args: Vec<Arg>, 
             }
         }
     }
-    if op == NONE || cx.ops[op.to_u64()].def == NONE { return stop(150, "Unknown name ${cx.name(first.a)} before !")? }
-    let def_id = cx.ops[op.to_u64()].def.to_u64()
-    let tpos: u64 = 0
-    let e = cx.ast.defs[def_id].body
-    let params = cx.ast.defs[def_id].params.clone()
-    let cur_s = cx.bind_sub_params(fscope, params, tail_args, tpos, first, old_ctx, start_scope)?
-    if first.k != .Call { tpos += cx.ast.defs[def_id].params.len() }
+    if e == NONE {
+        if op == NONE || cx.ops[op.to_u64()].def == NONE { return stop(150, "Unknown name ${cx.name(first.a)} before !")? }
+        let def_id = cx.ops[op.to_u64()].def.to_u64()
+        e = cx.ast.defs[def_id].body
+        let params = cx.ast.defs[def_id].params.clone()
+        cur_s = cx.bind_sub_params(fscope, params, tail_args, tpos, first, old_ctx, start_scope)?
+        if first.k != .Call { tpos += cx.ast.defs[def_id].params.len() }
+    }
     for i in start_idx + 1..x.b {
         let p = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
         if p.k == .Num {
@@ -2574,7 +2620,7 @@ priv fn Cx.lower_part(mut cx: Cx, x: Node, start_idx: u32, tail_args: Vec<Arg>, 
         if (p.k == .Call && pname == "(") || (p.k == .Name && pname == "@") {
             let cur = cx.unwrap_label(e)
             let y = cx.ast.nodes[cur.to_u64()]
-            if y.k != .Forall && y.k != .Exists && y.k != .TForall && y.k != .TExists && y.k != .Choose && y.k != .Filter && y.k != .MapSet && y.k != .Fcn {
+            if y.k != .Forall && y.k != .Exists && y.k != .TForall && y.k != .TExists && y.k != .Choose && y.k != .Filter && y.k != .MapSet && y.k != .Fcn && y.k != .Lambda {
                 return stop(150, "Cannot apply subexpression arguments (${cx.at(cur)})")?
             }
             let bnames = cx.binder_names(y)
@@ -2627,6 +2673,14 @@ priv fn Cx.lower_part(mut cx: Cx, x: Node, start_idx: u32, tail_args: Vec<Arg>, 
             continue
         }
         return stop(150, "Unknown subexpression label $pname (${cx.at(cur)})")?
+    }
+    let end_u = cx.unwrap_label(e)
+    let end_n = cx.ast.nodes[end_u.to_u64()]
+    if end_n.k == .Lambda && tpos + end_n.b.to_u64() <= tail_args.len() {
+        let bps: Vec<Param> = []
+        for j in 0..end_n.b { bps.push(Param { name: cx.ast.extra[(end_n.a + j).to_u64()], arity: 0 }) }
+        cur_s = cx.bind_sub_params(cur_s, bps, tail_args, tpos, Node { k: .Name, loc: end_n.loc, a: 0, b: 0, c: 0 }, old_ctx, start_scope)?
+        e = end_n.c
     }
     cx.lower_at(e, fctx, cur_s)?
 }
