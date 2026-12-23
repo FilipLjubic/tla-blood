@@ -69,6 +69,7 @@ priv fn Cx.slot_slow(mut cx: Cx, i: u64, x: u64) -> u64 {
     if r == UNDEF { return UNDEF }
     if cx.peeked && cx.blind { return cx.v.set_err(BLIND, "") }
     cx.pin(a, cx.born[i])
+    if cx.init { cx.trail.push((i, x)) }
     cx.st[i] = r
     r
 }
@@ -3083,6 +3084,7 @@ priv fn Cx.var_value_r(mut cx: Cx, v: u64, next: bool) -> u64 {
     if cx.init || (next && !cx.given) {
         if cx.blind { return cx.blind_r() }
         let x = cx.nxt[v]
+        if cx.tests.on { cx.tests.look(v) }
         if x == UNDEF {
             let vname = if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }
             return cx.v.set_err(75, "In evaluation, the variable $vname${if cx.init { "" } else { "'" }} is undefined")

@@ -20,7 +20,7 @@ priv fn Cx.run_cont(mut cx: Cx, k: u32) -> bool fails { Stop } {
         return cx.run_cont(c.next)?
     }
     if c.item == CELLS_ITEM { return cx.assign(c.node.to_u64(), lazy(0, cx.var_shape[c.node.to_u64()]), c.next)? }
-    if cx.left == 0 { return if cx.rest_holds(k)? { cx.emit()? } else { false } }
+    if cx.left == 0 { return if (if k != NONE && cx.conts[k.to_u64()].tree != 0 { cx.known_rest(k)? } else { cx.rest_holds(k)? }) { cx.emit()? } else { false } }
     if c.node & CHANGED != 0 {
         if cx.unchanged(c.node & 0x7fff_ffff, c.fp)? { return false }
         return cx.run_cont(c.next)?
@@ -28,6 +28,96 @@ priv fn Cx.run_cont(mut cx: Cx, k: u32) -> bool fails { Stop } {
     if c.item == UNCHANGED_ITEM { return cx.act_unchanged(c.node, c.fp, c.next)? }
     if c.item != NONE { return cx.act_all(c.node, c.fp, c.item, c.next)? }
     cx.act(c.node, c.fp, c.next)?
+}
+
+/// Answers of the conjuncts of Init that are left when all variables are assigned: for each such list a
+/// tree over the values of the variables that they look at, in the order in which they do.
+pub struct Tests {
+    /// Whether what is acted on now depends on the variables only, not on bound names.
+    pub plain: bool
+    /// By conjunct and the link for those after it: the word of `t` with the link to their tree.
+    links: Map<u64, u32>
+    /// A node is [variable, size, children..]; 0 is unknown, a leaf has LEAF and the answer.
+    t: Vec<u32>
+    vals: Vec<Dict>
+    /// Variables looked at by the evaluation that is on, and whether each of them was.
+    order: Vec<u32>
+    seen: Vec<bool>
+    pub on: bool
+}
+
+pub fn Tests.new() -> Tests { Tests { plain: false, links: Map.new(), t: [], vals: [], order: [], seen: [], on: false } }
+
+/// Gets ready for `vars` variables.
+pub fn Tests.open(mut s: Tests, vars: u64) {
+    s.plain = true
+    s.t = [0]
+    s.vals = Vec.from_fn(vars, { _ => Dict { vals: [], table: Vec.filled(16, 0) } })
+    s.seen = Vec.filled(vars, false)
+}
+
+/// The link for conjunct `node` followed by those with link `next`.
+priv fn Tests.link(mut s: Tests, node: u32, next: u32) -> u32 {
+    let key = node.to_u64() << 32 | next.to_u64()
+    if s.links.get_cloned(key) is .Some(l) { return l }
+    let l = s.t.len().to_u32()
+    s.t.push(0)
+    s.links.insert(key, l)
+    l
+}
+
+pub fn Tests.look(mut s: Tests, v: u64) {
+    if s.seen[v] { return }
+    s.seen[v] = true
+    s.order.push(v.to_u32())
+}
+
+/// The link to follow at node `n` for value `x` of its variable, making room for it.
+priv fn Tests.child(mut s: Tests, at: u64, x: u64) -> u64 {
+    let n = s.t[at].to_u64()
+    let c = s.vals[s.t[n].to_u64()].id(x)
+    let size = s.t[n + 1]
+    if c < size { return n + 2 + c.to_u64() }
+    let to = s.t.len()
+    s.t.push(s.t[n])
+    s.t.push(0)
+    for i in 0..size.to_u64() { s.t.push(s.t[n + 2 + i]) }
+    while s.t.len() - to - 2 <= c.to_u64() || s.t.len() - to - 2 < 2 * size.to_u64() { s.t.push(0) }
+    s.t[to + 1] = (s.t.len() - to - 2).to_u32()
+    s.t[at] = to.to_u32()
+    to + 2 + c.to_u64()
+}
+
+/// `rest_holds` for conjuncts that have a link.
+priv fn Cx.known_rest(mut cx: Cx, k: u32) -> bool fails { Stop } {
+    let at = cx.conts[k.to_u64()].tree.to_u64()
+    let deep: u64 = 0
+    while cx.tests.t[at] != 0 && cx.tests.t[at] & LEAF == 0 {
+        at = cx.tests.child(at, cx.nxt[cx.tests.t[cx.tests.t[at].to_u64()].to_u64()])
+        deep += 1
+    }
+    if cx.tests.t[at] != 0 { return cx.tests.t[at] == LEAF | 1 }
+    let impure = cx.impure
+    cx.impure = false
+    cx.tests.order.clear()
+    for i in 0..cx.tests.seen.len() { cx.tests.seen[i] = false }
+    cx.tests.on = true
+    let r = try cx.rest_holds(k)
+    cx.tests.on = false
+    let ok = r?
+    if !cx.impure {
+        for i in deep..cx.tests.order.len() {
+            let n = cx.tests.t.len()
+            let v = cx.tests.order[i]
+            cx.tests.t.push(v)
+            cx.tests.t.push(0)
+            cx.tests.t[at] = n.to_u32()
+            at = cx.tests.child(at, cx.nxt[v.to_u64()])
+        }
+        cx.tests.t[at] = if ok { LEAF | 1 } else { LEAF }
+    }
+    cx.impure = cx.impure || impure
+    ok
 }
 
 /// With every variable assigned, what remains is a plain test.
@@ -93,9 +183,22 @@ priv fn Cx.all_from(mut cx: Cx, n: u32, fp: u64, item: u32) -> bool fails { Stop
     ok
 }
 
-priv fn Cx.cont(mut cx: Cx, node: u32, fp: u64, next: u32) -> u32 {
-    cx.conts.push(Cont { node, next, fp, item: NONE })
+pub fn Cx.cont(mut cx: Cx, node: u32, fp: u64, next: u32) -> u32 {
+    let tree: u32 = 0
+    if cx.tests.plain {
+        let after = if next == NONE { 0 } else { cx.conts[next.to_u64()].tree }
+        if next == NONE || after != 0 { tree = cx.tests.link(node, after) }
+    }
+    cx.conts.push(Cont { node, next, fp, item: NONE, tree })
     cx.conts.len().to_u32() - 1
+}
+
+/// What is acted on from here on may depend on bound names; returns how it was before.
+@inline
+priv fn Cx.bound(mut cx: Cx) -> bool {
+    let plain = cx.tests.plain
+    cx.tests.plain = false
+    plain
 }
 
 /// Makes `n` true in every possible way and runs continuation `k` for each; true means stop.
@@ -118,8 +221,18 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() { if cx.act(cx.xs[i], fp, k)? { return true } }
             false
         }
-        .Any => cx.act_any(x, fp, 0, k)?
-        .All => cx.act_all(n, fp, 0, k)?
+        .Any => {
+            let plain = cx.bound()
+            let r = cx.act_any(x, fp, 0, k)?
+            cx.tests.plain = plain
+            r
+        }
+        .All => {
+            let plain = cx.bound()
+            let r = cx.act_all(n, fp, 0, k)?
+            cx.tests.plain = plain
+            r
+        }
         .If => if cx.evalb(x.a, fp)? { cx.act(x.b, fp, k)? } else { cx.act(x.c, fp, k)? }
         .Imp => if cx.evalb(x.a, fp)? { cx.act(x.b, fp, k)? } else { cx.run_cont(k)? }
         .Case => {
@@ -131,8 +244,11 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             cx.act(x.c, fp, k)?
         }
         .Let => {
+            let plain = cx.bound()
             cx.bind_lets(x, fp)
-            cx.act(x.c, fp, k)?
+            let r = cx.act(x.c, fp, k)?
+            cx.tests.plain = plain
+            r
         }
         .Loc => {
             let v = cx.st[fp + x.a.to_u64()]
@@ -143,9 +259,12 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             let op = cx.ops[x.a.to_u64()]
             if op.memo || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
             let old = cx.sp
+            let plain = cx.tests.plain
+            if x.c > 0 || op.scope != NONE { cx.tests.plain = false }
             let f = cx.enter(x, op, fp)?
             let r = cx.act(op.body, f, k)?
             cx.sp = old
+            cx.tests.plain = plain
             r
         }
         .Eq => {
@@ -292,13 +411,34 @@ priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
         return err("The value of $vname is not a value")?
     }
     cx.nxt[v] = y
-    cx.v.rec_max_link = 0
-    cx.v.rec_gen += 1
     cx.left -= 1
+    if !cx.init {
+        let r = cx.run_cont(k)?
+        cx.left += 1
+        cx.nxt[v] = UNDEF
+        return r
+    }
+    let kept = cx.trail.len()
+    cx.moved_on()
     let r = cx.run_cont(k)?
     cx.left += 1
     cx.nxt[v] = UNDEF
+    cx.moved_on()
+    while cx.trail.len() > kept {
+        let (slot, definition) = cx.trail[cx.trail.len() - 1]
+        cx.st[slot] = definition
+        cx.trail.truncate(cx.trail.len() - 1)
+    }
     r
+}
+
+/// Drops what was worked out under other values of the variables in Init.
+@overflow(wrap)
+priv fn Cx.moved_on(mut cx: Cx) {
+    cx.v.rec_max_link = 0
+    cx.v.rec_gen += 1
+    cx.epochs += 1
+    cx.epoch = cx.epochs
 }
 
 priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { Stop } {
@@ -351,7 +491,7 @@ priv fn Cx.act_all(mut cx: Cx, n: u32, fp: u64, item: u32, k: u32) -> bool fails
         cx.bind(t, e, fp)?
     }
     let len = cx.conts.len()
-    cx.conts.push(Cont { node: n, next: k, fp, item: item + 1 })
+    cx.conts.push(Cont { node: n, next: k, fp, item: item + 1, tree: 0 })
     let r = cx.act(x.c, fp, len.to_u32())?
     cx.conts.truncate(len)
     let p: u64 = 0
@@ -413,7 +553,7 @@ priv fn Cx.act_unchanged(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { St
 
 /// Continuation for `UNCHANGED n`.
 priv fn Cx.cont_unchanged(mut cx: Cx, n: u32, fp: u64, next: u32) -> u32 {
-    cx.conts.push(Cont { node: n, next, fp, item: UNCHANGED_ITEM })
+    cx.conts.push(Cont { node: n, next, fp, item: UNCHANGED_ITEM, tree: 0 })
     cx.conts.len().to_u32() - 1
 }
 
@@ -435,7 +575,7 @@ pub fn Cx.act_all_ways(mut cx: Cx, a: Act) fails { Stop } {
     let k = NONE
     for i in 0..a.n {
         let p = cx.parts[(a.from + a.n - 1 - i).to_u64()]
-        cx.conts.push(Cont { node: p.node, next: k, fp: p.fp, item: p.item })
+        cx.conts.push(Cont { node: p.node, next: k, fp: p.fp, item: p.item, tree: 0 })
         k = cx.conts.len().to_u32() - 1
     }
     let _ = cx.run_cont(k)?

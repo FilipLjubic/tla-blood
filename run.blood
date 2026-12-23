@@ -1425,14 +1425,15 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.left = nv
     cx.inits.clear()
     cx.conts.clear()
+    if memo { cx.tests.open(nv) }
     let k = NONE
     let i = cx.plan.init.len()
     while i > 1 {
         i -= 1
-        cx.conts.push(Cont { node: cx.plan.init[i].node, next: k, fp: cx.plan.init[i].fp, item: NONE })
-        k = cx.conts.len().to_u32() - 1
+        k = cx.cont(cx.plan.init[i].node, cx.plan.init[i].fp, k)
     }
     if cx.plan.init.len() > 0 && nv > 0 { let _ = cx.act(cx.plan.init[0].node, cx.plan.init[0].fp, k)? }
+    cx.tests = Tests.new()
     cx.init = false
     cx.sp0 = cx.sp
     let total = if nv == 0 { 0 } else { cx.inits.len() / nv }

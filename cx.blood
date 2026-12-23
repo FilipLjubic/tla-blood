@@ -31,6 +31,8 @@ pub struct Cont {
     pub fp: u64
     /// Which element of \A comes next, or NONE.
     pub item: u32
+    /// Link to what is known about this and all that follows, see `Tests`; 0 for none.
+    pub tree: u32
 }
 
 /// f with f[key] replaced by val, or a set without the elements of key and with those of val, not yet built.
@@ -168,6 +170,10 @@ pub struct Cx {
     /// Unprimed variables are being assigned.
     pub init: bool
     pub nxt: Vec<u64>
+    /// Slots whose definition got its value since a variable was assigned in Init, with the definition.
+    pub trail: Vec<(u64, u64)>
+    /// What is known about the conjuncts of Init that only test, see `Tests`.
+    pub tests: Tests
     /// Variables that have no next value yet.
     pub left: u64
     /// The evaluation did something that must not be remembered.
@@ -257,7 +263,7 @@ pub fn Cx.new() -> Cx {
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
         insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, ready_stack: [], ready_back: NONE,
-        st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], entries: no_entries(), primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], sets: [], patches: [], grows: [], within_any: 0,
+        st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], entries: no_entries(), primed: false, given: false, init: false, nxt: [], trail: [], tests: Tests.new(), left: 0, impure: false, conts: [], parts: [], sets: [], patches: [], grows: [], within_any: 0,
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, epochs: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
