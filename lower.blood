@@ -1150,6 +1150,9 @@ priv fn Cx.config_override(mut cx: Cx, name: u32, module: str, allow_unqual: boo
         }
         if q == NONE && allow_unqual { hit = true }
     }
+    for t in cx.cfg.op_tables {
+        if t.name == name && (if t.module == NONE { allow_unqual } else { cx.v.names.text(t.module) == module }) { hit = true }
+    }
     if hit { return cx.config_bind(name, module, allow_unqual) }
     .None
 }
@@ -1285,7 +1288,7 @@ pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
             if cx.symbol_op(n) is .Some(o) { return .Some(Bind { k: B_OP, a: o, b: 0, c: 0 }) }
             return .None
         }
-        if cx.cfg.consts.len() == 0 { return .None }
+        if cx.cfg.consts.len() == 0 && cx.cfg.op_tables.len() == 0 { return .None }
         // A native operator may be replaced by the configuration.
         let module = cx.name(cx.ast.modules[cx.ctxs[at.to_u64()].module.to_u64()].name)
         if native(text) is .None { return .None }
