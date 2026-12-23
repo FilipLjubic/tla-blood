@@ -20,6 +20,7 @@ pub fn Cx.frame(mut cx: Cx, n: u32, link: u64) -> u64 {
         cx.v.rec_max_link = 0
         cx.v.rec_gen += 1
     }
+    if cx.lowest > f { cx.lowest = f }
     cx.sp = f + n.to_u64()
     while cx.st.len() <= cx.sp {
         cx.st.push(0)
@@ -73,7 +74,10 @@ priv fn Cx.slot_slow(mut cx: Cx, i: u64, x: u64) -> u64 {
     if r == UNDEF { return UNDEF }
     if cx.peeked && cx.blind { return cx.v.set_err(BLIND, "") }
     cx.pin(a, cx.born[i])
-    if cx.init || cx.ahead { cx.trail.push((i, x)) }
+    if cx.init || cx.ahead || cx.primes || cx.asks && cx.given {
+        cx.trail.push((i, x, cx.lowest))
+        cx.lowest = INFINITE
+    }
     cx.st[i] = r
     r
 }
@@ -1834,10 +1838,13 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             if x.b != 0 && cx.sink == SINK_ANY {
                 return cx.var_value(cx.vars.len() + (x.b - 1).to_u64(), true)?
             }
-            let old = cx.primed
-            cx.primed = true
-            let r = cx.evalf_r(x.a, fp)
-            cx.primed = old
+            let r = if x.c != 0 { cx.next_r(x.a, fp) } else {
+                let old = cx.primed
+                cx.primed = true
+                let r = cx.evalf_r(x.a, fp)
+                cx.primed = old
+                r
+            }
             if r != UNDEF { r } else { fail cx.v.take_err() }
         }
         .CallArg => {
@@ -2206,7 +2213,7 @@ priv fn Cx.arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
     if x.op == .Lam { return cx.eval(n, fp)? }
     if x.op == .Loc {
         let v = cx.st[fp + x.a.to_u64()]
-        if v & 7 != T_NONE || v != UNDEF && cx.ir[v >> 35].op == .Loc { return v }
+        if if v & 7 != T_NONE { !cx.asks && !cx.primes || cx.lasting(v) } else { v != UNDEF && cx.ir[v >> 35].op == .Loc } { return v }
     }
     thunk(n, fp)
 }
@@ -2242,7 +2249,10 @@ priv fn Cx.call_memo_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
         let a = cx.xs[at + 1 + i]
         let v = if cx.ir[a.to_u64()].op == .Lam { cx.arg_r(a, fp) } else { cx.evalf_r(a, fp) }
         if v == UNDEF { return cx.call_lazily(x, op, fp, old, nested, base) }
-        if v & 7 == T_OP && !cx.is_pure_op_val(v) { plain = false }
+        if v & 7 == T_OP && !cx.is_pure_op_val(v) {
+            if (cx.asks || cx.primes) && cx.ops[v >> 35].fl & FL_PRIME != 0 { return cx.call_by_name(x, op, fp, old, nested, base) }
+            plain = false
+        }
         cx.st[f + i] = v
         if i == 0 { k0 = v } else if i == 1 { k1 = v } else if i == 2 { k2 = v } else { k3 = v }
     }
@@ -2275,16 +2285,6 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     let link = cx.frame_up(cx.xs[at], fp)
     let n = x.c.to_u64()
     let flags: u8 = (if cx.init { 1u8 } else { 0u8 }) | (if cx.primed { 2u8 } else { 0u8 }) | (if cx.given { 4u8 } else { 0u8 })
-    if cx.v.rec_flags != flags || (cx.nested == 0 && cx.v.rec_epoch != cx.epoch) {
-        cx.v.rec_epoch = cx.epoch
-        cx.v.rec_flags = flags
-        cx.v.rec_gen += 1
-        cx.v.rec_max_link = 0
-    }
-    if cx.v.rec_reads_gen != cx.v.rec_gen {
-        cx.v.rec_reads.clear()
-        cx.v.rec_reads_gen = cx.v.rec_gen
-    }
     let (old, nested, base) = (cx.sp, cx.nested, cx.v.tmp.len())
     let f = cx.frame(op.nslots, link)
     let a0: u64 = 0
@@ -2301,6 +2301,17 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     if ok && cx.v.in_scratch == 0 {
         if cx.v.rec_cache.len() == 0 {
             cx.v.rec_cache = Vec.filled(4096, RecMemo { op: 0, gen: 0, link_fp: 0, a0: 0, a1: 0, val: 0, r_from: 0xffff_ffff, r_len: 0 })
+        }
+        // Only now: the arguments may have been about other states.
+        if cx.v.rec_flags != flags || (cx.nested == 0 && cx.v.rec_epoch != cx.epoch) {
+            cx.v.rec_epoch = cx.epoch
+            cx.v.rec_flags = flags
+            cx.v.rec_gen += 1
+            cx.v.rec_max_link = 0
+        }
+        if cx.v.rec_reads_gen != cx.v.rec_gen {
+            cx.v.rec_reads.clear()
+            cx.v.rec_reads_gen = cx.v.rec_gen
         }
         let gen = cx.v.rec_gen
         let h = mix(mix(mix(mix(x.a.to_u64(), link), a0), a1), 997) & 4095
@@ -2396,18 +2407,19 @@ priv fn Cx.call_any_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     let old = cx.sp
     let f = cx.frame(op.nslots, cx.frame_up(cx.xs[at], fp))
     let n = x.c.to_u64()
+    let whole = (cx.asks || cx.primes) && cx.is_function(op)
     for i in 0..n {
         let an = cx.xs[at + 1 + i]
         let ax = cx.ir[an.to_u64()]
         let a: u64 = if ax.op == .Const {
             cx.consts[ax.a.to_u64()]
-        } else if ax.op == .Lam {
-            let r = cx.eval_r(an, fp)
+        } else if ax.op == .Lam || whole {
+            let r = if whole { cx.evalf_r(an, fp) } else { cx.eval_r(an, fp) }
             if r == UNDEF { cx.sp = old; return UNDEF }
             r
         } else if ax.op == .Loc {
             let lv = cx.st[fp + ax.a.to_u64()]
-            if lv & 7 != T_NONE || lv != UNDEF && cx.ir[lv >> 35].op == .Loc { lv } else { thunk(an, fp) }
+            if if lv & 7 != T_NONE { !cx.asks && !cx.primes || cx.lasting(lv) } else { lv != UNDEF && cx.ir[lv >> 35].op == .Loc } { lv } else { thunk(an, fp) }
         } else {
             thunk(an, fp)
         }
@@ -2450,12 +2462,50 @@ priv fn Cx.call(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     if r != UNDEF { r } else { fail cx.v.take_err() }
 }
 
+/// Whether a value that a slot holds can be handed on in place of what defines it.
+@inline(never)
+priv fn Cx.lasting(cx: Cx, v: u64) -> bool { v & 7 == T_OP || !cx.primes && !cx.ahead && !cx.given }
+
+/// Value in the next state of `n`, which is about parameters: their definitions are evaluated again.
+pub fn Cx.next_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
+    let (kept, old) = (cx.trail.len(), cx.primed)
+    cx.look_away()
+    let held = cx.put_back()
+    cx.primed = true
+    let r = cx.evalf_r(n, fp)
+    cx.primed = old
+    let ahead = cx.ahead
+    cx.take_back(kept)
+    cx.ahead = ahead
+    cx.put_forth(held)
+    r
+}
+
+/// The definition of a parameter, also after it was evaluated.
+pub fn Cx.definition(cx: Cx, slot: u64) -> u64 {
+    let v = cx.st[slot]
+    if v & 7 == T_NONE || !cx.primes { return v }
+    let low = cx.lowest
+    let i = cx.trail.len()
+    while i > 0 {
+        i -= 1
+        let (at, definition, lowest) = cx.trail[i]
+        if at == slot && slot < low { return definition }
+        if lowest < low { low = lowest }
+    }
+    v
+}
+
+/// Whether `op` defines a function: those are given values, which stay what they are inside ENABLED.
+priv fn Cx.is_function(cx: Cx, op: OpDef) -> bool { op.def != NONE && op.native == NONE && cx.ast.defs[op.def.to_u64()].fcn }
+
 /// Frame for a call with its arguments in place; the caller restores `sp`.
 pub fn Cx.enter(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
     let at = x.b.to_u64()
     let f = cx.frame(op.nslots, cx.frame_up(cx.xs[at], fp))
+    let whole = (cx.asks || cx.primes) && cx.is_function(op)
     for i in 0..x.c.to_u64() {
-        let a = cx.arg(cx.xs[at + 1 + i], fp)?
+        let a = if whole { cx.evalf(cx.xs[at + 1 + i], fp)? } else { cx.arg(cx.xs[at + 1 + i], fp)? }
         cx.st[f + i] = a
         cx.born[f + i] = cx.tick
     }
@@ -2482,6 +2532,11 @@ pub fn Cx.enter_arg(mut cx: Cx, x: Ir, fp: u64) -> (u32, u64) fails { Stop } {
 @inline(never)
 priv fn Cx.call_lazily(mut cx: Cx, x: Ir, op: OpDef, fp: u64, sp: u64, nested: u64, base: u64) -> u64 {
     let _ = cx.v.take_err()
+    cx.call_by_name(x, op, fp, sp, nested, base)
+}
+
+/// The call `x` with arguments that are worked out where they are used.
+priv fn Cx.call_by_name(mut cx: Cx, x: Ir, op: OpDef, fp: u64, sp: u64, nested: u64, base: u64) -> u64 {
     cx.sp = sp
     cx.nested = nested
     cx.v.tmp.truncate(base)

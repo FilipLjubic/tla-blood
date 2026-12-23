@@ -193,7 +193,8 @@ pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
         }
     }
     let x = cx.ir[n.to_u64()]
-    if x.lvl == 0 { return true }
+    let about = x.fl & FL_PARAM != 0
+    if x.lvl == 0 && !about { return true }
     if x.op == .Tuple {
         let a = cx.alts()
         for i in 0..x.b.to_u64() {
@@ -220,11 +221,16 @@ pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
         let b = cx.var_value(x.a.to_u64(), false)?
         return cx.same(a, b)?
     }
-    if cx.given {
+    if cx.given && !about {
         if cx.untouched(n, fp) { return true }
         if x.op == .Fcn && x.b == 1 && cx.steady_set(cx.xs[x.a.to_u64()]) { return cx.same_but(x, fp, UNDEF)? }
     }
     let a = cx.evalf(n, fp)?
+    if about {
+        let b = cx.next_r(n, fp)
+        if b == UNDEF { fail cx.v.take_err() }
+        return cx.v.eq(a, b)?
+    }
     let old = cx.primed
     cx.primed = true
     let b = cx.evalf(n, fp) catch { e => { cx.primed = old; fail e } }

@@ -262,6 +262,7 @@ pub fn Cx.fresh_eval(mut cx: Cx) {
     cx.impure = false
     cx.ahead = false
     cx.trail.clear()
+    cx.lowest = INFINITE
     cx.nested = 0
     cx.pins.clear()
     cx.picks.clear()

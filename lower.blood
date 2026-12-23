@@ -1423,7 +1423,14 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
                 return cx.done(.Prime, a, vb, 0, base, 2, FL_PRIME)
             }
             let k = cx.ir[a.to_u64()]
-            if k.fl & FL_PARAM != 0 { cx.prime_arg = true }
+            if k.fl & FL_PARAM != 0 {
+                cx.prime_arg = true
+                if k.op != .Var {
+                    let base = cx.kids.len()
+                    cx.kids.push(a)
+                    return cx.done(.Prime, a, 0, 1, base, 2, FL_PRIME)
+                }
+            }
             if k.lvl == 0 && k.fl & (FL_PRIME | FL_REC | FL_PARAM | FL_IMPURE) == 0 { return a }
             // An operator that only names a variable counts as the variable.
             while k.op == .Call && k.c == 0 && cx.ops[k.a.to_u64()].state == 2 { k = cx.ir[cx.ops[k.a.to_u64()].body.to_u64()] }
@@ -1525,6 +1532,7 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             let base = cx.kids.len()
             cx.kids.push(a)
             cx.kids.push(v)
+            if cx.ir[v.to_u64()].fl & FL_PARAM != 0 { cx.prime_arg = true }
             cx.done(if x.k == .SqAct { .SqAct } else { .AnAct }, a, v, 0, base, 2, FL_PRIME)
         }
         .Wf | .Sf => {
@@ -1970,10 +1978,15 @@ priv fn Cx.symbol(mut cx: Cx, t: str, xs: Vec<u32>, n: u32) -> u32 fails { Stop 
         }
         let base = cx.kids.len()
         cx.kids.push(xs[0])
-        if op == .Unch || op == .Prime { return cx.done(op, xs[0], 0, 0, base, 2, FL_PRIME) }
+        if op == .Unch || op == .Prime {
+            let about = cx.ir[xs[0].to_u64()].fl & FL_PARAM != 0
+            if about { cx.prime_arg = true }
+            return cx.done(op, xs[0], 0, if about && op == .Prime { 1 } else { 0 }, base, 2, FL_PRIME)
+        }
         if op == .En {
             let a = cx.done(op, xs[0], 0, 0, base, 1, FL_PRIME)
             cx.ir[a.to_u64()].lvl = 1
+            cx.asks = true
             return a
         }
         if op == .Always || op == .Event { return cx.done(op, xs[0], 0, 0, base, 3, FL_PRIME) }
@@ -2326,6 +2339,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     let fl: u8 = if op.state == 1 { FL_REC | op.fl & FL_PRIME } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD) | if op.memo { 0 } else { op.fl & FL_REC } }
     cx.low0 = op.low
     let r = cx.done(.Call, o, at, args.len().to_u32(), base, op.lvl, fl)
+    if cx.prime_args.contains(o) { cx.primes = true }
     if ahead && !selfref { cx.tell_call(op, args, r) }
     r
 }
@@ -2364,7 +2378,6 @@ priv fn Cx.lower_again(mut cx: Cx, o: u32) fails { Stop } {
     cx.framed.insert(o, true)
     cx.ops[o.to_u64()].state = 0
     cx.ready(o)?
-    if cx.prime_args.contains(o) { return stop(255, "Recursive action definitions are not supported")? }
     if cx.endless { let _ = cx.framed.remove(o) }
 }
 
@@ -2451,6 +2464,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
     } else { return cx.unsupported(a.node, "This operator argument")? }
     cx.ready(o)?
     cx.cur = old
+    if cx.prime_args.contains(o) { cx.primes = true }
     let op = cx.ops[o.to_u64()]
     let up = if op.scope == NONE { 0 } else { cx.flevel - op.frame + 1 }
     let r = cx.node(.Lam, o, up, 0, op.lvl, op.fl & 222, op.low)

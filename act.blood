@@ -588,7 +588,7 @@ priv fn Cx.midway(mut cx: Cx, a: u32, fp: u64) -> Vec<u64> fails { Stop } {
     let nxt = std.mem.replace(mut cx.nxt, Vec.filled(nv, UNDEF))
     let (left, sink, init, primed, given, within) = (cx.left, cx.sink, cx.init, cx.primed, cx.given, cx.within)
     let plain = cx.bound()
-    let kept = cx.trail.len()
+    let (kept, ahead) = (cx.trail.len(), cx.ahead)
     cx.look_away()
     cx.left = nv
     cx.sink = SINK_INIT
@@ -597,6 +597,7 @@ priv fn Cx.midway(mut cx: Cx, a: u32, fp: u64) -> Vec<u64> fails { Stop } {
     cx.given = false
     let r = try cx.act(a, fp, NONE)
     cx.take_back(kept)
+    cx.ahead = ahead
     let found = std.mem.replace(mut cx.inits, move inits)
     cx.nxt = move nxt
     cx.left = left
@@ -854,6 +855,16 @@ pub fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
     let l = cx.ir[n.to_u64()]
     if l.op == .VarP || cx.init && l.op == .Var { return l.a }
     if l.op == .Prime && l.b != 0 && cx.sink == SINK_ANY { return cx.vars.len().to_u32() + l.b - 1 }
+    if l.op == .Prime && l.c != 0 {
+        let (y, f) = (cx.ir[l.a.to_u64()], fp)
+        while y.op == .Loc {
+            let v = cx.definition(f + y.a.to_u64())
+            if v & 7 != T_NONE || v == UNDEF { return NONE }
+            y = cx.ir[v >> 35]
+            f = (v >> 3) & 0xffff_ffff
+        }
+        return if y.op == .Var { y.a } else { NONE }
+    }
     if l.op == .Call && l.c == 0 && cx.ops[l.a.to_u64()].state == 2 && cx.ops[l.a.to_u64()].fl & FL_REC == 0 && cx.ops[l.a.to_u64()].scope == NONE {
         return cx.target(cx.ops[l.a.to_u64()].body, fp)
     }
@@ -893,19 +904,46 @@ priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
 
 /// Drops what was worked out from next values that no longer hold; slots get back the definitions that
 /// were evaluated since `kept`.
-priv fn Cx.take_back(mut cx: Cx, kept: u64) {
+pub fn Cx.take_back(mut cx: Cx, kept: u64) {
     cx.look_away()
     while cx.trail.len() > kept {
-        let (slot, definition) = cx.trail[cx.trail.len() - 1]
+        let (slot, definition, lowest) = cx.trail[cx.trail.len() - 1]
         cx.st[slot] = definition
+        if lowest < cx.lowest { cx.lowest = lowest }
         cx.trail.truncate(cx.trail.len() - 1)
     }
     cx.ahead = kept > 0
 }
 
+/// Gives every slot on `trail` that is still in use its definition back, for ENABLED, which has next values of
+/// its own; answers what they held.
+pub fn Cx.put_back(mut cx: Cx) -> Vec<(u64, u64)> {
+    let held: Vec<(u64, u64)> = []
+    let low = cx.lowest
+    let i = cx.trail.len()
+    while i > 0 {
+        i -= 1
+        let (slot, definition, lowest) = cx.trail[i]
+        if slot < low {
+            held.push((slot, cx.st[slot]))
+            cx.st[slot] = definition
+        }
+        if lowest < low { low = lowest }
+    }
+    held
+}
+
+/// Undoes `put_back`.
+pub fn Cx.put_forth(mut cx: Cx, held: Vec<(u64, u64)>) {
+    for i in 0..held.len() {
+        let (slot, value) = held[held.len() - 1 - i]
+        cx.st[slot] = value
+    }
+}
+
 /// Results of calls and entries of functions are not used again.
 @overflow(wrap)
-priv fn Cx.look_away(mut cx: Cx) {
+pub fn Cx.look_away(mut cx: Cx) {
     cx.v.rec_max_link = 0
     cx.v.rec_gen += 1
     cx.turn += 1
@@ -1030,7 +1068,7 @@ priv fn Cx.act_unchanged(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { St
         return r
     }
     if x.op == .Loc {
-        let v = cx.st[fp + x.a.to_u64()]
+        let v = cx.definition(fp + x.a.to_u64())
         if v & 7 == T_NONE && v != UNDEF { return cx.act_unchanged((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, k)? }
     }
     if cx.unchanged(n, fp)? { cx.run_cont(k)? } else { false }
@@ -1104,8 +1142,9 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
         cx.moved_on()
     }
     let plain = cx.bound()
-    let kept = cx.trail.len()
-    if cx.ahead { cx.look_away() }
+    let (kept, ahead) = (cx.trail.len(), cx.ahead)
+    if ahead || given { cx.look_away() }
+    let held = if init || primed { [] } else { cx.put_back() }
     let total = cx.vars.len() + cx.vvars_n
     if cx.nxt.len() < total { cx.nxt = Vec.filled(total, UNDEF) }
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
@@ -1115,7 +1154,9 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.primed = false
     cx.init = false
     let r = try cx.act(a, fp, NONE)
-    if cx.ahead { cx.take_back(kept) }
+    if cx.ahead || given { cx.take_back(kept) }
+    cx.ahead = ahead || primed && !given && !init
+    cx.put_forth(held)
     cx.nxt = move nxt
     cx.left = left
     cx.sink = sink
