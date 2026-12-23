@@ -1036,7 +1036,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
             let need = if once && r.memo || cells != NONE { cx.needs_all(mut r, p, n, cells) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
             let outside = need & OUT != 0 && need & STEP == 0
-            let others = if r.k.nap && pure && cells == NONE { cx.unaware(r) } else { 0u64 }
+            let others = if r.k.nap && pure && cells == NONE && !r.at_risk(need) { cx.unaware(r) } else { 0u64 }
             if need & OUT != 0 { inside = false }
             if outside { need = need & 0xffff_ffff } else if need & (OUT | EDGE) != 0 { care = true }
             let from = r.k.rec.len()
@@ -1081,6 +1081,14 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     cx.trees.lv[at + 1] = start.to_u32()
     cx.trees.lv[at + 2] = r.epoch
     start
+}
+
+/// Whether an action constraint can forbid the step with this `need` in another state where the leaf applies.
+priv fn Run.at_risk(r: Run, need: u64) -> bool {
+    if need & EDGE == 0 { return false }
+    let at = need & 0xffff_ffff
+    for j in 0..r.k.needs[at + 1].to_u64() { if r.kinds[r.k.needs[at + 2 + j].to_u64()] == ACT_CONSTRAINT { return true } }
+    false
 }
 
 /// The different successors in one leaf, as the words kept and set.

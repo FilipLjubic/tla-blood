@@ -688,6 +688,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         for i in 0..x.b.to_u64() { cx.spec_part(cx.xs[x.a.to_u64() + i], fp, size)? }
         return
     }
+    if cx.preset(n) && cx.granted(n, fp, "value", cx.cfg.spec)? { return }
     if x.lvl <= 1 {
         cx.plan.init.push(act_of(n, size, fp))
         return
@@ -732,23 +733,34 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
     stop<()>(150, "The specification has a part of a form that is not supported")?
 }
 
-/// Whether the formula `n` that the configuration names is a constant and TRUE. One that is FALSE is refused.
+/// Whether the formula `n` that the configuration names is a constant and TRUE. Any other constant is refused.
 priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fails { Stop } {
     if cx.ir[n.to_u64()].lvl != 0 { return false }
     let sp = cx.sp
     cx.impure = false
-    let r = try cx.evalb(n, fp)
+    let r = try cx.evalf(n, fp)
     cx.sp = sp
-    if cx.impure || !(r is .Ok(_)) { return false }
-    if r is .Ok(ok) { if ok { return true } }
-    stop(151, "The $what of ${cx.name(name)} is equal to FALSE")?
+    if cx.impure { return false }
+    match move r {
+        .Ok(v) => {
+            if v == vbool(true) { return true }
+            stop(151, "The $what of ${cx.name(name)} is equal to ${cx.show(v)}")?
+        }
+        .Err(_) => false
+    }
+}
+
+/// Whether `n` is a definition without parameters that TLC replaces by its value before it looks at the formula.
+priv fn Cx.preset(cx: Cx, n: u32) -> bool {
+    let x = cx.ir[n.to_u64()]
+    x.op == .Memo && x.c == 1
 }
 
 /// One conjunct of a property.
 priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails { Stop } {
     let x = cx.ir[n.to_u64()]
     let name = cx.titles.get_cloned(n) ?? outer
-    if cx.titles.contains(n) && cx.granted(n, fp, "property", name)? { return }
+    if (cx.titles.contains(n) || cx.preset(n)) && cx.granted(n, fp, "property", name)? { return }
     if x.op == .And {
         for i in 0..x.b.to_u64() { cx.prop_part(cx.xs[x.a.to_u64() + i], fp, size, name)? }
         return
@@ -813,9 +825,15 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         if !cx.granted(a.node, a.fp, "property", i)? { cx.prop_part(a.node, a.fp, size, i)? }
     }
     let cons = cx.cfg.constraints.clone()
-    for i in cons { cx.plan.constraints.push(cx.root(i)?.0) }
+    for i in cons {
+        let (a, _) = cx.root(i)?
+        if !cx.granted(a.node, a.fp, "constraint", i)? { cx.plan.constraints.push(a) }
+    }
     let acons = cx.cfg.act_constraints.clone()
-    for i in acons { cx.plan.act_constraints.push(cx.root(i)?.0) }
+    for i in acons {
+        let (a, _) = cx.root(i)?
+        if !cx.granted(a.node, a.fp, "action constraint", i)? { cx.plan.act_constraints.push(a) }
+    }
     if cx.cfg.view != NONE {
         cx.plan.view = cx.root(cx.cfg.view)?.0
         let vars: Vec<u32> = []
