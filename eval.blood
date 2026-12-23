@@ -326,10 +326,11 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         .SqAct | .AnAct => {
             let want = x.op == .SqAct
             let a = cx.alts()
-            let r = cx.evalb(x.a, fp)? == want
+            // Mostly known from what the step writes, unlike the action.
+            let r = cx.unchanged(x.b, fp)?
             if !r {
                 cx.next_alt(mut a)
-                r = cx.unchanged(x.b, fp)?
+                r = cx.evalb(x.a, fp)? == want
             }
             cx.settle_alts(mut a, r)
             vbool(r == want)
