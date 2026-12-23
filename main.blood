@@ -1,13 +1,96 @@
 namespace ttlab
 
-pub fn greet() -> str {
-    "hello from ttlab\n"
+priv fn json_str(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c == '\n' { out.push("\\n") } else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv struct Args {
+    cfg: str
+    spec: str
+    memo: bool
+    json: bool
+    deadlock: bool
+    stats: bool
 }
 
-test "greets" {
-    assert greet() == "hello from ttlab\n"
+priv fn read_args() -> Args needs { std.sys.Env } {
+    let a = Args { cfg: "", spec: "", memo: true, json: false, deadlock: true, stats: false }
+    let args = std.os.args()
+    let i: u64 = 1
+    while i < args.len() {
+        let x = args[i].clone()
+        if x == "-config" && i + 1 < args.len() {
+            i += 1
+            a.cfg = args[i].clone()
+        } else if x == "-workers" && i + 1 < args.len() { i += 1 } else if x == "-json" { a.json = true } else if x == "-deadlock" { a.deadlock = false } else if x == "--no-memo" {
+            a.memo = false
+        } else if x == "--stats" { a.stats = true } else { a.spec = x }
+        i += 1
+    }
+    a
+}
+
+priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs } fails { Stop } {
+    let cfg = read_cfg(text, mut cx.v)?
+    for c in cfg.consts { if c.module != NONE { cx.cfg_qualified = true } }
+    cx.cfg = move cfg
+    if !a.deadlock { cx.cfg.deadlock = false }
+    let root = cx.load(a.spec)?
+    let inst = cx.new_inst([], 0, NONE, true)
+    cx.root_ctx = cx.ctx_of(inst, root, NONE)?
+    cx.check_assumes()?
+    if cx.cfg.spec == NONE && cx.cfg.next == NONE {
+        return Report { status: "ok", name: "", msg: "", rc: 0, depth: 0, init_generated: 0, init_distinct: 0 }
+    }
+    cx.make_plan()?
+    loop {
+        cx.generated = 0
+        cx.distinct = 0
+        cx.trees = Trees.new()
+        let r = try cx.explore(a.memo)
+        match move r {
+            .Ok(x) => { return x }
+            .Err(e) => {
+                if e.rc != RESHAPE { fail e }
+                cx.whole.insert(cx.shapes[cx.misfit.to_u64()].path, true)
+            }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let a = read_args()
+    if a.cfg == "" { a.cfg = "${a.spec[0..a.spec.len() - 4]}.cfg" }
+    let cx = Cx.new()
+    let rep = Report { status: "ok", name: "", msg: "", rc: 0, depth: 0, init_generated: 0, init_distinct: 0 }
+    match move read_file(a.cfg) {
+        .Some(text) => {
+            let r = try cx.check(a, text)
+            match move r {
+                .Ok(x) => { rep = move x }
+                .Err(e) => {
+                    rep.rc = e.rc
+                    rep.msg = e.msg.clone()
+                    rep.status = if e.rc == 75 || e.rc == 76 { "runtime_error" } else if e.rc == 10 { "assumption" } else if e.rc == 14 { "assert" } else { "error" }
+                }
+            }
+        }
+        .None => {
+            rep.rc = 151
+            rep.status = "error"
+            rep.msg = "Cannot read ${a.cfg}"
+        }
+    }
+    let out: str = "{\"status\":${json_str(rep.status)}"
+    if rep.name.len() > 0 { out.push(",\"name\":${json_str(rep.name)}") }
+    if rep.msg.len() > 0 { out.push(",\"message\":${json_str(rep.msg)}") }
+    out.push(",\"generated\":${cx.generated},\"distinct\":${cx.distinct},\"queue\":${cx.queue},\"depth\":${rep.depth},\"init_generated\":${rep.init_generated},\"init_distinct\":${rep.init_distinct}}\n")
+    if a.stats { out.push("slots ${cx.ns} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}\n") }
+    std.sys.Stdio.write_out(out)?
+    std.os.exit(rep.rc.to_u8())
 }

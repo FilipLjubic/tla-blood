@@ -1,0 +1,236 @@
+/// Takes the specification and its properties apart into pieces the search can use.
+namespace ttlab
+
+/// Top-level definition `name` in a frame of its own; the second part is the frame size.
+priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
+    let n = cx.top(name)?
+    cx.wrap(n)
+    let size = cx.nslots
+    (Act { node: n, fp: cx.frame(size, 0) }, size)
+}
+
+priv fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
+    let f = cx.frame(size, cx.st[fp - 1])
+    for i in 0..size.to_u64() { cx.st[f + i] = cx.st[fp + i] }
+    f
+}
+
+/// Whether all binder sets of `x` are constant and can be listed.
+priv fn Cx.fixed_binders(mut cx: Cx, x: Ir, fp: u64) -> bool fails { Stop } {
+    let total: u64 = 1
+    for i in 0..x.b.to_u64() {
+        let s = cx.xs[x.a.to_u64() + 3 * i]
+        if s == NONE { return false }
+        if cx.ir[s.to_u64()].lvl != 0 || cx.ir[s.to_u64()].fl & FL_IMPURE != 0 { return false }
+        let v = cx.evals(s, fp)?
+        if !cx.v.finite(v) { return false }
+        total *= cx.v.card(v)?
+        // Splitting further would cost more than it saves.
+        if total > 4096 { return false }
+    }
+    true
+}
+
+/// One frame per combination of the binders of `x`.
+priv fn Cx.spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = [fp]
+    for i in 0..x.b.to_u64() {
+        let t = x.a.to_u64() + 3 * i
+        let s = cx.evals(cx.xs[t], fp)?
+        let n = cx.v.card(s)?
+        let more: Vec<u64> = []
+        for f in out {
+            for j in 0..n {
+                let g = cx.copy_frame(f, size)
+                let e = cx.v.nth(s, j)?
+                cx.bind(t, e, g)?
+                more.push(g)
+            }
+        }
+        out = move more
+    }
+    out
+}
+
+/// LET whose definitions are all constant.
+priv fn Cx.fixed_lets(cx: Cx, x: Ir) -> bool {
+    for i in 0..x.b.to_u64() { if cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()].lvl != 0 { return false } }
+    true
+}
+
+/// Splits an action over its disjunctions and constant quantifiers.
+priv fn Cx.split_or(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Or {
+        for i in 0..x.b.to_u64() { cx.split_or(cx.xs[x.a.to_u64() + i], fp, size, mut out)? }
+        return
+    }
+    if x.op == .Any && cx.fixed_binders(x, fp)? {
+        for f in cx.spread(x, fp, size)? { cx.split_or(x.c, f, size, mut out)? }
+        return
+    }
+    if x.op == .Let && cx.fixed_lets(x) {
+        cx.bind_lets(x, fp)
+        return cx.split_or(x.c, fp, size, mut out)?
+    }
+    out.push(Act { node: n, fp })
+}
+
+/// Splits a state formula into conjuncts.
+pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .And {
+        for i in 0..x.b.to_u64() { cx.split_and(cx.xs[x.a.to_u64() + i], fp, size, mut out)? }
+        return
+    }
+    if x.op == .All && cx.fixed_binders(x, fp)? {
+        for f in cx.spread(x, fp, size)? { cx.split_and(x.c, f, size, mut out)? }
+        return
+    }
+    if x.op == .Let && cx.fixed_lets(x) {
+        cx.bind_lets(x, fp)
+        return cx.split_and(x.c, fp, size, mut out)?
+    }
+    if x.op == .Call {
+        let op = cx.ops[x.a.to_u64()]
+        let fixed = !op.memo
+        for i in 0..x.c.to_u64() { if cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()].lvl != 0 { fixed = false } }
+        if fixed && op.fl & FL_REC == 0 {
+            let f = cx.enter(x, op, fp)?
+            return cx.split_and(op.body, f, op.nslots, mut out)?
+        }
+    }
+    out.push(Act { node: n, fp })
+}
+
+/// One conjunct of the specification formula.
+priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .And {
+        for i in 0..x.b.to_u64() { cx.spec_part(cx.xs[x.a.to_u64() + i], fp, size)? }
+        return
+    }
+    if x.lvl <= 1 {
+        cx.plan.init.push(Act { node: n, fp })
+        return
+    }
+    if x.op == .All && cx.fixed_binders(x, fp)? {
+        for f in cx.spread(x, fp, size)? { cx.spec_part(x.c, f, size)? }
+        return
+    }
+    if x.op == .Let && cx.fixed_lets(x) {
+        cx.bind_lets(x, fp)
+        return cx.spec_part(x.c, fp, size)?
+    }
+    if x.op == .Always {
+        let a = cx.ir[x.a.to_u64()]
+        if a.op == .SqAct && !cx.plan.has_next {
+            cx.plan.has_next = true
+            let out: Vec<Act> = []
+            cx.split_or(a.a, fp, size, mut out)?
+            cx.plan.next = move out
+            return
+        }
+    }
+    if x.op == .Wf || x.op == .Sf {
+        cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: Act { node: x.a, fp }, act: Act { node: x.b, fp } })
+        return
+    }
+    if x.op == .Imp && cx.ir[x.a.to_u64()].lvl == 0 {
+        if cx.evalb(x.a, fp)? { cx.spec_part(x.b, fp, size)? }
+        return
+    }
+    stop<()>(150, "The specification has a part of a form that is not supported")?
+}
+
+/// One conjunct of a property.
+priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .And {
+        for i in 0..x.b.to_u64() { cx.prop_part(cx.xs[x.a.to_u64() + i], fp, size, name)? }
+        return
+    }
+    if x.lvl <= 1 {
+        cx.plan.implied_init.push(Act { node: n, fp })
+        return
+    }
+    if x.op == .All && cx.fixed_binders(x, fp)? {
+        for f in cx.spread(x, fp, size)? { cx.prop_part(x.c, f, size, name)? }
+        return
+    }
+    if x.op == .Let && cx.fixed_lets(x) {
+        cx.bind_lets(x, fp)
+        return cx.prop_part(x.c, fp, size, name)?
+    }
+    if x.op == .Always {
+        let a = cx.ir[x.a.to_u64()]
+        if a.op == .SqAct {
+            cx.plan.implied.push(Act { node: x.a, fp })
+            return
+        }
+        if a.lvl <= 1 {
+            cx.plan.invs.push(Act { node: x.a, fp })
+            cx.plan.inv_names.push(name)
+            return
+        }
+    }
+    cx.plan.live.push(Act { node: n, fp })
+}
+
+/// Fills `cx.plan` from the configuration.
+pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
+    if cx.cfg.spec != NONE {
+        let (a, size) = cx.root(cx.cfg.spec)?
+        cx.spec_part(a.node, a.fp, size)?
+    } else {
+        if cx.cfg.init == NONE || cx.cfg.next == NONE { return stop(151, "The configuration names no behavior specification")? }
+        let (i, _) = cx.root(cx.cfg.init)?
+        cx.plan.init.push(i)
+        let (n, size) = cx.root(cx.cfg.next)?
+        let out: Vec<Act> = []
+        cx.split_or(n.node, n.fp, size, mut out)?
+        cx.plan.next = move out
+        cx.plan.has_next = true
+    }
+    let names = cx.cfg.invs.clone()
+    for i in names {
+        let (a, _) = cx.root(i)?
+        if cx.ir[a.node.to_u64()].lvl > 1 { return stop(151, "The invariant ${cx.name(i)} is not a state predicate")? }
+        cx.plan.invs.push(a)
+        cx.plan.inv_names.push(i)
+    }
+    let props = cx.cfg.props.clone()
+    for i in props {
+        let (a, size) = cx.root(i)?
+        cx.prop_part(a.node, a.fp, size, i)?
+    }
+    let cons = cx.cfg.constraints.clone()
+    for i in cons { cx.plan.constraints.push(cx.root(i)?.0) }
+    let acons = cx.cfg.act_constraints.clone()
+    for i in acons { cx.plan.act_constraints.push(cx.root(i)?.0) }
+    if cx.cfg.view != NONE { cx.plan.view = cx.root(cx.cfg.view)?.0 }
+    if cx.cfg.symmetry != NONE {
+        let (a, _) = cx.root(cx.cfg.symmetry)?
+        let v = cx.evalf(a.node, a.fp)?
+        cx.plan.symmetry = cx.v.explicit(v)?
+    }
+}
+
+/// Checks the ASSUMEs of the root module.
+pub fn Cx.check_assumes(mut cx: Cx) fails { Stop } {
+    for i in 0..cx.assumes.len() {
+        let (ctx, body) = cx.assumes[i]
+        cx.cur = ctx
+        cx.nslots = 0
+        cx.flevel = 1
+        cx.depth = 0
+        cx.in_prime = false
+        let n = cx.lower(body, NONE)?
+        cx.wrap(n)
+        let old = cx.sp
+        let fp = cx.frame(cx.nslots, 0)
+        let ok = cx.evalb(n, fp)?
+        cx.sp = old
+        if !ok { return stop(10, "Assumption line ${cx.ast.nodes[body.to_u64()].loc / 256} is false")? }
+    }
+}

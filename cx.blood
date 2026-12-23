@@ -1,0 +1,233 @@
+/// Everything one run of the checker holds.
+namespace ttlab
+
+/// A value of a state variable: one slot, or a function whose entries are stored separately.
+@derive(Copy)
+pub struct Shape {
+    pub leaf: bool
+    /// Slot of a leaf.
+    pub slot: u32
+    /// Entries are shapes `first..first + n`, in the key order of `proto`.
+    pub first: u32
+    pub n: u32
+    /// A function with the same domain.
+    pub proto: u64
+    pub path: u64
+}
+
+/// The values one slot has taken, numbered in order of appearance.
+pub struct Dict {
+    pub vals: Vec<u64>
+    pub table: Vec<u32>
+}
+
+@derive(Copy)
+pub struct Cont {
+    pub node: u32
+    pub next: u32
+    pub fp: u64
+    /// Which element of \A comes next, or NONE.
+    pub item: u32
+}
+
+/// f with f[key] replaced by val, not yet built.
+@derive(Copy)
+pub struct Patch {
+    pub base: u64
+    pub key: u64
+    pub val: u64
+}
+
+/// A formula with the frame it is evaluated in; the frame stays alive for the whole run.
+@derive(Copy)
+pub struct Act {
+    pub node: u32
+    pub fp: u64
+}
+
+pub struct Fair {
+    pub strong: bool
+    pub vars: Act
+    pub act: Act
+}
+
+/// The specification taken apart.
+pub struct Plan {
+    pub init: Vec<Act>
+    pub next: Vec<Act>
+    pub has_next: bool
+    pub fair: Vec<Fair>
+    pub invs: Vec<Act>
+    pub inv_names: Vec<u32>
+    pub constraints: Vec<Act>
+    pub act_constraints: Vec<Act>
+    /// Action properties [A]_v, and state formulas that must hold at the start.
+    pub implied: Vec<Act>
+    pub implied_init: Vec<Act>
+    pub live: Vec<Act>
+    pub view: Act
+    pub symmetry: u64
+}
+
+pub struct Cx {
+    pub plan: Plan
+    pub sp0: u64
+    pub trees: Trees
+    pub ast: Ast
+    pub v: Vals
+    pub cfg: Cfg
+    pub mods: Map<u32, u32>
+    pub own_modules: Map<u32, bool>
+    pub cfg_qualified: bool
+
+    pub ir: Vec<Ir>
+    pub low: Vec<u32>
+    pub xs: Vec<u32>
+    pub consts: Vec<u64>
+    pub fns: Vec<F>
+    pub natives: Vec<(F, u32, u32)>
+    pub scopes: Vec<Scope>
+    pub ctxs: Vec<Ctx>
+    pub insts: Vec<InstCtx>
+    pub minsts: Vec<ModInst>
+    pub ops: Vec<OpDef>
+    pub vars: Vec<u32>
+    pub assumes: Vec<(u32, u32)>
+    pub root_ctx: u32
+
+    pub kids: Vec<u32>
+    pub low0: u32
+    pub cur: u32
+    pub depth: u32
+    pub flevel: u32
+    pub nslots: u32
+    pub in_prime: bool
+    pub at_used: bool
+    pub expanding: u32
+
+    /// Frames of the evaluator; the word before a frame links to the enclosing one.
+    pub st: Vec<u64>
+    pub sp: u64
+    pub primed: bool
+    /// Next values come from the second part of `cs` instead of `nxt`.
+    pub given: bool
+    /// Unprimed variables are being assigned.
+    pub init: bool
+    pub nxt: Vec<u64>
+    pub conts: Vec<Cont>
+    pub patches: Vec<Patch>
+    pub memo_keys: Vec<u64>
+    pub memo: Vec<(u64, u32, u64)>
+    pub memo_table: Vec<u32>
+
+    pub shapes: Vec<Shape>
+    pub var_shape: Vec<u32>
+    /// Places whose value is kept in one slot.
+    pub whole: Map<u64, bool>
+    pub misfit: u32
+    pub dicts: Vec<Dict>
+    /// Dictionary of each slot.
+    pub fam: Vec<u32>
+    /// Codes of the state being evaluated, then those of its successor, then whether they differ.
+    pub cs: Vec<u32>
+    pub ns: u64
+    /// Slots read by the current evaluation, in order.
+    pub log: Vec<u32>
+    pub seen: Vec<u32>
+    pub epoch: u32
+    /// (slot, code) pairs of the successor being built.
+    pub w: Vec<(u32, u32)>
+    /// Where the current successor starts in `w`, and the last entry of each slot.
+    pub wstart: u64
+    pub wpos: Vec<u32>
+    pub sink: u8
+    /// Ends of the successors in `w`.
+    pub out: Vec<u32>
+    /// Values of the initial states, one after the other.
+    pub inits: Vec<u64>
+    /// Dictionary entries added so far.
+    pub fresh: u64
+    pub regs: Map<u64, u64>
+    pub level: u64
+    pub distinct: u64
+    pub generated: u64
+    pub queue: u64
+    pub seed: u64
+    pub printed: str
+}
+
+pub fn Cx.new() -> Cx {
+    let v = Vals.new()
+    intern_ops(mut v.names)
+    let none = Act { node: NONE, fp: 0 }
+    Cx {
+        plan: Plan {
+            init: [], next: [], has_next: false, fair: [], invs: [], inv_names: [], constraints: [], act_constraints: [], implied: [],
+            implied_init: [], live: [], view: none, symmetry: UNDEF
+        },
+        sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
+        ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
+        insts: [], minsts: [], ops: [], vars: [], assumes: [], root_ctx: 0,
+        kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0,
+        st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], conts: [], patches: [],
+        memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
+        shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], cs: [], ns: 0, log: [], seen: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
+        regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0, printed: ""
+    }
+}
+
+pub fn read_file(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut text)? } catch { std.sys.IoError { .. } => { return .None } }
+    .Some(move text)
+}
+
+priv fn Cx.add_module(mut cx: Cx, src: [u8], file: str, own: bool) -> u32 fails { Stop } {
+    let from = cx.ast.modules.len()
+    let id = parse_module(mut cx.ast, mut cx.v.names, src) catch { SyntaxErr { line, col, msg } => { return stop(150, "$file:$line:$col: $msg")? } }
+    let name = cx.ast.modules[id.to_u64()].name
+    cx.mods.insert(name, id)
+    if own { for i in from..cx.ast.modules.len() { cx.own_modules.insert(i.to_u32(), true) } }
+    id
+}
+
+/// Parses the root module and everything it extends or instantiates.
+pub fn Cx.load(mut cx: Cx, spec: str) -> u32 needs { std.sys.Fs } fails { Stop } {
+    let dir: str = ""
+    let slash = std.text.rfind(spec, "/") ?? 0
+    if slash > 0 { dir = spec[0..slash + 1] }
+    let text = match move read_file(spec) {
+        .Some(t) => t
+        .None => { return stop(150, "Cannot read $spec")? }
+    }
+    let root = cx.add_module(text, spec, false)?
+    let m: u64 = 0
+    let i: u64 = 0
+    while m < cx.ast.modules.len() || i < cx.ast.insts.len() {
+        let want: Vec<u32> = []
+        while m < cx.ast.modules.len() {
+            for e in cx.ast.modules[m].extends { want.push(e) }
+            m += 1
+        }
+        while i < cx.ast.insts.len() {
+            want.push(cx.ast.insts[i].module)
+            i += 1
+        }
+        for w in want {
+            if cx.mods.contains(w) || is_std_module(cx.v.names.text(w)) { continue }
+            let nested = false
+            for x in cx.ast.modules { if x.name == w { nested = true } }
+            if nested { continue }
+            let name = cx.name(w)
+            let path = "$dir$name.tla"
+            if read_file(path) is .Some(t) {
+                let _ = cx.add_module(t, path, false)?
+                continue
+            }
+            let src = bundled(name)
+            if src.len() == 0 { return stop(150, "Cannot find module $name")? }
+            let _ = cx.add_module(src, name, true)?
+        }
+    }
+    root
+}

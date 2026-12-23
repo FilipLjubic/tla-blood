@@ -1,0 +1,672 @@
+/// Native operators of the standard and community modules.
+namespace ttlab
+
+/// A sequence argument, fully built.
+priv fn Cx.seq(mut cx: Cx, n: u32, fp: u64, what: str) -> u64 fails { Stop } {
+    let s = cx.evalf(n, fp)?
+    if cx.v.kind(s) == O_SEQ { return s }
+    if s & 7 == T_STR { return s }
+    err("The argument of $what should be a sequence, but instead it is ${cx.show(s)}")?
+}
+
+priv fn Cx.seq_len(cx: Cx, s: u64) -> u64 { if s & 7 == T_STR { cx.v.str_text(s).len() } else { cx.v.obj(s).n.to_u64() } }
+
+priv fn Cx.seq_at(cx: Cx, s: u64, i: u64) -> u64 { cx.v.data[cx.v.obj(s).at + i] }
+
+priv fn Cx.set_arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let s = cx.evalf(n, fp)?
+    cx.v.explicit(s)?
+}
+
+priv fn Cx.int_arg(mut cx: Cx, n: u32, fp: u64) -> i64 fails { Stop } {
+    let s = cx.evalf(n, fp)?
+    if s & 7 == T_INT { return int_of(s) }
+    err("Expected an integer but got ${cx.show(s)}")?
+}
+
+priv fn Cx.fcn_arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let s = cx.evalf(n, fp)?
+    if is_fcn_kind(cx.v.kind(s)) { return s }
+    err("Expected a function but got ${cx.show(s)}")?
+}
+
+priv fn sum32(a: u64, b: u64) -> u64 fails { Stop } {
+    if a & 7 != T_INT || b & 7 != T_INT { return err("Expected integers in a sum")? }
+    let r = int_of(a) + int_of(b)
+    if r > 2_147_483_647 || r < -2_147_483_648 { return err("Overflow when computing a sum")? }
+    vint(r)
+}
+
+/// Copies in bag `b` of element `e`.
+priv fn Cx.copies(cx: Cx, b: u64, e: u64) -> i64 fails { Stop } {
+    let o = cx.v.obj(b)
+    let i = cx.v.find_key(o, e)?
+    if i == INFINITE { 0 } else { int_of(cx.v.val_at(o, i)) }
+}
+
+priv fn Cx.bag_merge(mut cx: Cx, a: u64, b: u64, sign: i64) -> u64 fails { Stop } {
+    let base = cx.v.tmp.len()
+    let vals: Vec<u64> = []
+    let oa = cx.v.obj(a)
+    for i in 0..oa.n.to_u64() {
+        let k = cx.v.key_at(oa, i)
+        let n = int_of(cx.v.val_at(oa, i)) + sign * cx.copies(b, k)?
+        if n > 0 {
+            cx.v.tmp.push(k)
+            vals.push(vint(n))
+        }
+    }
+    if sign > 0 {
+        let ob = cx.v.obj(b)
+        for i in 0..ob.n.to_u64() {
+            let k = cx.v.key_at(ob, i)
+            if cx.v.find_key(oa, k)? == INFINITE {
+                cx.v.tmp.push(k)
+                vals.push(cx.v.val_at(ob, i))
+            }
+        }
+    }
+    for x in vals { cx.v.tmp.push(x) }
+    cx.v.mk_fcn_unsorted(base)?
+}
+
+/// op(x1, op(x2, .. op(xn, base))) over the listed values.
+priv fn Cx.fold(mut cx: Cx, op: u64, base: u64, xs: Vec<u64>) -> u64 fails { Stop } {
+    let acc = base
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        acc = cx.apply_op(op, [xs[i], acc])?
+    }
+    acc
+}
+
+priv fn Cx.elements(mut cx: Cx, s: u64) -> Vec<u64> fails { Stop } {
+    let e = cx.v.explicit(s)?
+    let out: Vec<u64> = Vec.with_capacity(cx.v.set_len(e))
+    for i in 0..cx.v.set_len(e) { out.push(cx.v.set_at(e, i)) }
+    out
+}
+
+priv fn Cx.from_seq(mut cx: Cx, xs: [u64]) -> u64 fails { Stop } {
+    let base = cx.v.tmp.len()
+    for x in xs {
+        let c = cx.canon(x)?
+        cx.v.tmp.push(c)
+    }
+    cx.v.mk(O_SEQ, base)
+}
+
+/// Deterministic pseudo random number below `n`.
+@overflow(wrap)
+priv fn Cx.random(mut cx: Cx, n: u64) -> u64 {
+    cx.seed = cx.seed * 6364136223846793005 + 1442695040888963407
+    mix(cx.seed, 0x5555) % n
+}
+
+priv fn Cx.random_subset(mut cx: Cx, k: u64, s: u64) -> u64 fails { Stop } {
+    let n = cx.v.card(s)?
+    let picked: Map<u64, bool> = Map.new()
+    let base = cx.v.tmp.len()
+    let left = if k < n { k } else { n }
+    while left > 0 {
+        let i = cx.random(n)
+        if picked.contains(i) { continue }
+        picked.insert(i, true)
+        let e = cx.v.nth(s, i)?
+        cx.v.tmp.push(e)
+        left -= 1
+    }
+    cx.v.mk_set(base)?
+}
+
+pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let at = x.b.to_u64()
+    match f {
+        .Len => {
+            let s = cx.eval(cx.xs[at], fp)?
+            if s & 7 == T_LAZY {
+                let d = cx.domain(s)?
+                let n = cx.v.set_len(d)
+                if n == 0 || cx.v.set_at(d, 0) == vint(1) && cx.v.set_at(d, n - 1) == vint(n.to_i64()) { return vint(n.to_i64()) }
+            }
+            let e = cx.force(s)?
+            if e & 7 == T_STR || cx.v.kind(e) == O_SEQ { return vint(cx.seq_len(e).to_i64()) }
+            err("The argument of Len should be a sequence, but instead it is ${cx.show(e)}")?
+        }
+        .Concat => {
+            let a = cx.seq(cx.xs[at], fp, "\\o")?
+            let b = cx.seq(cx.xs[at + 1], fp, "\\o")?
+            if a & 7 == T_STR && b & 7 == T_STR {
+                let t = "${cx.v.names.text(name_of(a))}${cx.v.names.text(name_of(b))}"
+                return vstr(cx.v.names.id(t))
+            }
+            if a & 7 == T_STR || b & 7 == T_STR { return err("Attempted to concatenate a string with a sequence")? }
+            if a == cx.v.empty_seq { return b }
+            if b == cx.v.empty_seq { return a }
+            let base = cx.v.tmp.len()
+            for i in 0..cx.seq_len(a) { cx.v.tmp.push(cx.seq_at(a, i)) }
+            for i in 0..cx.seq_len(b) { cx.v.tmp.push(cx.seq_at(b, i)) }
+            cx.v.mk(O_SEQ, base)
+        }
+        .Append => {
+            let a = cx.seq(cx.xs[at], fp, "Append")?
+            let e = cx.evalc(cx.xs[at + 1], fp)?
+            if a & 7 == T_STR { return err("Attempted to append to a string")? }
+            let base = cx.v.tmp.len()
+            for i in 0..cx.seq_len(a) { cx.v.tmp.push(cx.seq_at(a, i)) }
+            cx.v.tmp.push(e)
+            cx.v.mk(O_SEQ, base)
+        }
+        .Head => {
+            let a = cx.seq(cx.xs[at], fp, "Head")?
+            if a & 7 == T_STR || cx.seq_len(a) == 0 { return err("Attempted to apply Head to the empty sequence")? }
+            cx.seq_at(a, 0)
+        }
+        .Tail => {
+            let a = cx.seq(cx.xs[at], fp, "Tail")?
+            if a & 7 == T_STR || cx.seq_len(a) == 0 { return err("Attempted to apply Tail to the empty sequence")? }
+            let base = cx.v.tmp.len()
+            for i in 1..cx.seq_len(a) { cx.v.tmp.push(cx.seq_at(a, i)) }
+            cx.v.mk(O_SEQ, base)
+        }
+        .Last => {
+            let a = cx.seq(cx.xs[at], fp, "Last")?
+            if a & 7 == T_STR || cx.seq_len(a) == 0 { return err("Attempted to apply Last to the empty sequence")? }
+            cx.seq_at(a, cx.seq_len(a) - 1)
+        }
+        .Front => {
+            let a = cx.seq(cx.xs[at], fp, "Front")?
+            if a & 7 == T_STR { return err("Front of a string is not supported")? }
+            let base = cx.v.tmp.len()
+            let n = cx.seq_len(a)
+            if n > 0 { for i in 0..n - 1 { cx.v.tmp.push(cx.seq_at(a, i)) } }
+            cx.v.mk(O_SEQ, base)
+        }
+        .Reverse => {
+            let a = cx.seq(cx.xs[at], fp, "Reverse")?
+            if a & 7 == T_STR { return err("Reverse of a string is not supported")? }
+            let base = cx.v.tmp.len()
+            let i = cx.seq_len(a)
+            while i > 0 {
+                i -= 1
+                cx.v.tmp.push(cx.seq_at(a, i))
+            }
+            cx.v.mk(O_SEQ, base)
+        }
+        .SubSeq => {
+            let a = cx.seq(cx.xs[at], fp, "SubSeq")?
+            let m = cx.int_arg(cx.xs[at + 1], fp)?
+            let n = cx.int_arg(cx.xs[at + 2], fp)?
+            if m > n { return if a & 7 == T_STR { vstr(cx.v.names.id("")) } else { cx.v.empty_seq } }
+            let len = cx.seq_len(a).to_i64()
+            if m < 1 || m > len { return err("The second argument of SubSeq must be in the domain of its first argument, but instead it is $m")? }
+            if n < 1 || n > len { return err("The third argument of SubSeq must be in the domain of its first argument, but instead it is $n")? }
+            if a & 7 == T_STR {
+                let t = "${cx.v.names.text(name_of(a))[m.to_u64() - 1..n.to_u64()]}"
+                return vstr(cx.v.names.id(t))
+            }
+            let base = cx.v.tmp.len()
+            for i in m.to_u64() - 1..n.to_u64() { cx.v.tmp.push(cx.seq_at(a, i)) }
+            cx.v.mk(O_SEQ, base)
+        }
+        .SelectSeq => {
+            let a = cx.seq(cx.xs[at], fp, "SelectSeq")?
+            let t = cx.eval(cx.xs[at + 1], fp)?
+            let base = cx.v.tmp.len()
+            for i in 0..cx.seq_len(a) {
+                let e = cx.seq_at(a, i)
+                let r = cx.apply_op(t, [e])?
+                if r == TRUE { cx.v.tmp.push(e) } else if r != FALSE { return err("The test of SelectSeq is not a boolean")? }
+            }
+            cx.v.mk(O_SEQ, base)
+        }
+        .SortSeq => {
+            let a = cx.seq(cx.xs[at], fp, "SortSeq")?
+            let t = cx.eval(cx.xs[at + 1], fp)?
+            let out: Vec<u64> = []
+            for i in 0..cx.seq_len(a) {
+                let e = cx.seq_at(a, i)
+                out.push(e)
+                let j = i
+                while j > 0 {
+                    if cx.apply_op(t, [e, out[j - 1]])? != TRUE { break }
+                    out[j] = out[j - 1]
+                    j -= 1
+                }
+                out[j] = e
+            }
+            cx.from_seq(out.view_of())?
+        }
+        .Seq => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            if !is_set_kind(cx.v.kind(s)) { return err("Seq needs a set")? }
+            cx.v.mk1(O_SEQSET, s)
+        }
+        .IsFiniteSet => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            if !is_set_kind(cx.v.kind(s)) { return err("IsFiniteSet needs a set but got ${cx.show(s)}")? }
+            vbool(cx.v.finite(s))
+        }
+        .Cardinality => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            if !is_set_kind(cx.v.kind(s)) || !cx.v.finite(s) { return err("The argument of Cardinality should be a finite set, but instead it is ${cx.show(s)}")? }
+            let n = cx.v.card(s)?
+            if n > 2_147_483_647 { return err("Overflow when computing the size of a set")? }
+            vint(n.to_i64())
+        }
+        .Print => {
+            let a = cx.evalf(cx.xs[at], fp)?
+            let r = cx.evalf(cx.xs[at + 1], fp)?
+            cx.print("${cx.v.show(a)}  ${cx.v.show(r)}")
+            r
+        }
+        .PrintT => {
+            let a = cx.evalf(cx.xs[at], fp)?
+            cx.print(cx.v.show(a))
+            TRUE
+        }
+        .Assert => {
+            let a = cx.evalf(cx.xs[at], fp)?
+            if a == TRUE { return TRUE }
+            if a != FALSE { return err("The first argument of Assert should be a boolean")? }
+            let m = cx.evalf(cx.xs[at + 1], fp)?
+            stop(14, "The first argument of Assert evaluated to FALSE; the second argument was: ${cx.v.show(m)}")?
+        }
+        .JavaTime => vint(0)
+        .TLCGet => {
+            let k = cx.evalf(cx.xs[at], fp)?
+            if k & 7 == T_INT {
+                if cx.regs.get_cloned(k) is .Some(r) { return r }
+                return err("TLCGet(${cx.show(k)}) was undefined")?
+            }
+            if k & 7 != T_STR { return err("TLCGet needs a number or a string")? }
+            let n: str = cx.v.str_text(k).to_owned()
+            if n == "level" { return vint(cx.level.to_i64()) }
+            if n == "distinct" { return vint(cx.distinct.to_i64()) }
+            if n == "generated" { return vint(cx.generated.to_i64()) }
+            if n == "queue" { return vint(cx.queue.to_i64()) }
+            if n == "diameter" { return vint(cx.level.to_i64()) }
+            if n == "duration" { return vint(0) }
+            err("TLCGet(\"$n\") is not supported")?
+        }
+        .TLCSet => {
+            let k = cx.evalf(cx.xs[at], fp)?
+            let r = cx.evalc(cx.xs[at + 1], fp)?
+            if k & 7 == T_INT { cx.regs.insert(k, r) }
+            TRUE
+        }
+        .TLCEval => cx.evalc(cx.xs[at], fp)?
+        .ToString => {
+            let a = cx.evalc(cx.xs[at], fp)?
+            let t = cx.v.show(a)
+            vstr(cx.v.names.id(t))
+        }
+        .Permutations => {
+            let s = cx.set_arg(cx.xs[at], fp)?
+            let n = cx.v.set_len(s)
+            let perm: Vec<u64> = Vec.from_fn(n, { i => i })
+            let all: Vec<u64> = []
+            loop {
+                let base = cx.v.tmp.len()
+                for i in 0..n { cx.v.tmp.push(cx.v.set_at(s, i)) }
+                for i in 0..n { cx.v.tmp.push(cx.v.set_at(s, perm[i])) }
+                all.push(cx.v.mk_fcn(base))
+                let i = n
+                while i > 1 && perm[i - 2] > perm[i - 1] { i -= 1 }
+                if i <= 1 { break }
+                let j = n
+                while perm[j - 1] < perm[i - 2] { j -= 1 }
+                let t = perm[i - 2]
+                perm[i - 2] = perm[j - 1]
+                perm[j - 1] = t
+                let lo = i - 1
+                let hi = n - 1
+                while lo < hi {
+                    let q = perm[lo]
+                    perm[lo] = perm[hi]
+                    perm[hi] = q
+                    lo += 1
+                    hi -= 1
+                }
+            }
+            let base = cx.v.tmp.len()
+            for a in all { cx.v.tmp.push(a) }
+            cx.v.mk_set(base)?
+        }
+        .ColonGt => {
+            let k = cx.evalc(cx.xs[at], fp)?
+            let e = cx.evalc(cx.xs[at + 1], fp)?
+            let base = cx.v.tmp.len()
+            cx.v.tmp.push(k)
+            cx.v.tmp.push(e)
+            cx.v.mk_fcn(base)
+        }
+        .AtAt => {
+            let a = cx.fcn_arg(cx.xs[at], fp)?
+            let b = cx.fcn_arg(cx.xs[at + 1], fp)?
+            if a == cx.v.empty_seq { return b }
+            if b == cx.v.empty_seq { return a }
+            let oa = cx.v.obj(a)
+            let ob = cx.v.obj(b)
+            let base = cx.v.tmp.len()
+            // Both key lists are in order: merge them, the left one winning.
+            let vals: Vec<u64> = []
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < oa.n.to_u64() || j < ob.n.to_u64() {
+                let c: i32 = if i >= oa.n.to_u64() { 1 } else if j >= ob.n.to_u64() { -1 } else { cx.v.cmp(cx.v.key_at(oa, i), cx.v.key_at(ob, j))? }
+                if c <= 0 {
+                    cx.v.tmp.push(cx.v.key_at(oa, i))
+                    vals.push(cx.v.val_at(oa, i))
+                    i += 1
+                    if c == 0 { j += 1 }
+                } else {
+                    cx.v.tmp.push(cx.v.key_at(ob, j))
+                    vals.push(cx.v.val_at(ob, j))
+                    j += 1
+                }
+            }
+            for e in vals { cx.v.tmp.push(e) }
+            cx.v.mk_fcn(base)
+        }
+        .RandomElement => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            let n = cx.v.card(s)?
+            if n == 0 { return err("RandomElement of the empty set")? }
+            let i = cx.random(n)
+            cx.v.nth(s, i)?
+        }
+        .RandomSubset => {
+            let k = cx.int_arg(cx.xs[at], fp)?
+            let s = cx.evalf(cx.xs[at + 1], fp)?
+            cx.random_subset(if k < 0 { 0 } else { k.to_u64() }, s)?
+        }
+        .RandomSetOfSubsets => {
+            let k = cx.int_arg(cx.xs[at], fp)?
+            let n = cx.int_arg(cx.xs[at + 1], fp)?
+            let s = cx.set_arg(cx.xs[at + 2], fp)?
+            let len = cx.v.set_len(s)
+            let sets: Vec<u64> = []
+            for _ in 0..k {
+                let base = cx.v.tmp.len()
+                for i in 0..len { if cx.random(len) < n.to_u64() { cx.v.tmp.push(cx.v.set_at(s, i)) } }
+                sets.push(cx.v.mk_sorted_set(base))
+            }
+            let base = cx.v.tmp.len()
+            for e in sets { cx.v.tmp.push(e) }
+            cx.v.mk_set(base)?
+        }
+        .EmptyBag => cx.v.empty_seq
+        .IsABag => {
+            let b = cx.evalf(cx.xs[at], fp)?
+            if !is_fcn_kind(cx.v.kind(b)) { return FALSE }
+            let o = cx.v.obj(b)
+            for i in 0..o.n.to_u64() {
+                let c = cx.v.val_at(o, i)
+                if c & 7 != T_INT || int_of(c) <= 0 { return FALSE }
+            }
+            TRUE
+        }
+        .BagToSet => {
+            let b = cx.eval(cx.xs[at], fp)?
+            cx.domain(b)?
+        }
+        .SetToBag => {
+            let s = cx.set_arg(cx.xs[at], fp)?
+            let base = cx.v.tmp.len()
+            for i in 0..cx.v.set_len(s) { cx.v.tmp.push(cx.v.set_at(s, i)) }
+            for _ in 0..cx.v.set_len(s) { cx.v.tmp.push(vint(1)) }
+            cx.v.mk_fcn(base)
+        }
+        .BagIn => {
+            let e = cx.evalc(cx.xs[at], fp)?
+            let b = cx.eval(cx.xs[at + 1], fp)?
+            let d = cx.domain(b)?
+            vbool(cx.v.set_len(d) > 0 && cx.v.member(e, d)?)
+        }
+        .BagPlus | .BagMinus => {
+            let a = cx.fcn_arg(cx.xs[at], fp)?
+            let b = cx.fcn_arg(cx.xs[at + 1], fp)?
+            cx.bag_merge(a, b, if f == .BagPlus { 1 } else { -1 })?
+        }
+        .BagUnion => {
+            let s = cx.set_arg(cx.xs[at], fp)?
+            let r = cx.v.empty_seq
+            for i in 0..cx.v.set_len(s) { r = cx.bag_merge(r, cx.v.set_at(s, i), 1)? }
+            r
+        }
+        .BagSubEq => {
+            let a = cx.fcn_arg(cx.xs[at], fp)?
+            let b = cx.fcn_arg(cx.xs[at + 1], fp)?
+            let o = cx.v.obj(a)
+            for i in 0..o.n.to_u64() { if int_of(cx.v.val_at(o, i)) > cx.copies(b, cx.v.key_at(o, i))? { return FALSE } }
+            TRUE
+        }
+        .SubBag => {
+            let b = cx.fcn_arg(cx.xs[at], fp)?
+            let o = cx.v.obj(b)
+            let n = o.n.to_u64()
+            let count: Vec<i64> = Vec.filled(n, 0)
+            let all: Vec<u64> = []
+            loop {
+                let base = cx.v.tmp.len()
+                for i in 0..n { if count[i] > 0 { cx.v.tmp.push(cx.v.key_at(o, i)) } }
+                for i in 0..n { if count[i] > 0 { cx.v.tmp.push(vint(count[i])) } }
+                all.push(cx.v.mk_fcn(base))
+                let i: u64 = 0
+                while i < n && count[i] == int_of(cx.v.val_at(o, i)) {
+                    count[i] = 0
+                    i += 1
+                }
+                if i == n { break }
+                count[i] += 1
+            }
+            let base = cx.v.tmp.len()
+            for a in all { cx.v.tmp.push(a) }
+            cx.v.mk_set(base)?
+        }
+        .BagOfAll => {
+            let t = cx.eval(cx.xs[at], fp)?
+            let b = cx.fcn_arg(cx.xs[at + 1], fp)?
+            let r = cx.v.empty_seq
+            let o = cx.v.obj(b)
+            for i in 0..o.n.to_u64() {
+                let y = cx.apply_op(t, [cx.v.key_at(o, i)])?
+                let k = cx.canon(y)?
+                let base = cx.v.tmp.len()
+                cx.v.tmp.push(k)
+                cx.v.tmp.push(cx.v.val_at(o, i))
+                let one = cx.v.mk_fcn(base)
+                r = cx.bag_merge(r, one, 1)?
+            }
+            r
+        }
+        .BagCardinality => {
+            let b = cx.fcn_arg(cx.xs[at], fp)?
+            let o = cx.v.obj(b)
+            let r = vint(0)
+            for i in 0..o.n.to_u64() { r = sum32(r, cx.v.val_at(o, i))? }
+            r
+        }
+        .CopiesIn => {
+            let e = cx.evalc(cx.xs[at], fp)?
+            let b = cx.fcn_arg(cx.xs[at + 1], fp)?
+            vint(cx.copies(b, e)?)
+        }
+        .FoldSet | .FoldFunction | .FoldSeq | .FoldFunctionOnSet => {
+            let op = cx.eval(cx.xs[at], fp)?
+            let base = cx.evalf(cx.xs[at + 1], fp)?
+            let xs: Vec<u64> = []
+            if f == .FoldSet {
+                let s = cx.evalf(cx.xs[at + 2], fp)?
+                xs = cx.elements(s)?
+            } else {
+                let g = cx.eval(cx.xs[at + 2], fp)?
+                let d = cx.domain(g)?
+                if f == .FoldFunctionOnSet { d = cx.set_arg(cx.xs[at + 3], fp)? }
+                for i in 0..cx.v.set_len(d) { xs.push(cx.index(g, cx.v.set_at(d, i))?) }
+            }
+            cx.fold(op, base, xs)?
+        }
+        .MapThenFoldSet => {
+            let op = cx.eval(cx.xs[at], fp)?
+            let base = cx.evalf(cx.xs[at + 1], fp)?
+            let g = cx.eval(cx.xs[at + 2], fp)?
+            let ch = cx.eval(cx.xs[at + 3], fp)?
+            let s = cx.set_arg(cx.xs[at + 4], fp)?
+            let xs: Vec<u64> = []
+            while cx.v.set_len(s) > 0 {
+                let e = cx.apply_op(ch, [s])?
+                xs.push(cx.apply_op(g, [e])?)
+                let one = cx.v.mk1(O_SET, e)
+                let c = cx.v.explicit(one)?
+                let rest = cx.v.diff(s, c)?
+                if rest == s { return err("The choice of MapThenFoldSet is not an element of the set")? }
+                s = rest
+            }
+            cx.fold(op, base, xs)?
+        }
+        .FoldLeft => {
+            let op = cx.eval(cx.xs[at], fp)?
+            let acc = cx.evalf(cx.xs[at + 1], fp)?
+            let s = cx.seq(cx.xs[at + 2], fp, "FoldLeft")?
+            for i in 0..cx.seq_len(s) { acc = cx.apply_op(op, [acc, cx.seq_at(s, i)])? }
+            acc
+        }
+        .FoldRight => {
+            let op = cx.eval(cx.xs[at], fp)?
+            let s = cx.seq(cx.xs[at + 1], fp, "FoldRight")?
+            let acc = cx.evalf(cx.xs[at + 2], fp)?
+            let i = cx.seq_len(s)
+            while i > 0 {
+                i -= 1
+                acc = cx.apply_op(op, [cx.seq_at(s, i), acc])?
+            }
+            acc
+        }
+        .FoldBag => {
+            let op = cx.eval(cx.xs[at], fp)?
+            let base = cx.evalf(cx.xs[at + 1], fp)?
+            let b = cx.fcn_arg(cx.xs[at + 2], fp)?
+            let o = cx.v.obj(b)
+            let xs: Vec<u64> = []
+            for i in 0..o.n.to_u64() {
+                let h = base
+                for _ in 0..int_of(cx.v.val_at(o, i)) { h = cx.apply_op(op, [h, cx.v.key_at(o, i)])? }
+                xs.push(h)
+            }
+            cx.fold(op, base, xs)?
+        }
+        .ToSet | .RangeOf => {
+            let g = cx.eval(cx.xs[at], fp)?
+            let d = cx.domain(g)?
+            let base = cx.v.tmp.len()
+            for i in 0..cx.v.set_len(d) {
+                let y = cx.index(g, cx.v.set_at(d, i))?
+                let e = cx.canon(y)?
+                cx.v.tmp.push(e)
+            }
+            cx.v.mk_set(base)?
+        }
+        .SetToSeq => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            let xs = cx.elements(s)?
+            cx.from_seq(xs.view_of())?
+        }
+        .Max | .Min => {
+            let s = cx.set_arg(cx.xs[at], fp)?
+            let n = cx.v.set_len(s)
+            if n == 0 { return err("Max or Min of the empty set")? }
+            let r = cx.v.set_at(s, if f == .Max { n - 1 } else { 0 })
+            if r & 7 != T_INT { return err("Max and Min need integers")? }
+            r
+        }
+        .SumSet => {
+            let s = cx.set_arg(cx.xs[at], fp)?
+            let r = vint(0)
+            for i in 0..cx.v.set_len(s) { r = sum32(r, cx.v.set_at(s, i))? }
+            r
+        }
+        .Quantify => {
+            let s = cx.set_arg(cx.xs[at], fp)?
+            let t = cx.eval(cx.xs[at + 1], fp)?
+            let n: i64 = 0
+            for i in 0..cx.v.set_len(s) {
+                let r = cx.apply_op(t, [cx.v.set_at(s, i)])?
+                if r == TRUE { n += 1 } else if r != FALSE { return err("The test of Quantify is not a boolean")? }
+            }
+            vint(n)
+        }
+        .KSubset => {
+            let k = cx.int_arg(cx.xs[at], fp)?
+            let s = cx.set_arg(cx.xs[at + 1], fp)?
+            let n = cx.v.set_len(s)
+            if k < 0 || k.to_u64() > n { return cx.v.empty_set }
+            let m = k.to_u64()
+            let pick: Vec<u64> = Vec.from_fn(m, { i => i })
+            let all: Vec<u64> = []
+            loop {
+                let base = cx.v.tmp.len()
+                for p in pick { cx.v.tmp.push(cx.v.set_at(s, p)) }
+                all.push(cx.v.mk_sorted_set(base))
+                let i = m
+                while i > 0 && pick[i - 1] == n - m + i - 1 { i -= 1 }
+                if i == 0 { break }
+                pick[i - 1] += 1
+                for j in i..m { pick[j] = pick[j - 1] + 1 }
+            }
+            let base = cx.v.tmp.len()
+            for a in all { cx.v.tmp.push(a) }
+            cx.v.mk_set(base)?
+        }
+        .IsInjective => {
+            let g = cx.eval(cx.xs[at], fp)?
+            let d = cx.domain(g)?
+            let seen: Map<u64, bool> = Map.new()
+            for i in 0..cx.v.set_len(d) {
+                let y = cx.index(g, cx.v.set_at(d, i))?
+                let e = cx.canon(y)?
+                if seen.contains(e) { return FALSE }
+                seen.insert(e, true)
+            }
+            TRUE
+        }
+        .Restrict => {
+            let g = cx.eval(cx.xs[at], fp)?
+            let s = cx.set_arg(cx.xs[at + 1], fp)?
+            let base = cx.v.tmp.len()
+            for i in 0..cx.v.set_len(s) { cx.v.tmp.push(cx.v.set_at(s, i)) }
+            for i in 0..cx.v.set_len(s) {
+                let y = cx.index(g, cx.v.set_at(s, i))?
+                let e = cx.canon(y)?
+                cx.v.tmp.push(e)
+            }
+            cx.v.mk_fcn(base)
+        }
+        .BitAnd | .BitOr | .BitXor | .ShiftR => {
+            let a = cx.int_arg(cx.xs[at], fp)?
+            let b = cx.int_arg(cx.xs[at + 1], fp)?
+            if a < 0 || b < 0 { return err("Bitwise operators need natural numbers")? }
+            vint(match f {
+                .BitAnd => a & b
+                .BitOr => a | b
+                .BitXor => a ^ b
+                _ => if b > 31 { 0 } else { a >> b }
+            })
+        }
+        .DivReal => {
+            let a = cx.int_arg(cx.xs[at], fp)?
+            let b = cx.int_arg(cx.xs[at + 1], fp)?
+            if b == 0 || a % b != 0 { return err("Division of real numbers is not supported")? }
+            vint(a / b)
+        }
+        .DomErr => err("A recursive function was applied outside its domain")?
+        .Nat | .Int | .Real | .Bools | .Strings | .AnySet => err("A set of numbers is a constant")?
+    }
+}
+
+pub fn Cx.print(mut cx: Cx, line: str) {
+    cx.printed.push(line)
+    cx.printed.push("\n")
+}

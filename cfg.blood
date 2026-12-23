@@ -1,0 +1,118 @@
+/// TLC configuration files.
+namespace ttlab
+
+struct CfgReader {
+    toks: Vec<Tok>
+    pos: u64
+}
+
+priv fn cfg_section(s: str) -> u32 {
+    if s == "SPECIFICATION" { return 1 }
+    if s == "INIT" { return 2 }
+    if s == "NEXT" { return 3 }
+    if s == "INVARIANT" || s == "INVARIANTS" { return 4 }
+    if s == "PROPERTY" || s == "PROPERTIES" { return 5 }
+    if s == "CONSTANT" || s == "CONSTANTS" { return 6 }
+    if s == "CONSTRAINT" || s == "CONSTRAINTS" { return 7 }
+    if s == "ACTION_CONSTRAINT" || s == "ACTION_CONSTRAINTS" { return 8 }
+    if s == "SYMMETRY" { return 9 }
+    if s == "VIEW" { return 10 }
+    if s == "CHECK_DEADLOCK" { return 11 }
+    if s == "ALIAS" { return 12 }
+    if s == "POSTCONDITION" { return 13 }
+    if s == "PERIODIC" || s == "RL_REWARD" || s == "_PERIODIC" { return 14 }
+    0
+}
+
+priv fn cfg_err<T>(t: Tok, msg: str) -> T fails { Stop } { stop(151, "config line ${t.line}: $msg")? }
+
+priv fn cfg_value(mut r: CfgReader, mut v: Vals) -> u64 fails { Stop } {
+    let t = r.toks[r.pos]
+    r.pos += 1
+    let s = v.names.text(t.name).to_owned()
+    match t.kind {
+        .Num => return vint(std.text.parse_i64(s) catch { _ => 0 })
+        .Str => return vstr(t.name)
+        .Ident => {
+            if s == "TRUE" { return TRUE }
+            if s == "FALSE" { return FALSE }
+            return v.model(t.name)
+        }
+        .Sym => {
+            if s == "-" {
+                let x = cfg_value(mut r, mut v)?
+                return vint(-int_of(x))
+            }
+            if s == "{" {
+                let base = v.tmp.len()
+                while v.names.text(r.toks[r.pos].name) != "}" {
+                    if r.toks[r.pos].kind == .Eof { return cfg_err(t, "unclosed set")? }
+                    let x = cfg_value(mut r, mut v)?
+                    v.tmp.push(x)
+                    if v.names.text(r.toks[r.pos].name) == "," { r.pos += 1 }
+                }
+                r.pos += 1
+                return v.mk_set(base)?
+            }
+        }
+        _ => {}
+    }
+    cfg_err(t, "expected a value")?
+}
+
+pub fn read_cfg(src: [u8], mut v: Vals) -> Cfg fails { Stop } {
+    let toks = lex_text(src, mut v.names, true) catch { SyntaxErr { line, msg, .. } => { return stop(151, "config line $line: $msg")? } }
+    let r = CfgReader { toks: move toks, pos: 0 }
+    let c = Cfg.new()
+    let sec: u32 = 0
+    loop {
+        let t = r.toks[r.pos]
+        if t.kind == .Eof { break }
+        let word = v.names.text(t.name).to_owned()
+        let next = if t.kind == .Str { 0u32 } else { cfg_section(word) }
+        // A constant may be named like a section only when an assignment follows.
+        if next != 0 {
+            sec = next
+            r.pos += 1
+            continue
+        }
+        if sec == 6 {
+            r.pos += 1
+            let op = v.names.text(r.toks[r.pos].name).to_owned()
+            r.pos += 1
+            if op == "=" {
+                let value = cfg_value(mut r, mut v)?
+                c.consts.push(ConstVal { name: t.name, module: NONE, value, alias: NONE })
+            } else if op == "<-" {
+                let module = NONE
+                if v.names.text(r.toks[r.pos].name) == "[" {
+                    module = r.toks[r.pos + 1].name
+                    r.pos += 3
+                }
+                c.consts.push(ConstVal { name: t.name, module, value: UNDEF, alias: r.toks[r.pos].name })
+                r.pos += 1
+            } else {
+                return cfg_err(t, "expected = or <- after $word")?
+            }
+            continue
+        }
+        if t.kind != .Ident { return cfg_err(t, "unexpected $word")? }
+        r.pos += 1
+        match sec {
+            1 => c.spec = t.name
+            2 => c.init = t.name
+            3 => c.next = t.name
+            4 => c.invs.push(t.name)
+            5 => c.props.push(t.name)
+            7 => c.constraints.push(t.name)
+            8 => c.act_constraints.push(t.name)
+            9 => c.symmetry = t.name
+            10 => c.view = t.name
+            11 => c.deadlock = word == "TRUE"
+            13 => c.post = t.name
+            12 | 14 => {}
+            _ => return cfg_err(t, "unexpected $word")?
+        }
+    }
+    c
+}

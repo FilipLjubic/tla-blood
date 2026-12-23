@@ -1,0 +1,863 @@
+/// Expression evaluator. A frame is a run of `st`; a slot holds a value or a thunk (node and frame)
+/// that is replaced by its value on first use.
+namespace ttlab
+
+priv const LINK_BITS: u64 = 0xffff_ffff
+
+pub fn thunk(node: u32, fp: u64) -> u64 { (((node.to_u64() << 32) | fp) << 3) | T_NONE }
+priv fn closure_val(op: u32, link: u64) -> u64 { (((op.to_u64() << 32) | link) << 3) | T_OP }
+
+/// Lazy values: a shape of the current state (0), of the next state (1), or a patch (2).
+pub fn lazy(kind: u64, i: u32) -> u64 { (((i.to_u64() << 2) | kind) << 3) | T_LAZY }
+pub fn lazy_kind(x: u64) -> u64 { (x >> 3) & 3 }
+pub fn lazy_id(x: u64) -> u64 { x >> 5 }
+
+/// Reserves a frame with `n` slots and returns its first.
+pub fn Cx.frame(mut cx: Cx, n: u32, link: u64) -> u64 {
+    let f = cx.sp + 1
+    cx.sp = f + n.to_u64()
+    while cx.st.len() <= cx.sp { cx.st.push(0) }
+    cx.st[f - 1] = link
+    f
+}
+
+pub fn err<T>(msg: str) -> T fails { Stop } { fail Stop { rc: 75, msg: msg.clone() } }
+
+pub fn Cx.evalf(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.eval(n, fp)?
+    if x & 7 == T_LAZY { cx.force(x)? } else { x }
+}
+
+pub fn Cx.evalb(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
+    let x = cx.eval(n, fp)?
+    if x == TRUE { return true }
+    if x == FALSE { return false }
+    err("Expected a boolean but got ${cx.show(x)}")?
+}
+
+priv fn Cx.evali(mut cx: Cx, n: u32, fp: u64) -> i64 fails { Stop } {
+    let x = cx.eval(n, fp)?
+    if x & 7 == T_INT { return int_of(x) }
+    err("Expected an integer but got ${cx.show(x)}")?
+}
+
+/// Value of a set-valued node, with its elements not necessarily listed.
+pub fn Cx.evals(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.evalf(n, fp)?
+    if is_set_kind(cx.v.kind(x)) { return x }
+    err("Expected a set but got ${cx.show(x)}")?
+}
+
+pub fn Cx.show(mut cx: Cx, x: u64) -> str {
+    if x & 7 == T_LAZY { return "a value" }
+    cx.v.show(x)
+}
+
+pub fn Cx.slot(mut cx: Cx, i: u64) -> u64 fails { Stop } {
+    let x = cx.st[i]
+    if x & 7 != T_NONE { return x }
+    if x == UNDEF { return err("A variable was used before it got a value")? }
+    let r = cx.eval((x >> 35).to_u32(), (x >> 3) & LINK_BITS)?
+    cx.st[i] = r
+    r
+}
+
+priv fn i32_checked(x: i64, what: str) -> u64 fails { Stop } {
+    if x > 2_147_483_647 || x < -2_147_483_648 { return err("Overflow when computing $what")? }
+    vint(x)
+}
+
+pub fn Cx.eval(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Const => cx.consts[x.a.to_u64()]
+        .Loc => cx.slot(fp + x.a.to_u64())?
+        .Var => cx.var_value(x.a.to_u64(), cx.primed)?
+        .VarP => cx.var_value(x.a.to_u64(), true)?
+        .And => {
+            for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() { if !cx.evalb(cx.xs[i], fp)? { return FALSE } }
+            TRUE
+        }
+        .Or => {
+            for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() { if cx.evalb(cx.xs[i], fp)? { return TRUE } }
+            FALSE
+        }
+        .Not => if cx.evalb(x.a, fp)? { FALSE } else { TRUE }
+        .Imp => if cx.evalb(x.a, fp)? { vbool(cx.evalb(x.b, fp)?) } else { TRUE }
+        .Iff => {
+            let a = cx.evalb(x.a, fp)?
+            vbool(a == cx.evalb(x.b, fp)?)
+        }
+        .Eq => vbool(cx.equal(x.a, x.b, fp)?)
+        .Ne => vbool(!cx.equal(x.a, x.b, fp)?)
+        .If => if cx.evalb(x.a, fp)? { cx.eval(x.b, fp)? } else { cx.eval(x.c, fp)? }
+        .App => {
+            let f = cx.eval(x.a, fp)?
+            let i = cx.evalf(x.b, fp)?
+            cx.index(f, i)?
+        }
+        .Field => {
+            let f = cx.eval(x.a, fp)?
+            cx.field(f, x.b)?
+        }
+        .Add => {
+            let a = cx.evali(x.a, fp)?
+            let b = cx.evali(x.b, fp)?
+            i32_checked(a + b, "a sum")?
+        }
+        .Sub => {
+            let a = cx.evali(x.a, fp)?
+            let b = cx.evali(x.b, fp)?
+            i32_checked(a - b, "a difference")?
+        }
+        .Mul => {
+            let a = cx.evali(x.a, fp)?
+            let b = cx.evali(x.b, fp)?
+            i32_checked(a * b, "a product")?
+        }
+        .Lt => {
+            let a = cx.evali(x.a, fp)?
+            vbool(a < cx.evali(x.b, fp)?)
+        }
+        .Le => {
+            let a = cx.evali(x.a, fp)?
+            vbool(a <= cx.evali(x.b, fp)?)
+        }
+        .Gt => {
+            let a = cx.evali(x.a, fp)?
+            vbool(a > cx.evali(x.b, fp)?)
+        }
+        .Ge => {
+            let a = cx.evali(x.a, fp)?
+            vbool(a >= cx.evali(x.b, fp)?)
+        }
+        .In => vbool(cx.is_in(x.a, x.b, fp)?)
+        .NotIn => vbool(!cx.is_in(x.a, x.b, fp)?)
+        .Call => cx.call(x, fp)?
+        .All => vbool(!cx.exists(x, fp, 0, false)?)
+        .Any => vbool(cx.exists(x, fp, 0, true)?)
+        _ => cx.eval_rest(n, x, fp)?
+    }
+}
+
+@inline(never)
+priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
+    match x.op {
+        .Memo => {
+            let old = cx.sp
+            let f = cx.frame(x.b, 0)
+            let v = cx.evalf(x.a, f)?
+            cx.sp = old
+            cx.consts.push(v)
+            cx.ir[n.to_u64()] = Ir { op: .Const, lvl: 0, fl: x.fl, a: cx.consts.len().to_u32() - 1, b: 0, c: 0 }
+            v
+        }
+        .Up => {
+            let f = fp
+            for _ in 0..x.a { f = cx.st[f - 1] }
+            cx.slot(f + x.b.to_u64())?
+        }
+        .Prime => {
+            let old = cx.primed
+            cx.primed = true
+            let r = cx.evalf(x.a, fp)?
+            cx.primed = old
+            r
+        }
+        .CallArg => {
+            let f = cx.eval(x.a, fp)?
+            let args: Vec<u64> = []
+            for i in 0..x.c.to_u64() { args.push(cx.arg(cx.xs[x.b.to_u64() + i], fp)?) }
+            cx.apply_op(f, args)?
+        }
+        .Lam => closure_val(x.a, cx.frame_up(x.b, fp))
+        .SubEq => {
+            let a = cx.evals(x.a, fp)?
+            let b = cx.evals(x.b, fp)?
+            vbool(cx.v.subset(a, b)?)
+        }
+        .Case => {
+            for i in 0..x.b.to_u64() {
+                let at = x.a.to_u64() + 2 * i
+                if cx.evalb(cx.xs[at], fp)? { return cx.eval(cx.xs[at + 1], fp)? }
+            }
+            if x.c == NONE { return err("Attempted to evaluate a CASE with no conditions true")? }
+            cx.eval(x.c, fp)?
+        }
+        .Choose => cx.choose(x, fp)?
+        .Filter => cx.filter(x, fp)?
+        .MapSet => {
+            let base = cx.v.tmp.len()
+            cx.map_set(x, fp, 0)?
+            cx.v.mk_set(base)?
+        }
+        .Fcn => cx.fcn(x, fp)?
+        .Except => cx.except(x, fp)?
+        .Rec | .RecSet => {
+            let base = cx.v.tmp.len()
+            for i in 0..x.b.to_u64() { cx.v.tmp.push(vstr(cx.xs[x.a.to_u64() + 2 * i])) }
+            for i in 0..x.b.to_u64() {
+                let e = cx.evalc(cx.xs[x.a.to_u64() + 2 * i + 1], fp)?
+                cx.v.tmp.push(e)
+            }
+            if x.op == .RecSet { cx.described(O_RECSET, base, x.b.to_u64())? } else { cx.v.mk(O_REC, base) }
+        }
+        .Tuple => {
+            let base = cx.v.tmp.len()
+            for i in 0..x.b.to_u64() {
+                let e = cx.evalc(cx.xs[x.a.to_u64() + i], fp)?
+                cx.v.tmp.push(e)
+            }
+            cx.v.mk(O_SEQ, base)
+        }
+        .SetOf => {
+            let base = cx.v.tmp.len()
+            for i in 0..x.b.to_u64() {
+                let e = cx.evalc(cx.xs[x.a.to_u64() + i], fp)?
+                cx.v.tmp.push(e)
+            }
+            cx.v.mk_set(base)?
+        }
+        .FcnSet => {
+            let a = cx.evals(x.a, fp)?
+            let b = cx.evals(x.b, fp)?
+            if a == cx.v.empty_set { return cx.v.mk1(O_SET, cx.v.empty_seq) }
+            let d = if cx.v.finite(a) { cx.v.explicit(a)? } else { a }
+            cx.v.mk2(O_FCNSET, d, b)
+        }
+        .Prod => {
+            let base = cx.v.tmp.len()
+            for i in 0..x.b.to_u64() {
+                let e = cx.evals(cx.xs[x.a.to_u64() + i], fp)?
+                cx.v.tmp.push(e)
+            }
+            cx.described(O_PROD, base, 0)?
+        }
+        .Div | .Mod => {
+            let a = cx.evali(x.a, fp)?
+            let b = cx.evali(x.b, fp)?
+            if b == 0 { return err("The second argument of ${if x.op == .Div { "\\div" } else { "%" }} is 0")? }
+            if x.op == .Mod {
+                if b < 0 { return err("The second argument of % should be a positive number, but instead it is $b")? }
+                let r = a % b
+                return vint(if r < 0 { r + b } else { r })
+            }
+            let q = a / b
+            i32_checked(if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }, "a quotient")?
+        }
+        .Pow => {
+            let a = cx.evali(x.a, fp)?
+            let b = cx.evali(x.b, fp)?
+            if b < 0 { return err("The second argument of ^ should be a natural number, but instead it is $b")? }
+            if a == 0 && b == 0 { return err("0^0 is undefined")? }
+            let r: i64 = 1
+            for _ in 0..b { r = int_of(i32_checked(r * a, "a power")?) }
+            vint(r)
+        }
+        .Neg => i32_checked(-cx.evali(x.a, fp)?, "a negation")?
+        .Range => {
+            let a = cx.evali(x.a, fp)?
+            let b = cx.evali(x.b, fp)?
+            cx.v.range(a, b)
+        }
+        .Cup => {
+            let a = cx.evals(x.a, fp)?
+            let b = cx.evals(x.b, fp)?
+            cx.v.cup(a, b)?
+        }
+        .Cap => {
+            let a = cx.evals(x.a, fp)?
+            let b = cx.evals(x.b, fp)?
+            cx.v.cap(a, b)?
+        }
+        .Diff => {
+            let a = cx.evals(x.a, fp)?
+            let b = cx.evals(x.b, fp)?
+            cx.v.diff(a, b)?
+        }
+        .Subset => {
+            let a = cx.evals(x.a, fp)?
+            let b = if cx.v.finite(a) { cx.v.explicit(a)? } else { a }
+            cx.v.mk1(O_SUBSET, b)
+        }
+        .Union => {
+            let a = cx.evals(x.a, fp)?
+            cx.v.big_union(a)?
+        }
+        .Domain => {
+            let f = cx.eval(x.a, fp)?
+            cx.domain(f)?
+        }
+        .B => cx.builtin(cx.fns[x.a.to_u64()], x, fp)?
+        .Let => {
+            cx.bind_lets(x, fp)
+            cx.eval(x.c, fp)?
+        }
+        .Unch => vbool(cx.unchanged(x.a, fp)?)
+        .SqAct => if cx.evalb(x.a, fp)? { TRUE } else { vbool(cx.unchanged(x.b, fp)?) }
+        .AnAct => if cx.evalb(x.a, fp)? { vbool(!cx.unchanged(x.b, fp)?) } else { FALSE }
+        .En => vbool(cx.enabled(x.a, fp)?)
+        .FcnOp => {
+            let s = cx.evals(x.b, fp)?
+            let d = cx.v.explicit(s)?
+            let len = cx.v.set_len(d)
+            let base = cx.v.tmp.len()
+            for i in 0..len { cx.v.tmp.push(cx.v.set_at(d, i)) }
+            let f = closure_val(x.a, cx.frame_up(x.c, fp))
+            for i in 0..len {
+                let r = cx.apply_op(f, [cx.v.set_at(d, i)])?
+                let c = cx.canon(r)?
+                cx.v.tmp.push(c)
+            }
+            cx.v.mk_fcn(base)
+        }
+        _ => err("A temporal formula cannot be evaluated as a value")?
+    }
+}
+
+/// The frame `up - 1` links out of `fp`, or 0.
+priv fn Cx.frame_up(cx: Cx, up: u32, fp: u64) -> u64 {
+    if up == 0 { return 0 }
+    let f = fp
+    for _ in 1..up { f = cx.st[f - 1] }
+    f
+}
+
+/// Fully built and canonical, fit to be part of another value.
+pub fn Cx.canon(mut cx: Cx, x0: u64) -> u64 fails { Stop } {
+    let x = if x0 & 7 == T_LAZY { cx.force(x0)? } else { x0 }
+    if x & 7 == T_OBJ { cx.v.canon(x)? } else { x }
+}
+
+pub fn Cx.evalc(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.eval(n, fp)?
+    if x & 7 < T_OBJ { x } else { cx.canon(x)? }
+}
+
+/// A record set or product; empty as soon as one part is.
+priv fn Cx.described(mut cx: Cx, kind: u8, base: u64, skip: u64) -> u64 fails { Stop } {
+    for i in base + skip..cx.v.tmp.len() {
+        let e = cx.v.tmp[i]
+        if !is_set_kind(cx.v.kind(e)) { return err("Expected a set but got ${cx.show(e)}")? }
+        if e == cx.v.empty_set {
+            cx.v.tmp.truncate(base)
+            return cx.v.empty_set
+        }
+    }
+    cx.v.mk(kind, base)
+}
+
+pub fn Cx.bind_lets(mut cx: Cx, x: Ir, fp: u64) {
+    for i in 0..x.b.to_u64() {
+        let at = x.a.to_u64() + 2 * i
+        cx.st[fp + cx.xs[at].to_u64()] = thunk(cx.xs[at + 1], fp)
+    }
+}
+
+// ---------------------------------------------------------------- calls
+
+/// What to put in the callee's slot for argument node `n`.
+priv fn Cx.arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Const { return cx.consts[x.a.to_u64()] }
+    if x.op == .Lam { return cx.eval(n, fp)? }
+    if x.op == .Loc {
+        let v = cx.st[fp + x.a.to_u64()]
+        if v & 7 != T_NONE { return v }
+    }
+    thunk(n, fp)
+}
+
+priv fn Cx.call(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let op = cx.ops[x.a.to_u64()]
+    if op.memo { return cx.call_memo(x, op, fp)? }
+    let old = cx.sp
+    let f = cx.enter(x, op, fp)?
+    let r = cx.eval(op.body, f)?
+    cx.sp = old
+    r
+}
+
+/// Frame for a call with its arguments in place; the caller restores `sp`.
+pub fn Cx.enter(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
+    let at = x.b.to_u64()
+    let f = cx.frame(op.nslots, cx.frame_up(cx.xs[at], fp))
+    for i in 0..x.c.to_u64() {
+        let a = cx.arg(cx.xs[at + 1 + i], fp)?
+        cx.st[f + i] = a
+    }
+    f
+}
+
+/// Calls of constant operators that loop: the result is kept per argument values.
+@overflow(wrap)
+priv fn Cx.call_memo(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
+    let n = x.c.to_u64()
+    let old = cx.sp
+    let f = cx.frame(op.nslots, 0)
+    let h = mix(x.a.to_u64(), 77)
+    let plain = true
+    for i in 0..n {
+        let a = cx.xs[x.b.to_u64() + 1 + i]
+        let v = if cx.ir[a.to_u64()].op == .Lam { cx.eval(a, fp)? } else { cx.evalf(a, fp)? }
+        if v & 7 == T_OP { plain = false }
+        cx.st[f + i] = v
+        h = mix(h, v)
+    }
+    if plain {
+        let mask = cx.memo_table.len() - 1
+        let s = h & mask
+        while cx.memo_table[s] != 0 {
+            let (key, at, val) = cx.memo[cx.memo_table[s].to_u64() - 1]
+            if key == h && cx.memo_keys[at.to_u64()] == x.a.to_u64() {
+                let same = true
+                for i in 0..n { if cx.memo_keys[at.to_u64() + 1 + i] != cx.st[f + i] { same = false } }
+                if same {
+                    cx.sp = old
+                    return val
+                }
+            }
+            s = (s + 1) & mask
+        }
+    }
+    let at = cx.memo_keys.len()
+    if plain {
+        cx.memo_keys.push(x.a.to_u64())
+        for i in 0..n { cx.memo_keys.push(cx.st[f + i]) }
+    }
+    let r = cx.evalf(op.body, f)?
+    cx.sp = old
+    if plain {
+        cx.memo.push((h, at.to_u32(), r))
+        cx.memo_add(h, cx.memo.len().to_u32())
+    }
+    r
+}
+
+priv fn Cx.memo_add(mut cx: Cx, h: u64, id: u32) {
+    if cx.memo.len() * 2 > cx.memo_table.len() {
+        let size = cx.memo_table.len() * 4
+        cx.memo_table = Vec.filled(size, 0)
+        for i in 0..cx.memo.len() {
+            let s = cx.memo[i].0 & (size - 1)
+            while cx.memo_table[s] != 0 { s = (s + 1) & (size - 1) }
+            cx.memo_table[s] = i.to_u32() + 1
+        }
+        return
+    }
+    let mask = cx.memo_table.len() - 1
+    let s = h & mask
+    while cx.memo_table[s] != 0 { s = (s + 1) & mask }
+    cx.memo_table[s] = id
+}
+
+/// Calls a closure with values (or thunks) as arguments.
+pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
+    if f & 7 != T_OP { return err("Expected an operator but got ${cx.show(f)}")? }
+    let op = cx.ops[f >> 35]
+    let old = cx.sp
+    let at = cx.frame(op.nslots, (f >> 3) & LINK_BITS)
+    for i in 0..args.len() { cx.st[at + i] = args[i] }
+    let r = cx.evalf(op.body, at)?
+    cx.sp = old
+    r
+}
+
+// ---------------------------------------------------------------- binders
+
+/// Puts element `e` in the slots of the binder at `xs[t..]`.
+pub fn Cx.bind(mut cx: Cx, t: u64, e: u64, fp: u64) fails { Stop } {
+    let slot = fp + cx.xs[t + 1].to_u64()
+    let width = cx.xs[t + 2].to_u64()
+    if width == 0 {
+        cx.st[slot] = e
+        return
+    }
+    if cx.v.kind(e) != O_SEQ || cx.v.obj(e).n.to_u64() != width { err<()>("Cannot match ${cx.show(e)} with a tuple of $width variables")? }
+    let at = cx.v.obj(e).at
+    for i in 0..width { cx.st[slot + i] = cx.v.data[at + i] }
+}
+
+/// Whether some choice of the binders from the i-th on makes the body equal to `want`.
+priv fn Cx.exists(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> bool fails { Stop } {
+    let t = x.a.to_u64() + 3 * i
+    let last = i + 1 == x.b.to_u64()
+    if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
+    let s = cx.evals(cx.xs[t], fp)?
+    let n = cx.v.card(s)?
+    let k = cx.v.kind(s)
+    for j in 0..n {
+        let e = if k <= O_RANGE { cx.v.set_at(s, j) } else { cx.v.nth(s, j)? }
+        cx.bind(t, e, fp)?
+        if last { if cx.evalb(x.c, fp)? == want { return true } } else if cx.exists(x, fp, i + 1, want)? { return true }
+    }
+    false
+}
+
+priv fn Cx.map_set(mut cx: Cx, x: Ir, fp: u64, i: u64) fails { Stop } {
+    let t = x.a.to_u64() + 3 * i
+    let s = cx.evals(cx.xs[t], fp)?
+    let n = cx.v.card(s)?
+    for j in 0..n {
+        let e = cx.v.nth(s, j)?
+        cx.bind(t, e, fp)?
+        if i + 1 == x.b.to_u64() {
+            let r = cx.evalc(x.c, fp)?
+            cx.v.tmp.push(r)
+        } else { cx.map_set(x, fp, i + 1)? }
+    }
+}
+
+priv fn Cx.filter(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let t = x.a.to_u64()
+    let s = cx.evals(cx.xs[t], fp)?
+    let n = cx.v.card(s)?
+    let sorted = cx.v.kind(s) != O_SUBSET
+    let base = cx.v.tmp.len()
+    for j in 0..n {
+        let e = cx.v.nth(s, j)?
+        cx.bind(t, e, fp)?
+        if cx.evalb(x.c, fp)? { cx.v.tmp.push(e) }
+    }
+    if sorted { cx.v.mk_sorted_set(base) } else { cx.v.mk_set(base)? }
+}
+
+priv fn Cx.choose(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let t = x.a.to_u64()
+    if cx.xs[t] == NONE { return err("Attempted to evaluate an unbounded CHOOSE")? }
+    let s0 = cx.evals(cx.xs[t], fp)?
+    if !cx.v.finite(s0) { return err("Attempted to choose from the infinite set ${cx.show(s0)}")? }
+    if cx.v.kind(s0) == O_SUBSET && cx.v.obj(s0).mat == 0 {
+        let of = cx.v.data[cx.v.obj(s0).at]
+        let n = cx.v.set_len(of)
+        if n > 12 {
+            // Subsets by size, smallest first, without listing them all.
+            for k in 0..=n {
+                let pick: Vec<u64> = Vec.from_fn(k, { i => i })
+                loop {
+                    let base = cx.v.tmp.len()
+                    for p in pick { cx.v.tmp.push(cx.v.set_at(of, p)) }
+                    let e = cx.v.mk_sorted_set(base)
+                    cx.bind(t, e, fp)?
+                    if cx.evalb(x.c, fp)? { return e }
+                    let i = k
+                    while i > 0 && pick[i - 1] == n - k + i - 1 { i -= 1 }
+                    if i == 0 { break }
+                    pick[i - 1] += 1
+                    for j in i..k { pick[j] = pick[j - 1] + 1 }
+                }
+            }
+            return err("CHOOSE found no element that satisfies the predicate")?
+        }
+    }
+    let s = if cx.v.kind(s0) == O_SUBSET { cx.v.explicit(s0)? } else { s0 }
+    let n = cx.v.card(s)?
+    for j in 0..n {
+        let e = cx.v.nth(s, j)?
+        cx.bind(t, e, fp)?
+        if cx.evalb(x.c, fp)? { return e }
+    }
+    err("Attempted to compute the value of an expression of form CHOOSE x \\in S: P, but no element of S satisfied P")?
+}
+
+priv fn Cx.fcn(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let nb = x.b.to_u64()
+    let base = cx.v.tmp.len()
+    if nb == 1 {
+        let t = x.a.to_u64()
+        let s0 = cx.evals(cx.xs[t], fp)?
+        let s = cx.v.explicit(s0)?
+        let n = cx.v.set_len(s)
+        for j in 0..n { cx.v.tmp.push(cx.v.set_at(s, j)) }
+        for j in 0..n {
+            cx.bind(t, cx.v.set_at(s, j), fp)?
+            let r = cx.evalc(x.c, fp)?
+            cx.v.tmp.push(r)
+        }
+        return cx.v.mk_fcn(base)
+    }
+    // Several binders: the keys are tuples, in lexicographic order.
+    let sets: Vec<u64> = []
+    let total: u64 = 1
+    for i in 0..nb {
+        let s0 = cx.evals(cx.xs[x.a.to_u64() + 3 * i], fp)?
+        let s = cx.v.explicit(s0)?
+        total *= cx.v.set_len(s)
+        sets.push(s)
+    }
+    for k in 0..total {
+        let kb = cx.v.tmp.len()
+        let div = total
+        for i in 0..nb {
+            div = div / cx.v.set_len(sets[i])
+            cx.v.tmp.push(cx.v.set_at(sets[i], k / div % cx.v.set_len(sets[i])))
+        }
+        let key = cx.v.mk(O_SEQ, kb)
+        cx.v.tmp.push(key)
+    }
+    for k in 0..total {
+        let div = total
+        for i in 0..nb {
+            div = div / cx.v.set_len(sets[i])
+            cx.bind(x.a.to_u64() + 3 * i, cx.v.set_at(sets[i], k / div % cx.v.set_len(sets[i])), fp)?
+        }
+        let r = cx.evalc(x.c, fp)?
+        cx.v.tmp.push(r)
+    }
+    cx.v.mk_fcn(base)
+}
+
+// ---------------------------------------------------------------- functions, equality, membership
+
+/// f[i] where f may be lazy.
+pub fn Cx.index(mut cx: Cx, f: u64, i: u64) -> u64 fails { Stop } {
+    if f & 7 != T_LAZY { return cx.v.apply(f, i)? }
+    let k = lazy_kind(f)
+    if k == 2 {
+        let p = cx.patches[lazy_id(f)]
+        let key = cx.v.canon(i)?
+        return if p.key == key { p.val } else { cx.index(p.base, key)? }
+    }
+    let sh = cx.shapes[lazy_id(f)]
+    let key = cx.v.canon(i)?
+    let at = cx.v.find_key(cx.v.obj(sh.proto), key)?
+    if at == INFINITE { return err("Attempted to apply a function to argument ${cx.show(i)}, which is not in its domain")? }
+    cx.shape_value(sh.first + at.to_u32(), k == 1)?
+}
+
+priv fn Cx.field(mut cx: Cx, f: u64, name: u32) -> u64 fails { Stop } {
+    if f & 7 == T_LAZY { return cx.index(f, vstr(name))? }
+    if cx.v.kind(f) != O_REC { return err("Attempted to select field ${cx.name(name)} of ${cx.show(f)}, which is not a record")? }
+    let o = cx.v.obj(f)
+    let key = vstr(name)
+    for i in 0..o.n.to_u64() { if cx.v.data[o.at + i] == key { return cx.v.data[o.at + o.n.to_u64() + i] } }
+    err("Attempted to select nonexistent field ${cx.name(name)} from the record ${cx.show(f)}")?
+}
+
+pub fn Cx.domain(mut cx: Cx, f: u64) -> u64 fails { Stop } {
+    if f & 7 != T_LAZY { return cx.v.domain(f)? }
+    let g = f
+    while lazy_kind(g) == 2 {
+        g = cx.patches[lazy_id(g)].base
+        if g & 7 != T_LAZY { return cx.v.domain(g)? }
+    }
+    cx.v.domain(cx.shapes[lazy_id(g)].proto)?
+}
+
+/// f with f[i] = y.
+priv fn Cx.with_entry(mut cx: Cx, f: u64, i: u64, y: u64) -> u64 fails { Stop } {
+    if f & 7 != T_LAZY {
+        let z = cx.canon(y)?
+        return cx.v.except(f, i, z)?
+    }
+    let key = cx.v.canon(i)?
+    let d = cx.domain(f)?
+    if !cx.v.member(key, d)? { return f }
+    cx.patches.push(Patch { base: f, key, val: y })
+    lazy(2, cx.patches.len().to_u32() - 1)
+}
+
+priv fn Cx.except(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let f = cx.eval(x.a, fp)?
+    let at = x.b.to_u64()
+    for _ in 0..x.c {
+        let len = cx.xs[at].to_u64()
+        f = cx.update(f, at, 0, len, fp)?
+        at += 3 + len
+    }
+    f
+}
+
+/// Applies the update at `xs[at..]` to `f` from path step `k` on.
+priv fn Cx.update(mut cx: Cx, f: u64, at: u64, k: u64, len: u64, fp: u64) -> u64 fails { Stop } {
+    if k == len {
+        if cx.xs[at + 1] != NONE { cx.st[fp + cx.xs[at + 1].to_u64()] = f }
+        return cx.eval(cx.xs[at + 2], fp)?
+    }
+    let i = cx.evalc(cx.xs[at + 3 + k], fp)?
+    let d = cx.domain(f)?
+    if !cx.has_key(d, i)? { return f }
+    let needs_old = k + 1 < len || cx.xs[at + 1] != NONE
+    let old = if needs_old { cx.index(f, i)? } else { UNDEF }
+    let y = cx.update(old, at, k + 1, len, fp)?
+    cx.with_entry(f, i, y)?
+}
+
+priv fn Cx.has_key(mut cx: Cx, d: u64, i: u64) -> bool fails { Stop } {
+    if cx.v.set_len(d) == 0 { return false }
+    if (i & 7) != (cx.v.set_at(d, 0) & 7) { return false }
+    cx.v.member(i, d)?
+}
+
+/// Builds a lazy value.
+pub fn Cx.force(mut cx: Cx, x: u64) -> u64 fails { Stop } {
+    if x & 7 != T_LAZY { return x }
+    if lazy_kind(x) == 2 {
+        let p = cx.patches[lazy_id(x)]
+        let base = cx.force(p.base)?
+        let val = cx.canon(p.val)?
+        return cx.v.except(base, p.key, val)?
+    }
+    let next = lazy_kind(x) == 1
+    let sh = cx.shapes[lazy_id(x)]
+    if sh.leaf { return cx.shape_value(lazy_id(x).to_u32(), next)? }
+    let o = cx.v.obj(sh.proto)
+    let base = cx.v.tmp.len()
+    if o.kind != O_SEQ { for i in 0..o.n.to_u64() { cx.v.tmp.push(cx.v.data[o.at + i]) } }
+    for i in 0..sh.n {
+        let e = cx.shape_value(sh.first + i, next)?
+        let y = cx.force(e)?
+        cx.v.tmp.push(y)
+    }
+    cx.v.mk(o.kind, base)
+}
+
+priv fn Cx.equal(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
+    let x = cx.eval(a, fp)?
+    let y = cx.eval(b, fp)?
+    if x == y { return true }
+    if x & 7 < T_MV && x & 7 == y & 7 { return false }
+    cx.same(x, y)?
+}
+
+/// Equality that looks at as few entries of lazy functions as it can.
+pub fn Cx.same(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
+    if x == y { return true }
+    if x & 7 != T_LAZY && y & 7 != T_LAZY { return cx.v.eq(x, y)? }
+    let (l, r) = if x & 7 == T_LAZY { (x, y) } else { (y, x) }
+    if r & 7 != T_LAZY && !is_fcn_kind(cx.v.kind(r)) {
+        let f = cx.force(l)?
+        return cx.v.eq(f, r)?
+    }
+    let d = cx.domain(l)?
+    let e = cx.domain(r)?
+    if d != e { return false }
+    for i in 0..cx.v.set_len(d) {
+        let k = cx.v.set_at(d, i)
+        let p = cx.index(l, k)?
+        let q = cx.index(r, k)?
+        if !cx.same(p, q)? { return false }
+    }
+    true
+}
+
+priv fn Cx.is_in(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
+    let e = cx.eval(a, fp)?
+    let y = cx.ir[b.to_u64()]
+    if y.op == .Filter {
+        // Test the predicate instead of building the set.
+        let t = y.a.to_u64()
+        if !cx.is_in_value(e, cx.xs[t], fp)? { return false }
+        let c = cx.canon(e)?
+        cx.bind(t, c, fp)?
+        return cx.evalb(y.c, fp)?
+    }
+    if y.op == .Cup { return cx.is_in_value(e, y.a, fp)? || cx.is_in_value(e, y.b, fp)? }
+    cx.is_in_value(e, b, fp)?
+}
+
+priv fn Cx.is_in_value(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop } {
+    let s = cx.evalf(b, fp)?
+    cx.member(e, s)?
+}
+
+/// Membership of a possibly lazy value.
+pub fn Cx.member(mut cx: Cx, e: u64, s: u64) -> bool fails { Stop } {
+    if e & 7 != T_LAZY { return cx.v.member(e, s)? }
+    let k = cx.v.kind(s)
+    let o = if k != 0 { cx.v.obj(s) } else { cx.v.obj(cx.v.empty_set) }
+    if k == O_FCNSET || k == O_RECSET || k == O_PROD {
+        let d = cx.domain(e)?
+        let n = cx.v.set_len(d)
+        if k == O_FCNSET {
+            if !cx.v.eq(d, cx.v.data[o.at])? { return false }
+        } else if k == O_PROD {
+            if d != cx.v.range(1, o.words.to_i64()) { return false }
+        } else {
+            if n * 2 != o.words.to_u64() { return false }
+            for i in 0..n { if cx.v.set_at(d, i) != cx.v.data[o.at + i] { return false } }
+        }
+        for i in 0..n {
+            let x = cx.index(e, cx.v.set_at(d, i))?
+            let of = if k == O_FCNSET { cx.v.data[o.at + 1] } else if k == O_PROD { cx.v.data[o.at + i] } else { cx.v.data[o.at + n + i] }
+            if !cx.member(x, of)? { return false }
+        }
+        return true
+    }
+    let f = cx.force(e)?
+    cx.v.member(f, s)?
+}
+
+// ---------------------------------------------------------------- state access
+
+/// Value of a variable in the current or the next state.
+pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
+    if cx.init || (next && !cx.given) {
+        let x = cx.nxt[v]
+        if x == UNDEF { return err("In evaluation, the variable ${cx.name(cx.vars[v])}${if cx.init { "" } else { "'" }} is undefined")? }
+        if x & 7 == T_LAZY && lazy_kind(x) != 2 {
+            // An unchanged variable that lives in one slot.
+            if cx.shapes[lazy_id(x)].leaf { return cx.shape_value(lazy_id(x).to_u32(), false)? }
+        }
+        return x
+    }
+    cx.shape_value(cx.var_shape[v], next)?
+}
+
+priv fn Cx.shape_value(mut cx: Cx, s: u32, next: bool) -> u64 fails { Stop } {
+    let sh = cx.shapes[s.to_u64()]
+    if !sh.leaf { return lazy(if next { 1 } else { 0 }, s) }
+    let slot = sh.slot.to_u64()
+    let at = if next { slot + cx.ns } else { slot }
+    cx.touch(at)
+    cx.dicts[cx.fam[slot].to_u64()].vals[cx.cs[at].to_u64()]
+}
+
+/// Logs the first read of an entry of `cs`.
+pub fn Cx.touch(mut cx: Cx, at: u64) {
+    if cx.seen[at] != cx.epoch {
+        cx.seen[at] = cx.epoch
+        cx.log.push(at.to_u32())
+    }
+}
+
+/// Whether the expression has the same value in both states.
+pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.lvl == 0 { return true }
+    if x.op == .Tuple {
+        for i in 0..x.b.to_u64() { if !cx.unchanged(cx.xs[x.a.to_u64() + i], fp)? { return false } }
+        return true
+    }
+    if x.op == .Call && x.c == 0 {
+        let op = cx.ops[x.a.to_u64()]
+        let old = cx.sp
+        let f = cx.frame(op.nslots, cx.frame_up(cx.xs[x.b.to_u64()], fp))
+        let r = cx.unchanged(op.body, f)?
+        cx.sp = old
+        return r
+    }
+    if x.op == .Var {
+        if cx.given { return cx.same_shape(cx.var_shape[x.a.to_u64()]) }
+        let a = cx.var_value(x.a.to_u64(), true)?
+        let b = cx.var_value(x.a.to_u64(), false)?
+        return cx.same(a, b)?
+    }
+    let a = cx.evalf(n, fp)?
+    let old = cx.primed
+    cx.primed = true
+    let b = cx.evalf(n, fp)?
+    cx.primed = old
+    cx.v.eq(a, b)?
+}
+
+priv fn Cx.same_shape(mut cx: Cx, s: u32) -> bool {
+    let sh = cx.shapes[s.to_u64()]
+    if sh.leaf {
+        let at = sh.slot.to_u64() + 2 * cx.ns
+        cx.touch(at)
+        return cx.cs[at] == 0
+    }
+    for i in 0..sh.n { if !cx.same_shape(sh.first + i) { return false } }
+    true
+}

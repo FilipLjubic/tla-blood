@@ -1,0 +1,446 @@
+/// Actions: every way to make a formula true, collecting next-state values along the way.
+namespace ttlab
+
+/// A continuation node with this bit set tests that the expression changed.
+priv const CHANGED: u32 = 0x8000_0000
+
+/// Return code of a state that does not fit the chosen shapes; the run starts over.
+pub const RESHAPE: u32 = 1000
+
+pub const SINK_NEXT: u8 = 0
+pub const SINK_INIT: u8 = 1
+/// Stop at the first solution.
+pub const SINK_ANY: u8 = 2
+
+priv fn Cx.run_cont(mut cx: Cx, k: u32) -> bool fails { Stop } {
+    if k == NONE { return cx.emit()? }
+    let c = cx.conts[k.to_u64()]
+    if c.node & CHANGED != 0 {
+        if cx.unchanged(c.node & 0x7fff_ffff, c.fp)? { return false }
+        return cx.run_cont(c.next)?
+    }
+    if c.item == UNCHANGED_ITEM { return cx.act_unchanged(c.node, c.fp, c.next)? }
+    if c.item != NONE { return cx.act_all(c.node, c.fp, c.item, c.next)? }
+    cx.act(c.node, c.fp, c.next)?
+}
+
+priv fn Cx.cont(mut cx: Cx, node: u32, fp: u64, next: u32) -> u32 {
+    cx.conts.push(Cont { node, next, fp, item: NONE })
+    cx.conts.len().to_u32() - 1
+}
+
+/// Makes `n` true in every possible way and runs continuation `k` for each; true means stop.
+pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .And => {
+            let len = cx.conts.len()
+            let next = k
+            let i = x.b.to_u64()
+            while i > 1 {
+                i -= 1
+                next = cx.cont(cx.xs[x.a.to_u64() + i], fp, next)
+            }
+            let r = cx.act(cx.xs[x.a.to_u64()], fp, next)?
+            cx.conts.truncate(len)
+            r
+        }
+        .Or => {
+            for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() { if cx.act(cx.xs[i], fp, k)? { return true } }
+            false
+        }
+        .Any => cx.act_any(x, fp, 0, k)?
+        .All => cx.act_all(n, fp, 0, k)?
+        .If => if cx.evalb(x.a, fp)? { cx.act(x.b, fp, k)? } else { cx.act(x.c, fp, k)? }
+        .Imp => if cx.evalb(x.a, fp)? { cx.act(x.b, fp, k)? } else { cx.run_cont(k)? }
+        .Case => {
+            for i in 0..x.b.to_u64() {
+                let at = x.a.to_u64() + 2 * i
+                if cx.evalb(cx.xs[at], fp)? { return cx.act(cx.xs[at + 1], fp, k)? }
+            }
+            if x.c == NONE { return err("Attempted to evaluate a CASE with no conditions true")? }
+            cx.act(x.c, fp, k)?
+        }
+        .Let => {
+            cx.bind_lets(x, fp)
+            cx.act(x.c, fp, k)?
+        }
+        .Loc => {
+            let v = cx.st[fp + x.a.to_u64()]
+            if v & 7 == T_NONE && v != UNDEF { return cx.act((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, k)? }
+            cx.guard(n, fp, k)?
+        }
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            if op.memo { return cx.guard(n, fp, k)? }
+            let old = cx.sp
+            let f = cx.enter(x, op, fp)?
+            let r = cx.act(op.body, f, k)?
+            cx.sp = old
+            r
+        }
+        .Eq => {
+            let l = cx.ir[x.a.to_u64()]
+            if (l.op == .VarP || cx.init && l.op == .Var) && cx.nxt[l.a.to_u64()] == UNDEF {
+                let y = cx.eval(x.b, fp)?
+                return cx.assign(l.a.to_u64(), y, k)?
+            }
+            cx.guard(n, fp, k)?
+        }
+        .In => {
+            let l = cx.ir[x.a.to_u64()]
+            if (l.op == .VarP || cx.init && l.op == .Var) && cx.nxt[l.a.to_u64()] == UNDEF {
+                let s = cx.evals(x.b, fp)?
+                let n = cx.v.card(s)?
+                for j in 0..n {
+                    let e = cx.v.nth(s, j)?
+                    if cx.assign(l.a.to_u64(), e, k)? { return true }
+                }
+                return false
+            }
+            cx.guard(n, fp, k)?
+        }
+        .Unch => cx.act_unchanged(x.a, fp, k)?
+        .SqAct => cx.act(x.a, fp, k)? || cx.act_unchanged(x.b, fp, k)?
+        .AnAct => {
+            let len = cx.conts.len()
+            let next = cx.cont(x.b | CHANGED, fp, k)
+            let r = cx.act(x.a, fp, next)?
+            cx.conts.truncate(len)
+            r
+        }
+        _ => cx.guard(n, fp, k)?
+    }
+}
+
+priv fn Cx.guard(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    if cx.evalb(n, fp)? { cx.run_cont(k)? } else { false }
+}
+
+priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
+    let y = if cx.init && x & 7 >= T_OBJ { cx.canon(x)? } else { x }
+    if y & 7 >= T_OP { return err("The value of ${cx.name(cx.vars[v])} is not a value")? }
+    cx.nxt[v] = y
+    let r = cx.run_cont(k)?
+    cx.nxt[v] = UNDEF
+    r
+}
+
+priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { Stop } {
+    let t = x.a.to_u64() + 3 * i
+    if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
+    let s = cx.evals(cx.xs[t], fp)?
+    let n = cx.v.card(s)?
+    for j in 0..n {
+        let e = cx.v.nth(s, j)?
+        cx.bind(t, e, fp)?
+        let r = if i + 1 == x.b.to_u64() { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i + 1, k)? }
+        if r { return true }
+    }
+    false
+}
+
+/// \A as a conjunction over its elements, starting with combination number `item`.
+priv fn Cx.act_all(mut cx: Cx, n: u32, fp: u64, item: u32, k: u32) -> bool fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    let nb = x.b.to_u64()
+    let old: Vec<u64> = []
+    let rest = item.to_u64()
+    let i = nb
+    let sets: Vec<u64> = []
+    let total: u64 = 1
+    for b in 0..nb {
+        if cx.xs[x.a.to_u64() + 3 * b] == NONE { return err("Quantification without a set cannot be evaluated")? }
+        let s = cx.evals(cx.xs[x.a.to_u64() + 3 * b], fp)?
+        total *= cx.v.card(s)?
+        sets.push(s)
+    }
+    if rest >= total { return cx.run_cont(k)? }
+    while i > 0 {
+        i -= 1
+        let t = x.a.to_u64() + 3 * i
+        let size = cx.v.card(sets[i])?
+        let e = cx.v.nth(sets[i], rest % size)?
+        rest = rest / size
+        let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
+        for j in 0..width { old.push(cx.st[fp + cx.xs[t + 1].to_u64() + j]) }
+        cx.bind(t, e, fp)?
+    }
+    let len = cx.conts.len()
+    cx.conts.push(Cont { node: n, next: k, fp, item: item + 1 })
+    let r = cx.act(x.c, fp, len.to_u32())?
+    cx.conts.truncate(len)
+    let p: u64 = 0
+    i = nb
+    while i > 0 {
+        i -= 1
+        let t = x.a.to_u64() + 3 * i
+        let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
+        for j in 0..width {
+            cx.st[fp + cx.xs[t + 1].to_u64() + j] = old[p]
+            p += 1
+        }
+    }
+    r
+}
+
+priv fn Cx.act_unchanged(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Var && !cx.init && !cx.given {
+        let v = x.a.to_u64()
+        if cx.nxt[v] == UNDEF { return cx.assign(v, lazy(0, cx.var_shape[v]), k)? }
+        return if cx.unchanged(n, fp)? { cx.run_cont(k)? } else { false }
+    }
+    if x.op == .Tuple {
+        // One variable at a time, so that the unassigned ones get their old value.
+        let len = cx.conts.len()
+        let next = k
+        let i = x.b.to_u64()
+        if i == 0 { return cx.run_cont(k)? }
+        while i > 1 {
+            i -= 1
+            next = cx.cont_unchanged(cx.xs[x.a.to_u64() + i], fp, next)
+        }
+        let r = cx.act_unchanged(cx.xs[x.a.to_u64()], fp, next)?
+        cx.conts.truncate(len)
+        return r
+    }
+    if x.op == .Call && x.c == 0 {
+        let op = cx.ops[x.a.to_u64()]
+        let old = cx.sp
+        let f = cx.enter(x, op, fp)?
+        let r = cx.act_unchanged(op.body, f, k)?
+        cx.sp = old
+        return r
+    }
+    if x.op == .Loc {
+        let v = cx.st[fp + x.a.to_u64()]
+        if v & 7 == T_NONE && v != UNDEF { return cx.act_unchanged((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, k)? }
+    }
+    if cx.unchanged(n, fp)? { cx.run_cont(k)? } else { false }
+}
+
+/// Continuation for `UNCHANGED n`.
+priv fn Cx.cont_unchanged(mut cx: Cx, n: u32, fp: u64, next: u32) -> u32 {
+    cx.conts.push(Cont { node: n, next, fp, item: UNCHANGED_ITEM })
+    cx.conts.len().to_u32() - 1
+}
+
+priv const UNCHANGED_ITEM: u32 = 0xffff_fffe
+
+/// Whether some successor satisfies `a`.
+pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
+    let nxt = cx.nxt.clone()
+    let (sink, given, primed, init) = (cx.sink, cx.given, cx.primed, cx.init)
+    for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
+    cx.sink = SINK_ANY
+    cx.given = false
+    cx.primed = false
+    cx.init = false
+    let r = cx.act(a, fp, NONE)?
+    cx.nxt = move nxt
+    cx.sink = sink
+    cx.given = given
+    cx.primed = primed
+    cx.init = init
+    r
+}
+
+/// All variables have a value: records the state.
+priv fn Cx.emit(mut cx: Cx) -> bool fails { Stop } {
+    if cx.sink == SINK_ANY { return true }
+    for i in 0..cx.nxt.len() {
+        if cx.nxt[i] == UNDEF { return stop(if cx.init { 255 } else { 75 }, "The variable ${cx.name(cx.vars[i])} is not assigned by the ${if cx.init { "initial" } else { "next-state" }} predicate")? }
+    }
+    if cx.sink == SINK_INIT {
+        for i in 0..cx.nxt.len() { cx.inits.push(cx.nxt[i]) }
+        return false
+    }
+    cx.wstart = cx.w.len()
+    for i in 0..cx.nxt.len() { cx.write(cx.var_shape[i], cx.nxt[i])? }
+    cx.out.push(cx.w.len().to_u32())
+    false
+}
+
+/// Makes shape `s` of the successor hold `x0`.
+priv fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
+    let sh = cx.shapes[s.to_u64()]
+    let x = x0
+    if x & 7 == T_LAZY {
+        let k = lazy_kind(x)
+        if k == 0 && lazy_id(x) == s.to_u64() {
+            cx.unwrite(s)
+            return
+        }
+        if k == 2 && !sh.leaf {
+            let p = cx.patches[lazy_id(x)]
+            cx.write(s, p.base)?
+            let at = cx.v.find_key(cx.v.obj(sh.proto), p.key)?
+            if at == INFINITE { return cx.reshape(s)? }
+            cx.write(sh.first + at.to_u32(), p.val)?
+            return
+        }
+        x = cx.force(x)?
+    }
+    if sh.leaf {
+        let y = if x & 7 == T_OBJ { cx.v.canon(x)? } else { x }
+        if y & 7 > T_OBJ { return err("A variable is assigned something that is not a value")? }
+        let c = cx.code(sh.slot, y)
+        cx.put(sh.slot, c)
+        return
+    }
+    if !is_fcn_kind(cx.v.kind(x)) { return cx.reshape(s)? }
+    let o = cx.v.obj(x)
+    let p = cx.v.obj(sh.proto)
+    if o.kind != p.kind || o.n != p.n { return cx.reshape(s)? }
+    if o.kind != O_SEQ { for i in 0..o.n.to_u64() { if cx.v.data[o.at + i] != cx.v.data[p.at + i] { return cx.reshape(s)? } } }
+    for i in 0..o.n.to_u64() { cx.write(sh.first + i.to_u32(), cx.v.val_at(o, i))? }
+}
+
+priv fn Cx.put(mut cx: Cx, slot: u32, c: u32) {
+    let p = cx.wpos[slot.to_u64()].to_u64()
+    if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == slot {
+        cx.w[p] = (slot, c)
+        return
+    }
+    cx.wpos[slot.to_u64()] = cx.w.len().to_u32()
+    cx.w.push((slot, c))
+}
+
+/// Undoes earlier writes below shape `s`.
+priv fn Cx.unwrite(mut cx: Cx, s: u32) {
+    if cx.w.len() == cx.wstart { return }
+    let sh = cx.shapes[s.to_u64()]
+    if !sh.leaf {
+        for i in 0..sh.n { cx.unwrite(sh.first + i) }
+        return
+    }
+    let p = cx.wpos[sh.slot.to_u64()].to_u64()
+    if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == sh.slot {
+        cx.touch(sh.slot.to_u64())
+        cx.w[p] = (sh.slot, cx.cs[sh.slot.to_u64()])
+    }
+}
+
+/// The value at `s` no longer has the shape it started with: keep it whole from now on.
+priv fn Cx.reshape(mut cx: Cx, s: u32) fails { Stop } {
+    cx.misfit = s
+    stop<()>(RESHAPE, "shape")?
+}
+
+/// Number of value `x` in the dictionary of `slot`, added when new.
+@overflow(wrap)
+pub fn Cx.code(mut cx: Cx, slot: u32, x: u64) -> u32 {
+    let d = cx.fam[slot.to_u64()].to_u64()
+    let mask = cx.dicts[d].table.len() - 1
+    let i = (x * 0x9E37_79B9_7F4A_7C15 >> 29) & mask
+    loop {
+        let e = cx.dicts[d].table[i]
+        if e == 0 { break }
+        if cx.dicts[d].vals[e.to_u64() - 1] == x { return e - 1 }
+        i = (i + 1) & mask
+    }
+    let c = cx.dicts[d].vals.len().to_u32()
+    cx.dicts[d].vals.push(x)
+    cx.dicts[d].table[i] = c + 1
+    cx.fresh += 1
+    if cx.dicts[d].vals.len() * 2 > mask { cx.dicts[d].grow() }
+    c
+}
+
+@overflow(wrap)
+priv fn Dict.grow(mut d: Dict) {
+    let size = d.table.len() * 4
+    d.table = Vec.filled(size, 0)
+    for c in 0..d.vals.len() {
+        let i = (d.vals[c] * 0x9E37_79B9_7F4A_7C15 >> 29) & (size - 1)
+        while d.table[i] != 0 { i = (i + 1) & (size - 1) }
+        d.table[i] = c.to_u32() + 1
+    }
+}
+
+// ---------------------------------------------------------------- shapes
+
+pub fn Cx.new_dict(mut cx: Cx) -> u32 {
+    cx.dicts.push(Dict { vals: [], table: Vec.filled(16, 0) })
+    cx.dicts.len().to_u32() - 1
+}
+
+/// Lays out one variable from an example value. `path` identifies the place for `cx.whole`; entries
+/// of a function share dictionaries.
+priv fn Cx.shape(mut cx: Cx, at: u32, x: u64, path: u64, fams: Vec<u32>, mut fam_at: u64) {
+    let k = cx.v.kind(x)
+    let split = is_fcn_kind(k) && x != cx.v.empty_seq && !cx.whole.contains(path)
+    if !split {
+        let slot = cx.fam.len().to_u32()
+        let f = if fam_at < fams.len() { fams[fam_at] } else { cx.new_dict() }
+        fam_at += 1
+        cx.fam.push(f)
+        cx.shapes[at.to_u64()] = Shape { leaf: true, slot, first: 0, n: 0, proto: 0, path }
+        return
+    }
+    let o = cx.v.obj(x)
+    let first = cx.shapes.len().to_u32()
+    for _ in 0..o.n { cx.shapes.push(Shape { leaf: true, slot: 0, first: 0, n: 0, proto: 0, path: 0 }) }
+    cx.shapes[at.to_u64()] = Shape { leaf: false, slot: 0, first, n: o.n, proto: x, path }
+    if fam_at < fams.len() {
+        for i in 0..o.n.to_u64() { cx.shape(first + i.to_u32(), cx.v.val_at(o, i), mix(path, if k == O_REC { i + 1 } else { 0 }), fams, mut fam_at) }
+        return
+    }
+    let one: Vec<u32> = []
+    for i in 0..o.n.to_u64() {
+        let before = cx.fam.len()
+        let zero: u64 = 0
+        cx.shape(first + i.to_u32(), cx.v.val_at(o, i), mix(path, if k == O_REC { i + 1 } else { 0 }), one, mut zero)
+        // Entries of a function share the dictionaries of the first one.
+        if k != O_REC && i == 0 { for j in before..cx.fam.len() { one.push(cx.fam[j]) } }
+    }
+}
+
+/// Chooses slots for all variables from the first initial state.
+pub fn Cx.make_shapes(mut cx: Cx) {
+    let n = cx.vars.len()
+    cx.shapes = []
+    cx.fam = []
+    cx.dicts = []
+    cx.var_shape = []
+    for i in 0..n {
+        cx.shapes.push(Shape { leaf: true, slot: 0, first: 0, n: 0, proto: 0, path: 0 })
+        cx.var_shape.push(i.to_u32())
+    }
+    for i in 0..n {
+        let at: u64 = 0
+        cx.shape(i.to_u32(), cx.inits[i], mix(i + 1, 99), [], mut at)
+    }
+    let slots = cx.fam.len()
+    cx.ns = slots
+    cx.cs = Vec.filled(3 * slots, 0)
+    cx.seen = Vec.filled(3 * slots, 0)
+    cx.wpos = Vec.filled(slots, 0)
+    cx.epoch = 0
+    cx.w = []
+    cx.log = []
+    cx.fresh = 0
+}
+
+/// Codes of a state given by the values of its variables, into `cs`.
+pub fn Cx.encode(mut cx: Cx, at: u64) fails { Stop } {
+    cx.w.clear()
+    cx.wstart = 0
+    for i in 0..cx.vars.len() { cx.write(cx.var_shape[i], cx.inits[at + i])? }
+    for p in cx.w { cx.cs[p.0.to_u64()] = p.1 }
+    cx.w.clear()
+}
+
+/// Value of shape `s` in the state whose codes are `cs`, without logging.
+pub fn Cx.decode(mut cx: Cx, s: u32) -> u64 {
+    let sh = cx.shapes[s.to_u64()]
+    if sh.leaf { return cx.dicts[cx.fam[sh.slot.to_u64()].to_u64()].vals[cx.cs[sh.slot.to_u64()].to_u64()] }
+    let o = cx.v.obj(sh.proto)
+    let vals: Vec<u64> = []
+    for i in 0..sh.n { vals.push(cx.decode(sh.first + i)) }
+    let base = cx.v.tmp.len()
+    if o.kind != O_SEQ { for i in 0..o.n.to_u64() { cx.v.tmp.push(cx.v.data[o.at + i]) } }
+    for x in vals { cx.v.tmp.push(x) }
+    cx.v.mk(o.kind, base)
+}

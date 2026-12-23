@@ -1,0 +1,247 @@
+/// The evaluable form of a specification: names resolved, instances expanded, constants marked.
+namespace ttlab
+
+@derive(Copy, Eq, Show)
+pub enum I {
+    Nop
+    /// a = index into `consts`
+    Const
+    /// Closed constant expression: evaluated once, then becomes Const. a = node, b = frame size.
+    Memo
+    /// a = slot of the current frame; may hold a thunk
+    Loc
+    /// a = frames up, b = slot
+    Up
+    Var
+    VarP
+    /// a evaluated in the next state
+    Prime
+    /// a = op, b = extra [link frames up + 1 or 0, args..], c = nargs
+    Call
+    /// a = node giving a closure, b = extra args, c = nargs
+    CallArg
+    /// Closure of op a over the frame b levels up
+    Lam
+    /// a = extra list, b = length
+    And
+    Or
+    Not
+    Imp
+    Iff
+    Eq
+    Ne
+    In
+    NotIn
+    SubEq
+    If
+    /// a = extra (guard, value) pairs, b = pairs, c = OTHER or NONE
+    Case
+    /// Binders: a = extra [set, first slot, tuple width] triples, b = binders, c = body
+    All
+    Any
+    Choose
+    Filter
+    MapSet
+    Fcn
+    App
+    /// a = record, b = field name
+    Field
+    /// a = function, b = extra [path length, slot of @ or NONE, value, path..], c = updates
+    Except
+    /// a = extra (name, value) pairs sorted by name, b = pairs
+    Rec
+    RecSet
+    FcnSet
+    Tuple
+    SetOf
+    Prod
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Neg
+    Lt
+    Le
+    Gt
+    Ge
+    Range
+    Cup
+    Cap
+    Diff
+    Subset
+    Union
+    Domain
+    /// a = builtin, b = extra args, c = nargs
+    B
+    /// a = extra [slot, node] pairs, b = pairs, c = body
+    Let
+    Unch
+    SqAct
+    AnAct
+    En
+    Always
+    Event
+    Leads
+    Wf
+    Sf
+    /// Recursive function op a over domain node b, as a value
+    FcnOp
+    /// a applied to b, with the domain check in c
+    FcnCall
+}
+
+pub const FL_FOLD: u8 = 1
+pub const FL_REC: u8 = 2
+pub const FL_IMPURE: u8 = 4
+pub const FL_PRIME: u8 = 8
+
+@derive(Copy)
+pub struct Ir {
+    pub op: I
+    /// 0 constant, 1 state, 2 action, 3 temporal
+    pub lvl: u8
+    pub fl: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+@derive(Copy)
+pub struct Scope {
+    pub parent: u32
+    pub name: u32
+    pub kind: u8
+    pub lvl: u8
+    pub depth: u32
+    pub frame: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+/// Local value in slot a.
+pub const S_VAL: u8 = 1
+/// Lazily evaluated definition or argument: slot a, syntax b in context c and scope d.
+pub const S_LET: u8 = 2
+/// Substituted syntax a in context b and scope d.
+pub const S_SUB: u8 = 3
+pub const S_OP: u8 = 4
+/// Operator parameter: closure in slot a.
+pub const S_FN: u8 = 5
+/// Operator parameter bound to syntax a in context b and scope d.
+pub const S_OPSUB: u8 = 6
+/// Already lowered constant node a.
+pub const S_NODE: u8 = 7
+/// Instance a of a module.
+pub const S_INST: u8 = 8
+
+@derive(Copy)
+pub struct Bind {
+    pub k: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+pub const B_CONST: u8 = 1
+pub const B_VAR: u8 = 2
+pub const B_OP: u8 = 3
+pub const B_NATIVE: u8 = 4
+/// Syntax a in context b and scope c.
+pub const B_SUB: u8 = 5
+/// Named instance: index into `minsts`.
+pub const B_INST: u8 = 6
+/// Whatever name a means in context b.
+pub const B_ALIAS: u8 = 7
+/// Constant that has no value.
+pub const B_FREE: u8 = 8
+
+/// One module inside one instantiation.
+pub struct Ctx {
+    pub module: u32
+    pub inst: u32
+    pub outer: u32
+    /// Contexts whose exported names are visible here.
+    pub exts: Vec<u32>
+    pub map: Map<u32, Bind>
+    pub locals: Map<u32, bool>
+}
+
+pub struct InstCtx {
+    /// (parameter, syntax) pairs of WITH, read in `ctx` and `scope`.
+    pub with: Vec<Subst>
+    pub ctx: u32
+    pub scope: u32
+    pub root: bool
+    pub inline: bool
+    /// Modules already set up in this instantiation.
+    pub mods: Map<u32, u32>
+}
+
+@derive(Copy)
+pub struct ModInst {
+    pub def: u32
+    pub ctx: u32
+    pub scope: u32
+    pub made: u32
+}
+
+@derive(Copy)
+pub struct OpDef {
+    pub def: u32
+    pub ctx: u32
+    pub scope: u32
+    /// Lambda syntax node instead of a definition, or NONE.
+    pub lam: u32
+    pub native: u32
+    pub frame: u32
+    pub nparams: u32
+    pub nslots: u32
+    pub body: u32
+    pub low: u32
+    pub state: u8
+    pub lvl: u8
+    pub fl: u8
+    /// Domain node of a recursive function definition, or NONE.
+    pub dom: u32
+    pub memo: bool
+}
+
+@derive(Copy)
+pub struct Arg {
+    pub node: u32
+    pub ctx: u32
+    pub scope: u32
+}
+
+pub struct ConstVal {
+    pub name: u32
+    pub module: u32
+    pub value: u64
+    pub alias: u32
+}
+
+pub struct Cfg {
+    pub spec: u32
+    pub init: u32
+    pub next: u32
+    pub invs: Vec<u32>
+    pub props: Vec<u32>
+    pub constraints: Vec<u32>
+    pub act_constraints: Vec<u32>
+    pub symmetry: u32
+    pub view: u32
+    pub post: u32
+    pub deadlock: bool
+    pub consts: Vec<ConstVal>
+}
+
+pub fn Cfg.new() -> Cfg {
+    Cfg {
+        spec: NONE, init: NONE, next: NONE, invs: [], props: [], constraints: [], act_constraints: [], symmetry: NONE,
+        view: NONE, post: NONE, deadlock: true, consts: []
+    }
+}

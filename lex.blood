@@ -64,11 +64,11 @@ priv fn is_alpha(c: u8) -> bool {
 }
 
 priv const SYMBOLS: [str; 86] = [
-    "-+->", "<=>", "...", "::=", "=>", "=<", "==", "=|", "|->", "|-", "|=", "||", "->", "-|", "--",
+    "(+)", "(-)", "(.)", "(/)", "(\\X)", "-+->", "<=>", "...", "::=", "=>", "=<", "==", "=|", "|->", "|-", "|=", "||", "->", "-|", "--",
     "<-", "<<", "<=", "<>", "<:", ">>_", ">>", ">=", "/\\", "/=", "//", "\\/", "..", ".", "::", ":=", ":>", ":",
     "]_", "[]", "[", "]", "(", ")", "{", "}", ",", ";", "~>", "~", "'", "@@", "@", "!!", "!", "##", "#", "$$", "$",
     "%%", "%", "&&", "&", "**", "*", "++", "+", "-", "??", "?", "^^", "^+", "^*", "^#", "^", "|", "<", ">", "=", "/",
-    "(+)", "(-)", "(.)", "(/)", "(\\X)", "\\", "_", "\"", "`", "\u{2032}", "\u{2208}"
+    "\\", "_", "\"", "`", "\u{2032}", "\u{2208}"
 ]
 
 /// Canonical spelling for operators that have several ASCII forms.
@@ -92,14 +92,17 @@ priv fn canonical(s: str) -> str {
     s.clone()
 }
 
-/// Lexes one module. Text before `---- MODULE` is skipped by the caller's parser.
-pub fn lex(src: [u8], mut names: Names) -> Vec<Tok> fails { SyntaxErr } {
+/// Lexes one module, from its `---- MODULE` to the matching `====`.
+pub fn lex(src: [u8], mut names: Names) -> Vec<Tok> fails { SyntaxErr } { lex_text(src, mut names, false)? }
+
+pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { SyntaxErr } {
     let out: Vec<Tok> = []
     let n = src.len()
     let i: u64 = 0
     let line: u32 = 1
     let bol: u64 = 0
-    let started = false
+    let started = whole
+    let depth_mod: u64 = 0
     while i < n {
         let c = src[i]
         if c == '\n' {
@@ -120,6 +123,7 @@ pub fn lex(src: [u8], mut names: Names) -> Vec<Tok> fails { SyntaxErr } {
             while k < n && (src[k] == ' ' || src[k] == '\t') { k += 1 }
             if k + 6 <= n && src[k..k + 6].eq(b"MODULE") {
                 started = true
+                depth_mod += 1
                 out.push(Tok { kind: .ModuleStart, name: 0, at: i.to_u32(), line, col })
                 i = k + 6
             } else {
@@ -135,6 +139,8 @@ pub fn lex(src: [u8], mut names: Names) -> Vec<Tok> fails { SyntaxErr } {
         if c == '=' && i + 3 < n && src[i + 1] == '=' && src[i + 2] == '=' && src[i + 3] == '=' {
             while i < n && src[i] == '=' { i += 1 }
             out.push(Tok { kind: .ModuleEnd, name: 0, at: i.to_u32(), line, col })
+            if depth_mod <= 1 { break }
+            depth_mod -= 1
             continue
         }
         if c == '\\' && i + 1 < n && src[i + 1] == '*' {

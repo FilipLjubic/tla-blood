@@ -1,0 +1,385 @@
+/// Breadth-first search over the reachable states.
+namespace ttlab
+
+/// Reached states, packed.
+pub struct Space {
+    pub words: u64
+    pub data: Vec<u64>
+    pub n: u64
+    pub parent: Vec<u32>
+    /// Hash tag above, state number + 1 below.
+    table: Vec<u64>
+    mask: u64
+    word: Vec<u32>
+    shift: Vec<u32>
+    width: Vec<u32>
+    /// Words the states are compared by, when that is not the state itself.
+    keys: Vec<u64>
+    kwords: u64
+}
+
+pub struct Report {
+    pub status: str
+    pub name: str
+    pub msg: str
+    pub rc: u32
+    pub depth: u64
+    pub init_generated: u64
+    pub init_distinct: u64
+}
+
+priv fn bits_for(n: u64) -> u32 {
+    let b: u32 = 1
+    while (1u64 << b) < n { b += 1 }
+    b
+}
+
+priv fn Space.new() -> Space {
+    Space {
+        words: 0, data: [], n: 0, parent: [], table: Vec.filled(1 << 12, 0), mask: (1 << 12) - 1, word: [], shift: [], width: [], keys: [],
+        kwords: 0
+    }
+}
+
+/// Gives every slot a field wide enough for its dictionary with room to grow.
+priv fn Space.layout(mut s: Space, cx: Cx) {
+    s.word = Vec.filled(cx.ns, 0)
+    s.shift = Vec.filled(cx.ns, 0)
+    s.width = Vec.filled(cx.ns, 0)
+    let extra: u32 = 2
+    loop {
+        let w: u32 = 0
+        let used: u32 = 0
+        for i in 0..cx.ns {
+            let b = bits_for(cx.dicts[cx.fam[i].to_u64()].vals.len()) + extra
+            if used + b > 63 {
+                w += 1
+                used = 0
+            }
+            s.word[i] = w
+            s.shift[i] = used
+            s.width[i] = b
+            used += b
+        }
+        if extra == 0 || w == 0 { break }
+        extra -= 1
+    }
+    s.words = s.word[cx.ns - 1].to_u64() + 1
+}
+
+priv fn Space.fits(s: Space, cx: Cx) -> bool {
+    for i in 0..cx.ns { if cx.dicts[cx.fam[i].to_u64()].vals.len() > 1u64 << s.width[i] { return false } }
+    true
+}
+
+priv fn Space.unpack(s: Space, id: u64, mut cs: Vec<u32>) {
+    let at = id * s.words
+    for i in 0..s.word.len() { cs[i] = ((s.data[at + s.word[i].to_u64()] >> s.shift[i]) & ((1u64 << s.width[i]) - 1)).to_u32() }
+}
+
+priv fn Space.pack(s: Space, cs: Vec<u32>, from: u64, mut out: Vec<u64>) {
+    out.clear()
+    for _ in 0..s.words { out.push(0) }
+    for i in 0..s.word.len() { out[s.word[i].to_u64()] = out[s.word[i].to_u64()] | cs[from + i].to_u64() << s.shift[i] }
+}
+
+@overflow(wrap)
+priv fn hash_words(xs: [u64], at: u64, n: u64) -> u64 {
+    let h: u64 = 0x51_7c_c1_b7_27_22_0a_95
+    for i in 0..n {
+        h = (h ^ xs[at + i]) * 0x9E37_79B9_7F4A_7C15
+        h = h ^ (h >> 32)
+    }
+    h * 0xD6E8_FEB8_6659_FD93
+}
+
+priv fn Space.grow(mut s: Space) {
+    let size = s.table.len() * 4
+    s.table = Vec.filled(size, 0)
+    s.mask = size - 1
+    for i in 0..s.n {
+        let h = if s.kwords > 0 { hash_words(s.keys, i * s.kwords, s.kwords) } else { hash_words(s.data, i * s.words, s.words) }
+        s.place(h, i)
+    }
+}
+
+priv fn Space.place(mut s: Space, h: u64, id: u64) {
+    let i = (h >> 20) & s.mask
+    while s.table[i] != 0 { i = (i + 1) & s.mask }
+    s.table[i] = (h & 0xffff_ffff_0000_0000) | (id + 1)
+}
+
+/// Adds state `st` with comparison words `key`; (number, whether it is new).
+priv fn Space.add(mut s: Space, st: [u64], key: [u64], parent: u32) -> (u64, bool) {
+    let n = key.len()
+    let h = hash_words(key, 0, n)
+    let i = (h >> 20) & s.mask
+    loop {
+        let e = s.table[i]
+        if e == 0 { break }
+        if (e ^ h) >> 32 == 0 {
+            let id = (e & 0xffff_ffff) - 1
+            let same = true
+            if s.kwords > 0 { for j in 0..n { if s.keys[id * n + j] != key[j] { same = false } } } else {
+                for j in 0..n { if s.data[id * n + j] != key[j] { same = false } }
+            }
+            if same { return (id, false) }
+        }
+        i = (i + 1) & s.mask
+    }
+    let id = s.n
+    s.table[i] = (h & 0xffff_ffff_0000_0000) | (id + 1)
+    for x in st { s.data.push(x) }
+    if s.kwords > 0 { for x in key { s.keys.push(x) } }
+    s.parent.push(parent)
+    s.n += 1
+    if s.n * 2 > s.mask { s.grow() }
+    (id, true)
+}
+
+/// Repacks every state after a dictionary outgrew its field.
+priv fn Cx.relayout(mut cx: Cx, mut s: Space) {
+    let old: Vec<u32> = Vec.with_capacity(s.n * cx.ns)
+    let cs: Vec<u32> = Vec.filled(cx.ns, 0)
+    for id in 0..s.n {
+        s.unpack(id, mut cs)
+        for i in 0..cx.ns { old.push(cs[i]) }
+    }
+    s.layout(cx)
+    s.data = Vec.with_capacity(s.n * s.words * 2)
+    let out: Vec<u64> = []
+    for id in 0..s.n {
+        s.pack(old, id * cx.ns, mut out)
+        for x in out { s.data.push(x) }
+    }
+    if s.kwords == 0 {
+        s.table = Vec.filled(s.table.len(), 0)
+        for id in 0..s.n {
+            let h = hash_words(s.data, id * s.words, s.words)
+            s.place(h, id)
+        }
+    }
+}
+
+priv fn Cx.fault(mut cx: Cx, mut r: Report, status: str, name: str, msg: str, rc: u32) {
+    r.status = status.clone()
+    r.name = name.clone()
+    r.msg = msg.clone()
+    r.rc = rc
+}
+
+/// Error raised while evaluating a property: exit code 76 instead of 75.
+priv fn in_inv(e: Stop) -> Stop { Stop { rc: if e.rc == 75 { 76 } else { e.rc }, msg: e.msg.clone() } }
+
+/// Explores all states. Violations and evaluation errors end up in the report.
+pub fn Cx.explore(mut cx: Cx, memo: bool) -> Report fails { Stop } {
+    let rep = Report { status: "ok", name: "", msg: "", rc: 0, depth: 0, init_generated: 0, init_distinct: 0 }
+    let nv = cx.vars.len()
+    // Initial states.
+    cx.init = true
+    cx.sink = SINK_INIT
+    cx.nxt = Vec.filled(nv, UNDEF)
+    cx.inits.clear()
+    cx.conts.clear()
+    let k = NONE
+    let i = cx.plan.init.len()
+    while i > 1 {
+        i -= 1
+        cx.conts.push(Cont { node: cx.plan.init[i].node, next: k, fp: cx.plan.init[i].fp, item: NONE })
+        k = cx.conts.len().to_u32() - 1
+    }
+    if cx.plan.init.len() > 0 && nv > 0 { let _ = cx.act(cx.plan.init[0].node, cx.plan.init[0].fp, k)? }
+    cx.init = false
+    cx.sp0 = cx.sp
+    let total = if nv == 0 { 0 } else { cx.inits.len() / nv }
+    if total == 0 { return rep }
+    cx.make_shapes()
+    let codes: Vec<u32> = Vec.with_capacity(total * cx.ns)
+    for i in 0..total {
+        cx.encode(i * nv)?
+        for j in 0..cx.ns { codes.push(cx.cs[j]) }
+    }
+    let sp = Space.new()
+    sp.layout(cx)
+    let words: Vec<u64> = []
+    let invs: Vec<Act> = []
+    let inv_of: Vec<u32> = []
+    for i in 0..cx.plan.invs.len() {
+        let before = invs.len()
+        let a = cx.plan.invs[i]
+        cx.split_and(a.node, a.fp, 0, mut invs)?
+        for _ in before..invs.len() { inv_of.push(cx.plan.inv_names[i]) }
+    }
+    let cons: Vec<Act> = []
+    for i in 0..cx.plan.constraints.len() {
+        let a = cx.plan.constraints[i]
+        cx.split_and(a.node, a.fp, 0, mut cons)?
+    }
+    cx.sp0 = cx.sp
+    let next = cx.plan.next.clone()
+    let next_roots: Vec<u64> = Vec.from_fn(next.len(), { _ => cx.trees.root() })
+    let inv_roots: Vec<u64> = Vec.from_fn(invs.len(), { _ => cx.trees.root() })
+    let con_roots: Vec<u64> = Vec.from_fn(cons.len(), { _ => cx.trees.root() })
+    let acons = cx.plan.act_constraints.clone()
+    let acon_roots: Vec<u64> = Vec.from_fn(acons.len(), { _ => cx.trees.root() })
+    let implied = cx.plan.implied.clone()
+    let implied_roots: Vec<u64> = Vec.from_fn(implied.len(), { _ => cx.trees.root() })
+    let ns = cx.ns
+    cx.level = 1
+    for i in 0..total {
+        for j in 0..ns { cx.cs[j] = codes[i * ns + j] }
+        cx.generated += 1
+        for a in cx.plan.implied_init.clone() {
+            cx.fresh_eval()
+            if !(cx.evalb(a.node, a.fp)?) {
+                cx.fault(mut rep, "property", "", "A property is violated by an initial state", 13)
+                return rep
+            }
+        }
+        let ok = true
+        for c in 0..cons.len() { if ok && !cx.holds(cons[c], con_roots[c], false, memo)? { ok = false } }
+        let fresh = true
+        if ok {
+            sp.pack(cx.cs, 0, mut words)
+            fresh = sp.add(words, words, NONE).1
+        }
+        if !fresh { continue }
+        for c in 0..invs.len() {
+            let good = cx.holds(invs[c], inv_roots[c], false, memo) catch { Stop { rc, msg } => { fail in_inv(Stop { rc, msg: msg.clone() }) } }
+            if !good {
+                rep.init_generated = cx.generated
+                cx.distinct = sp.n
+                cx.fault(mut rep, "invariant", cx.name(inv_of[c]), "Invariant ${cx.name(inv_of[c])} is violated by the initial state", 12)
+                return rep
+            }
+        }
+    }
+    rep.init_generated = total
+    rep.init_distinct = sp.n
+    let lo: u64 = 0
+    let hi = sp.n
+    let depth: u64 = if hi > 0 { 1 } else { 0 }
+    let seen_fresh = cx.fresh
+    let pair = acons.len() > 0 || implied.len() > 0
+    while lo < hi {
+        cx.level = depth
+        for id in lo..hi {
+            sp.unpack(id, mut cx.cs)
+            if pair {
+                for i in 0..ns {
+                    cx.cs[ns + i] = cx.cs[i]
+                    cx.cs[2 * ns + i] = 0
+                }
+            }
+            let any = false
+            for a in 0..next.len() {
+                let leaf = (cx.act_leaf(next[a], next_roots[a], memo)? ^ LEAF).to_u64()
+                if cx.fresh != seen_fresh {
+                    seen_fresh = cx.fresh
+                    if !sp.fits(cx) { cx.relayout(mut sp) }
+                }
+                let count = cx.trees.lv[leaf]
+                if count == 0 { continue }
+                any = true
+                let p = leaf + 1
+                for _ in 0..count {
+                    let writes = cx.trees.lv[p].to_u64()
+                    p += 1
+                    cx.generated += 1
+                    words.clear()
+                    for j in 0..sp.words { words.push(sp.data[id * sp.words + j]) }
+                    for j in 0..writes {
+                        let slot = cx.trees.lv[p + 2 * j].to_u64()
+                        let c = cx.trees.lv[p + 2 * j + 1]
+                        let w = sp.word[slot].to_u64()
+                        let m = ((1u64 << sp.width[slot]) - 1) << sp.shift[slot]
+                        words[w] = words[w] & ~m | c.to_u64() << sp.shift[slot]
+                    }
+                    let ok = true
+                    if pair {
+                        for j in 0..writes {
+                            let slot = cx.trees.lv[p + 2 * j].to_u64()
+                            let c = cx.trees.lv[p + 2 * j + 1]
+                            cx.cs[ns + slot] = c
+                            cx.cs[2 * ns + slot] = if c == cx.cs[slot] { 0 } else { 1 }
+                        }
+                        for c in 0..acons.len() { if ok && !cx.holds(acons[c], acon_roots[c], true, memo)? { ok = false } }
+                    }
+                    let new = true
+                    if ok && cons.len() > 0 {
+                        ok = cx.succ_holds(leaf_writes(cx.trees.lv, p, writes), cons, con_roots, memo)? == NONE
+                    }
+                    if ok {
+                        let (_, is_new) = sp.add(words, words, id.to_u32())
+                        new = is_new
+                    }
+                    if new && invs.len() > 0 {
+                        let bad = cx.succ_holds(leaf_writes(cx.trees.lv, p, writes), invs, inv_roots, memo) catch { Stop { rc, msg } => { fail in_inv(Stop { rc, msg: msg.clone() }) } }
+                        if bad != NONE {
+                            cx.distinct = sp.n
+                            rep.depth = depth + 1
+                            cx.fault(mut rep, "invariant", cx.name(inv_of[bad.to_u64()]), "Invariant ${cx.name(inv_of[bad.to_u64()])} is violated.", 12)
+                            return rep
+                        }
+                    }
+                    if pair {
+                        for c in 0..implied.len() {
+                            if !cx.holds(implied[c], implied_roots[c], true, memo)? {
+                                cx.distinct = sp.n
+                                rep.depth = depth + 1
+                                cx.fault(mut rep, "action_property", "", "Action property is violated.", 13)
+                                return rep
+                            }
+                        }
+                        for j in 0..writes {
+                            let slot = cx.trees.lv[p + 2 * j].to_u64()
+                            cx.cs[ns + slot] = cx.cs[slot]
+                            cx.cs[2 * ns + slot] = 0
+                        }
+                    }
+                    p += 2 * writes
+                }
+            }
+            if !any && cx.cfg.deadlock {
+                cx.distinct = sp.n
+                rep.depth = depth
+                cx.fault(mut rep, "deadlock", "", "Deadlock reached.", 11)
+                return rep
+            }
+        }
+        lo = hi
+        hi = sp.n
+        if hi > lo { depth += 1 }
+        cx.distinct = sp.n
+        cx.queue = hi - lo
+    }
+    cx.distinct = sp.n
+    cx.queue = 0
+    rep.depth = depth
+    rep
+}
+
+priv fn leaf_writes(lv: Vec<u32>, p: u64, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(2 * n)
+    for i in 0..2 * n { out.push(lv[p + i]) }
+    out
+}
+
+/// First of the formulas that is false in the successor with these writes, or NONE.
+priv fn Cx.succ_holds(mut cx: Cx, ws: Vec<u32>, forms: Vec<Act>, roots: Vec<u64>, memo: bool) -> u32 fails { Stop } {
+    let n = ws.len() / 2
+    let old: Vec<u32> = Vec.with_capacity(n)
+    for j in 0..n {
+        old.push(cx.cs[ws[2 * j].to_u64()])
+        cx.cs[ws[2 * j].to_u64()] = ws[2 * j + 1]
+    }
+    let bad = NONE
+    for c in 0..forms.len() {
+        if !cx.holds(forms[c], roots[c], false, memo)? {
+            bad = c.to_u32()
+            break
+        }
+    }
+    for j in 0..n { cx.cs[ws[2 * j].to_u64()] = old[j] }
+    bad
+}
