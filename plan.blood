@@ -146,12 +146,13 @@ priv fn rebound(pre: Vec<Part>, fp: u64, g: u64) -> Vec<Part> {
 /// Slots of a new frame that have no value yet must not look like they had one.
 priv fn Cx.blank(mut cx: Cx, fp: u64, from: u32, size: u32) { for i in from..size { cx.st[fp + i.to_u64()] = UNDEF } }
 
-/// The set `n` without the filters and constant exceptions around it, which go into `sifts`.
+/// The set `n` without the filters, exceptions and intersections around it, which go into `sifts`.
 priv fn Cx.bare(cx: Cx, n: u32, mut sifts: Vec<u32>) -> u32 {
     let at = n
     loop {
         let y = cx.ir[at.to_u64()]
-        if y.op == .Filter && y.lvl == 1 { sifts.push(at) } else if y.op == .Diff && y.lvl == 1 && cx.steady_set(y.b) { sifts.push(at) } else { return at }
+        if y.lvl != 1 || y.op != .Filter && y.op != .Diff && y.op != .Cap { return at }
+        sifts.push(at)
         at = if y.op == .Filter { cx.xs[y.a.to_u64()] } else { y.a }
         if at == NONE { return at }
     }
@@ -193,9 +194,18 @@ priv fn Cx.sifts_fixed(mut cx: Cx, x: Ir, fp: u64, size: u32, mut sifts: Vec<u32
 priv fn Cx.sift_one(mut cx: Cx, sifts: Vec<u32>, v: u64, f: u64, mut tests: Vec<u32>) -> bool fails { Stop } {
     for i in 0..sifts.len() {
         let y = cx.ir[sifts[sifts.len() - 1 - i].to_u64()]
-        if y.op == .Diff {
-            let s = cx.evals(y.b, f)?
-            if cx.v.member(v, s)? { return false }
+        if y.op != .Filter {
+            if cx.steady_set(y.b) {
+                let s = cx.evals(y.b, f)?
+                if cx.v.member(v, s)? == (y.op == .Diff) { return false }
+                continue
+            }
+            cx.consts.push(v)
+            cx.ir.push(Ir { op: .Const, lvl: 0, fl: 0, a: cx.consts.len().to_u32() - 1, b: 0, c: 0 })
+            cx.low.push(NONE)
+            cx.ir.push(Ir { op: if y.op == .Diff { .NotIn } else { .In }, lvl: 1, fl: cx.ir[y.b.to_u64()].fl, a: cx.ir.len().to_u32() - 1, b: y.b, c: 0 })
+            cx.low.push(0)
+            let _ = try tests.insert(0, cx.ir.len().to_u32() - 1)
             continue
         }
         cx.bind(y.a.to_u64(), v, f)?
