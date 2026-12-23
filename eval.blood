@@ -768,6 +768,73 @@ priv fn Cx.exists_fast_r(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> i32 
 }
 
 @overflow(wrap)
+priv fn Cx.exists_alts_fast_r(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
+    let t = x.a.to_u64()
+    if x.b != 1 || cx.xs[t + 2] != 0 { return -1 }
+    let sn = cx.xs[t]
+    if sn == NONE {
+        let _ = cx.v.set_err(75, "Quantification without a set cannot be evaluated")
+        return 2
+    }
+    if cx.shapes.len() > 0 && cx.sifted(sn) { return -1 }
+    let sy = cx.ir[sn.to_u64()]
+    if sy.op == .Range {
+        let lo_v = cx.evali_r(sy.a, fp)
+        if lo_v == UNDEF { return 2 }
+        let hi_v = cx.evali_r(sy.b, fp)
+        if hi_v == UNDEF { return 2 }
+        let lo = int_of(lo_v)
+        let hi = int_of(hi_v)
+        if lo > hi { return 0 }
+        let slot = fp + cx.xs[t + 1].to_u64()
+        let a = cx.alts()
+        let cur = lo
+        while cur <= hi {
+            cx.forget_calls(fp)
+            cx.st[slot] = vint(cur)
+            let r = cx.evalb_r(x.c, fp)
+            if r == 2 { return 2 }
+            if (r == 1) == want {
+                cx.decided(a)
+                return 1
+            }
+            cx.next_alt(mut a)
+            cur += 1
+        }
+        cx.undecided(a)
+        return 0
+    }
+    let s0 = cx.arg_r(sn, fp)
+    if s0 == UNDEF { return 2 }
+    if s0 & 7 == T_OBJ {
+        let so = cx.v.objs[s0 >> 3]
+        if so.kind == O_SET || so.kind == O_RANGE {
+            let is_r = so.kind == O_RANGE
+            let at = so.at
+            let lo: u64 = if is_r { cx.v.data[at] } else { 0 }
+            let n = if is_r { (int_of(cx.v.data[at + 1]) - int_of(lo) + 1).to_u64() } else { so.n.to_u64() }
+            if n == 0 { return 0 }
+            let slot = fp + cx.xs[t + 1].to_u64()
+            let a = cx.alts()
+            for j in 0..n {
+                cx.forget_calls(fp)
+                cx.st[slot] = if is_r { lo + (j << 3) } else { cx.v.data[at + j] }
+                let r = cx.evalb_r(x.c, fp)
+                if r == 2 { return 2 }
+                if (r == 1) == want {
+                    cx.decided(a)
+                    return 1
+                }
+                cx.next_alt(mut a)
+            }
+            cx.undecided(a)
+            return 0
+        }
+    }
+    cx.exists_with_set_r(x, fp, 0, want, s0)
+}
+
+@overflow(wrap)
 priv fn Cx.eval_exists_r(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
     if x.b == 1 || x.b == 2 {
         let rf = cx.exists_range_fast(x, fp, want)
@@ -1472,15 +1539,15 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
                 let r = cx.equal_r(x.a, x.b, fp)
                 return if r == 2 { UNDEF } else { vbool((r == 1) == (x.op == .Eq)) }
             }
-            if x.lvl > 0 {} else if cx.ir[x.a.to_u64()].op == .Cap {
+            if cx.ir[x.a.to_u64()].op == .Cap {
                 let yb = cx.ir[x.b.to_u64()]
-                if yb.op == .Const && cx.consts[yb.a.to_u64()] == cx.v.empty_set && cx.ir[cx.ir[x.a.to_u64()].b.to_u64()].op == .Union {
+                if (yb.op == .Const && cx.consts[yb.a.to_u64()] == cx.v.empty_set || yb.op == .SetOf && yb.b == 0) && cx.ir[cx.ir[x.a.to_u64()].b.to_u64()].op == .Union {
                     let d = cx.cap_union_empty_r(cx.ir[x.a.to_u64()], fp)
                     return if d == 2 { UNDEF } else { vbool((d == 1) == (x.op == .Eq)) }
                 }
             } else if cx.ir[x.b.to_u64()].op == .Cap {
                 let ya = cx.ir[x.a.to_u64()]
-                if ya.op == .Const && cx.consts[ya.a.to_u64()] == cx.v.empty_set && cx.ir[cx.ir[x.b.to_u64()].b.to_u64()].op == .Union {
+                if (ya.op == .Const && cx.consts[ya.a.to_u64()] == cx.v.empty_set || ya.op == .SetOf && ya.b == 0) && cx.ir[cx.ir[x.b.to_u64()].b.to_u64()].op == .Union {
                     let d = cx.cap_union_empty_r(cx.ir[x.b.to_u64()], fp)
                     return if d == 2 { UNDEF } else { vbool((d == 1) == (x.op == .Eq)) }
                 }
@@ -1653,8 +1720,10 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             if x.lvl == 0 {
                 cx.eval_memo_node(n, x, fp, false)
             } else {
-                let r = cx.exists_r(x, fp, 0, x.op == .Any)
-                if r == 2 { UNDEF } else { vbool((r == 1) == (x.op == .Any)) }
+                let want = x.op == .Any
+                let r = cx.exists_alts_fast_r(x, fp, want)
+                if r < 0 { r = cx.exists_r(x, fp, 0, want) }
+                if r == 2 { UNDEF } else { vbool((r == 1) == want) }
             }
         }
         .Filter => {
