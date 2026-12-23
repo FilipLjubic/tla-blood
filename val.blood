@@ -481,6 +481,7 @@ pub fn Vals.canon(mut v: Vals, x: u64) -> u64 fails { Stop } {
     if o.kind < O_SUBSET { return x }
     if o.mat != 0 { return vobj(o.mat.to_u64()) }
     if o.kind >= O_SEQSET && o.kind <= O_ANY { return x }
+    if !v.finite(x) { return x }
     v.explicit(x)?
 }
 

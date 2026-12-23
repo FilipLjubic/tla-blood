@@ -750,6 +750,27 @@ priv fn Cx.is_in(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
     cx.is_in_node(e, b, fp)?
 }
 
+/// Whether `n` (looking through Call/Let/Memo/Loc) leads to a Filter or Cup set description.
+priv fn Cx.is_in_structural(cx: Cx, n: u32, fp: u64) -> bool {
+    let y = cx.ir[n.to_u64()]
+    match y.op {
+        .Filter | .Cup => true
+        .Let => cx.is_in_structural(y.c, 0)
+        .Memo => cx.is_in_structural(y.a, 0)
+        .Call => {
+            let op = cx.ops[y.a.to_u64()]
+            op.fl & FL_REC == 0 && cx.is_in_structural(op.body, 0)
+        }
+        .Loc => {
+            if fp == 0 { return true }
+            let v = cx.st[fp + y.a.to_u64()]
+            if v & 7 != T_NONE || v == UNDEF { return false }
+            cx.is_in_structural((v >> 35).to_u32(), (v >> 3) & LINK_BITS)
+        }
+        _ => false
+    }
+}
+
 /// Whether value `e` is in the set that node `b` describes.
 priv fn Cx.is_in_node(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop } {
     let y = cx.ir[b.to_u64()]
@@ -763,6 +784,41 @@ priv fn Cx.is_in_node(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop 
     }
     if y.op == .Cup { return cx.is_in_node(e, y.a, fp)? || cx.is_in_node(e, y.b, fp)? }
     if y.op == .Const { return cx.member(e, cx.consts[y.a.to_u64()])? }
+    if y.op == .Memo && cx.is_in_structural(y.a, 0) {
+        let old = cx.sp
+        let f = cx.frame(y.b, 0)
+        let r = cx.is_in_node(e, y.a, f)?
+        cx.sp = old
+        return r
+    }
+    if y.op == .Let {
+        cx.bind_lets(y, fp)
+        if cx.is_in_structural(y.c, fp) { return cx.is_in_node(e, y.c, fp)? }
+        return cx.is_in_eval(e, y.c, fp)?
+    }
+    if y.op == .Call {
+        let op = cx.ops[y.a.to_u64()]
+        if op.fl & FL_REC == 0 && cx.is_in_structural(op.body, 0) {
+            let old = cx.sp
+            let f = cx.enter(y, op, fp)?
+            let r = cx.is_in_node(e, op.body, f)?
+            cx.sp = old
+            return r
+        }
+    }
+    if y.op == .Loc {
+        let v = cx.st[fp + y.a.to_u64()]
+        if v & 7 == T_NONE && v != UNDEF {
+            let tn = (v >> 35).to_u32()
+            let tfp = (v >> 3) & LINK_BITS
+            if cx.is_in_structural(tn, tfp) { return cx.is_in_node(e, tn, tfp)? }
+        }
+    }
+    cx.is_in_eval(e, b, fp)?
+}
+
+priv fn Cx.is_in_eval(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop } {
+    let y = cx.ir[b.to_u64()]
     let sp = cx.sp
     let base = cx.v.tmp.len()
     let r = try cx.evalf(b, fp)

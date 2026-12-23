@@ -21,7 +21,7 @@ priv fn Cx.fixed_binders(mut cx: Cx, x: Ir, fp: u64) -> bool fails { Stop } {
     for i in 0..x.b.to_u64() {
         let s = cx.xs[x.a.to_u64() + 3 * i]
         if s == NONE { return false }
-        if cx.ir[s.to_u64()].lvl != 0 || cx.ir[s.to_u64()].fl & FL_IMPURE != 0 { return false }
+        if cx.ir[s.to_u64()].lvl != 0 || cx.ir[s.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return false }
         let v = cx.evals(s, fp)?
         if !cx.v.finite(v) { return false }
         total *= cx.v.card(v)?
@@ -52,11 +52,11 @@ priv fn Cx.spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Sto
     out
 }
 
-/// LET whose definitions are all constant.
+/// LET whose definitions are all constant and pure.
 priv fn Cx.fixed_lets(cx: Cx, x: Ir) -> bool {
     for i in 0..x.b.to_u64() {
-        let y = cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()]
-        if y.lvl != 0 || y.fl & FL_IMPURE != 0 { return false }
+        let e = cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()]
+        if e.lvl != 0 || e.fl & (FL_IMPURE | FL_RAND) != 0 { return false }
     }
     true
 }
@@ -122,7 +122,7 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, m
             let fixed = !op.memo && op.fl & FL_REC == 0 && x.lvl > 1
             for i in 0..x.c.to_u64() {
                 let y = cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()]
-                if y.lvl != 0 || y.fl & FL_IMPURE != 0 { fixed = false }
+                if y.lvl != 0 || y.fl & (FL_IMPURE | FL_RAND) != 0 { fixed = false }
             }
             if fixed {
                 let f = cx.enter(x, op, p.fp)?
@@ -178,7 +178,10 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
     if x.op == .Call {
         let op = cx.ops[x.a.to_u64()]
         let fixed = !op.memo
-        for i in 0..x.c.to_u64() { if cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()].lvl != 0 { fixed = false } }
+        for i in 0..x.c.to_u64() {
+            let a = cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()]
+            if a.lvl != 0 || a.fl & (FL_IMPURE | FL_RAND) != 0 { fixed = false }
+        }
         if fixed && op.fl & FL_REC == 0 {
             let f = cx.enter(x, op, fp)?
             return cx.split_and(op.body, f, op.nslots, mut out)?

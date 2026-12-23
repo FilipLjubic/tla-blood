@@ -96,6 +96,7 @@ pub const FL_FOLD: u8 = 1
 pub const FL_REC: u8 = 2
 pub const FL_IMPURE: u8 = 4
 pub const FL_PRIME: u8 = 8
+pub const FL_RAND: u8 = 16
 
 @derive(Copy)
 pub struct Ir {

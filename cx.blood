@@ -117,6 +117,8 @@ pub struct Cx {
     pub in_prime: bool
     pub at_used: bool
     pub expanding: u32
+    pub ready_stack: Vec<u32>
+    pub ready_back: u32
 
     /// Frames of the evaluator; the word before a frame links to the enclosing one.
     pub st: Vec<u64>
@@ -192,11 +194,11 @@ pub fn Cx.new() -> Cx {
         sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
         insts: [], minsts: [], ops: [], vars: [], assumes: [], root_ctx: 0,
-        kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0,
+        kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, ready_stack: [], ready_back: NONE,
         st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], patches: [],
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
-        regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0, printed: "", env: []
+        regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", env: []
     }
 }
 

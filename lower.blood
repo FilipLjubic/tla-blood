@@ -252,8 +252,8 @@ priv fn Cx.restore(mut cx: Cx, s: Saved) {
 
 pub fn Cx.node(mut cx: Cx, op: I, a: u32, b: u32, c: u32, lvl: u8, fl: u8, low: u32) -> u32 {
     let at = cx.ir.len().to_u32()
-    let fold = lvl == 0 && low > cx.depth && fl & (FL_REC | FL_IMPURE | FL_PRIME) == 0
-    cx.ir.push(Ir { op, lvl, fl: if fold { fl | FL_FOLD } else { fl & 14 }, a, b, c })
+    let fold = lvl == 0 && low > cx.depth && fl & (FL_REC | FL_IMPURE | FL_PRIME | FL_RAND) == 0
+    cx.ir.push(Ir { op, lvl, fl: if fold { fl | FL_FOLD } else { fl & 30 }, a, b, c })
     cx.low.push(low)
     at
 }
@@ -269,7 +269,7 @@ priv fn Cx.done(mut cx: Cx, op: I, a: u32, b: u32, c: u32, base: u64, lvl0: u8, 
         let k = cx.kids[i].to_u64()
         let n = cx.ir[k]
         if n.lvl > lvl { lvl = n.lvl }
-        fl = fl | (n.fl & 14)
+        fl = fl | (n.fl & 30)
         if cx.low[k] < low { low = cx.low[k] }
     }
     let at = cx.node(op, a, b, c, lvl, fl, low)
@@ -674,14 +674,14 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
         .Lambda => cx.unsupported(n, "LAMBDA outside an operator argument")?
         .SqAct | .AnAct => {
             let a = cx.lower(x.a, s)?
-            let v = cx.lower(x.b, s)?
+            let v = cx.lower_both(x.b, s)?
             let base = cx.kids.len()
             cx.kids.push(a)
             cx.kids.push(v)
             cx.done(if x.k == .SqAct { .SqAct } else { .AnAct }, a, v, 0, base, 2, FL_PRIME)
         }
         .Wf | .Sf => {
-            let v = cx.lower(x.a, s)?
+            let v = cx.lower_both(x.a, s)?
             let a = cx.lower(x.b, s)?
             let base = cx.kids.len()
             cx.kids.push(a)
@@ -712,6 +712,7 @@ priv fn Cx.lower_index(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
         if op != NONE {
             let i = cx.ast.nodes[x.b.to_u64()]
             let args: Vec<Arg> = []
+            if cx.ops[op.to_u64()].nparams == 0 { cx.fcn_params(op, cx.ops[op.to_u64()].def) }
             let want = cx.ops[op.to_u64()].nparams
             if want == 1 { args.push(Arg { node: x.b, ctx: cx.cur, scope: s }) } else if i.k == .Tuple && i.b == want { args = cx.arg_list(i.a, i.b, s) }
             if args.len().to_u32() == want { return cx.call_op(op, args, x.a)? }
@@ -868,6 +869,16 @@ priv fn Cx.fcn_params(mut cx: Cx, op: u32, d: u32) {
 
 // ---------------------------------------------------------------- operators
 
+/// Lowers an expression that is evaluated in both states: local definitions are written out, because
+/// the value of one is kept for a single state.
+priv fn Cx.lower_both(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
+    let old = cx.in_prime
+    cx.in_prime = true
+    let r = cx.lower(n, s)?
+    cx.in_prime = old
+    r
+}
+
 /// Name `name` applied to `args`; `s` is the scope the name is read in.
 priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> u32 fails { Stop } {
     let e = cx.lookup(s, name)
@@ -879,10 +890,10 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
             if cx.in_prime && sc.lvl > 0 { return cx.lower_at(sc.b, sc.c, sc.d)? }
             return cx.local(e)
         }
-        if k == S_SUB { return cx.lower_at(sc.a, sc.b, sc.d)? }
+        if k == S_SUB { return cx.detach(cx.lower_at(sc.a, sc.b, sc.d)?) }
         if k == S_NODE { return sc.a }
         if k == S_OP { return cx.call_op(sc.a, args, n)? }
-        if k == S_OPSUB { return cx.apply_syntax(sc.a, sc.b, sc.d, args, n)? }
+        if k == S_OPSUB { return cx.detach(cx.apply_syntax(sc.a, sc.b, sc.d, args, n)?) }
         if k == S_FN {
             let f = cx.local(e)
             let kids: Vec<u32> = [f]
@@ -906,9 +917,9 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
         if b.k == B_OP { return cx.call_op(b.a, args, n)? }
         if b.k == B_NATIVE { return cx.apply_native(cx.natives[cx.ops[b.a.to_u64()].native.to_u64()], args, n)? }
         if b.k == B_SUB {
-            if b.a == NONE { return cx.apply_name(b.c, args, b.b, n)? }
-            if args.len() == 0 { return cx.lower_at(b.a, b.b, b.c)? }
-            return cx.apply_syntax(b.a, b.b, b.c, args, n)?
+            if b.a == NONE { return cx.detach(cx.apply_name(b.c, args, b.b, n)?) }
+            if args.len() == 0 { return cx.detach(cx.lower_at(b.a, b.b, b.c)?) }
+            return cx.detach(cx.apply_syntax(b.a, b.b, b.c, args, n)?)
         }
         if b.k == B_FREE { return stop(151, "The constant ${cx.name(name)} is not given a value in the configuration")? }
         return cx.unsupported(n, "Using instance ${cx.name(name)} as a value")?
@@ -918,6 +929,7 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
     if native(text) is .Some(t) { return cx.apply_native(t, args, n)? }
     let old = cx.in_prime
     if text == "ENABLED" { cx.in_prime = false }
+    if text == "UNCHANGED" { cx.in_prime = true }
     for a in args { nodes.push(cx.lower_at(a.node, a.ctx, a.scope)?) }
     cx.in_prime = old
     cx.symbol(text, nodes, n)?
@@ -934,7 +946,8 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
 }
 
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
-    let impure = f == .TLCGet || f == .TLCSet || f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
+    let impure = f == .TLCGet || f == .TLCSet
+    let rand = f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
     if f == .Nat { return cx.konst(cx.v.mk(O_NAT, cx.v.tmp.len())) }
     if f == .Int { return cx.konst(cx.v.mk(O_INT, cx.v.tmp.len())) }
     if f == .Real { return cx.konst(cx.v.mk(O_REAL, cx.v.tmp.len())) }
@@ -946,7 +959,7 @@ priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
     for x in nodes { cx.kids.push(x) }
     let at = cx.xlist(nodes)
     cx.fns.push(f)
-    cx.done(.B, cx.fns.len().to_u32() - 1, at, nodes.len().to_u32(), base, 0, if impure { FL_IMPURE } else { 0 })
+    cx.done(.B, cx.fns.len().to_u32() - 1, at, nodes.len().to_u32(), base, 0, if impure { FL_IMPURE } else if rand { FL_RAND } else { 0 })
 }
 
 /// Operators that are part of the language.
@@ -1019,6 +1032,7 @@ priv fn Cx.symbol(mut cx: Cx, t: str, xs: Vec<u32>, n: u32) -> u32 fails { Stop 
 priv fn Cx.apply_syntax(mut cx: Cx, f: u32, ctx: u32, s: u32, args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
     let x = cx.ast.nodes[f.to_u64()]
     let old = cx.cur
+    let old_depth = cx.depth
     cx.cur = ctx
     let r: u32 = 0
     if x.k == .Name { r = cx.apply_name(x.a, args, s, n)? } else if x.k == .Bang { r = cx.lower_bang(f, args, s)? } else if x.k == .Lambda {
@@ -1027,11 +1041,22 @@ priv fn Cx.apply_syntax(mut cx: Cx, f: u32, ctx: u32, s: u32, args: Vec<Arg>, n:
         for i in 0..x.b { inner = cx.bind_arg(inner, cx.ast.extra[(x.a + i).to_u64()], 0, args[i.to_u64()], mut lets)? }
         cx.depth = cx.depth_of(inner)
         let body = cx.lower(x.c, inner)?
-        r = cx.close_lets(lets, body, s)
+        cx.depth = old_depth
+        r = cx.close_lets(lets, body)
     } else {
         r = cx.unsupported(f, "This operator argument")?
     }
     cx.cur = old
+    cx.depth = old_depth
+    r
+}
+
+/// Clears folding metadata when a node from a foreign scope chain enters the current one.
+priv fn Cx.detach(mut cx: Cx, r: u32) -> u32 {
+    if cx.low[r.to_u64()] != NONE {
+        cx.low[r.to_u64()] = 0
+        cx.ir[r.to_u64()].fl = cx.ir[r.to_u64()].fl & 14
+    }
     r
 }
 
@@ -1047,12 +1072,12 @@ priv fn Cx.bind_arg(mut cx: Cx, s: u32, name: u32, arity: u32, a: Arg, mut lets:
     }
     if k == .Name || i.lvl >= 2 || i.fl & FL_PRIME != 0 || i.op == .Lam { return cx.push_scope(s, name, S_SUB, i.lvl, a.node, a.ctx, 0, a.scope) }
     let slot = cx.new_slot()
-    lets.push((slot, e))
+    lets.push((slot, cx.detach(e)))
     let r = cx.push_scope(s, name, S_LET, i.lvl, slot, a.node, a.ctx, a.scope)
     r
 }
 
-priv fn Cx.close_lets(mut cx: Cx, lets: Vec<(u32, u32)>, body: u32, s: u32) -> u32 {
+priv fn Cx.close_lets(mut cx: Cx, lets: Vec<(u32, u32)>, body: u32) -> u32 {
     if lets.len() == 0 { return body }
     let base = cx.kids.len()
     let at = cx.xs.len().to_u32()
@@ -1062,11 +1087,7 @@ priv fn Cx.close_lets(mut cx: Cx, lets: Vec<(u32, u32)>, body: u32, s: u32) -> u
         cx.kids.push(p.1)
     }
     cx.kids.push(body)
-    let old = cx.depth
-    cx.depth = cx.depth_of(s)
-    let r = cx.done(.Let, at, lets.len().to_u32(), body, base, 0, 0)
-    cx.depth = old
-    r
+    cx.done(.Let, at, lets.len().to_u32(), body, base, 0, 0)
 }
 
 /// Lowers the body of operator `o` as a frame of its own and records what it is like.
@@ -1090,6 +1111,10 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
         cx.restore(saved)
         return
     }
+    let pos = cx.ready_stack.len().to_u32()
+    cx.ready_stack.push(o)
+    let prev_back = cx.ready_back
+    cx.ready_back = NONE
     let s = op.scope
     let body: u32 = 0
     if op.lam != NONE {
@@ -1134,18 +1159,28 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
             body = cx.lower(cx.ast.defs[d].body, s)?
         }
     }
+    let _ = try cx.ready_stack.pop()
+    let ext = cx.ready_back < pos
+    if cx.ready_back < prev_back { prev_back = cx.ready_back }
+    cx.ready_back = prev_back
     let b = cx.ir[body.to_u64()]
-    if b.fl & FL_FOLD != 0 { cx.wrap(body) }
     let low = cx.low[body.to_u64()]
     let own = cx.depth_of(op.scope)
     let rec = cx.ops[o.to_u64()].fl & FL_REC
+    if ext { rec = rec | FL_REC }
+    // TLC caches 0-arity constant definitions calling RandomElement/JavaTime/Print/PrintT.
+    if b.fl & FL_FOLD == 0 && op.nparams == 0 && op.scope == NONE && b.lvl == 0 && low > own && rec == 0 && b.fl & (FL_REC | FL_IMPURE | FL_PRIME) == 0 && b.fl & FL_RAND != 0 {
+        cx.ir[body.to_u64()].fl = b.fl | FL_FOLD
+        b = cx.ir[body.to_u64()]
+    }
+    if b.fl & FL_FOLD != 0 { cx.wrap(body) }
     cx.ops[o.to_u64()].body = body
     cx.ops[o.to_u64()].nslots = cx.nslots
     cx.ops[o.to_u64()].lvl = b.lvl
-    cx.ops[o.to_u64()].fl = (b.fl & (FL_IMPURE | FL_PRIME)) | rec
+    cx.ops[o.to_u64()].fl = (b.fl & (FL_IMPURE | FL_PRIME | FL_RAND)) | rec
     // Locals of the defining frame stay free in the operator.
     cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
-    cx.ops[o.to_u64()].memo = b.lvl == 0 && op.nparams > 0 && low > own && b.fl & (FL_IMPURE | FL_PRIME) == 0 && (rec != 0 || cx.heavy(body))
+    cx.ops[o.to_u64()].memo = !ext && b.lvl == 0 && op.nparams > 0 && low > own && b.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && (rec != 0 || cx.heavy(body))
     cx.ops[o.to_u64()].state = 2
     cx.restore(saved)
 }
@@ -1188,7 +1223,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
         cx.kids.push(set)
         let link = if op0.frame == 0 && op0.scope == NONE { 0 } else { cx.flevel - op0.frame + 1 }
         cx.low0 = done.low
-        return cx.done(.FcnOp, o, set, link, base, done.lvl, done.fl & 14)
+        return cx.done(.FcnOp, o, set, link, base, done.lvl, done.fl & 30)
     }
     if args.len().to_u32() != nparams {
         let what = if op0.def != NONE { cx.name(cx.ast.defs[op0.def.to_u64()].name) } else { "operator" }
@@ -1197,7 +1232,15 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     let forced = op0.ctx != NONE && op0.native == NONE && cx.insts[cx.ctxs[op0.ctx.to_u64()].inst.to_u64()].inline
     if !forced || selfref { cx.ready(o)? }
     let op = cx.ops[o.to_u64()]
-    if op.state == 1 && !forced { cx.ops[o.to_u64()].fl = cx.ops[o.to_u64()].fl | FL_REC }
+    if op.state == 1 && !forced {
+        cx.ops[o.to_u64()].fl = cx.ops[o.to_u64()].fl | FL_REC
+        for idx in 0..cx.ready_stack.len() {
+            if cx.ready_stack[idx] == o && idx + 1 < cx.ready_stack.len() {
+                if idx.to_u32() < cx.ready_back { cx.ready_back = idx.to_u32() }
+                break
+            }
+        }
+    }
     if (forced && !selfref) || op.fl & FL_PRIME != 0 || (op.state == 2 && op.lvl >= 2) { return cx.expand(o, args)? }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Memo { return op.body }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Const { return op.body }
@@ -1218,7 +1261,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     let base = cx.kids.len()
     for k in kids { cx.kids.push(k) }
     let at = cx.xlist(list)
-    let fl: u8 = if op.state == 1 { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME) }
+    let fl: u8 = if op.state == 1 || (!op.memo && op.fl & FL_REC != 0) { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) }
     cx.low0 = op.low
     cx.done(.Call, o, at, args.len().to_u32(), base, op.lvl, fl)
 }
@@ -1278,7 +1321,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
     cx.cur = old
     let op = cx.ops[o.to_u64()]
     let up = if op.scope == NONE { 0 } else { cx.flevel - op.frame + 1 }
-    let r = cx.node(.Lam, o, up, 0, op.lvl, op.fl & 14, op.low)
+    let r = cx.node(.Lam, o, up, 0, op.lvl, op.fl & 30, op.low)
     r
 }
 
@@ -1301,7 +1344,7 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
         body = cx.lower_at(cx.ast.defs[d].body, op.ctx, s)?
     }
     cx.expanding -= 1
-    let r = cx.close_lets(lets, body, op.scope)
+    let r = cx.close_lets(lets, body)
     r
 }
 

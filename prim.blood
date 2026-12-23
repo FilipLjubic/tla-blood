@@ -97,26 +97,35 @@ priv fn Cx.from_seq(mut cx: Cx, xs: [u64]) -> u64 fails { Stop } {
     cx.v.mk(O_SEQ, base)
 }
 
-/// Deterministic pseudo random number below `n`.
+/// xorshift64* PRNG matching ttla's stdlib.zig.
 @overflow(wrap)
-priv fn Cx.random(mut cx: Cx, n: u64) -> u64 {
+priv fn Cx.random_u64(mut cx: Cx) -> u64 {
     cx.impure = true
-    cx.seed = cx.seed * 6364136223846793005 + 1442695040888963407
-    mix(cx.seed, 0x5555) % n
+    let x = cx.seed
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    cx.seed = x
+    x * 0x2545_F491_4F6C_DD1D
 }
 
+priv fn Cx.random(mut cx: Cx, n: u64) -> u64 { cx.random_u64() % n }
+
+/// Floyd's algorithm matching ttla's community.zig.
 priv fn Cx.random_subset(mut cx: Cx, k: u64, s: u64) -> u64 fails { Stop } {
     let n = cx.v.card(s)?
+    if k == 0 || n == 0 { return cx.v.empty_set }
+    if k >= n { return s }
     let picked: Map<u64, bool> = Map.new()
     let base = cx.v.tmp.len()
-    let left = if k < n { k } else { n }
-    while left > 0 {
-        let i = cx.random(n)
-        if picked.contains(i) { continue }
-        picked.insert(i, true)
-        let e = cx.v.nth(s, i)?
+    let j = n - k
+    while j < n {
+        let t = cx.random(j + 1)
+        let chosen = if picked.contains(t) { j } else { t }
+        picked.insert(chosen, true)
+        let e = cx.v.nth(s, chosen)?
         cx.v.tmp.push(e)
-        left -= 1
+        j += 1
     }
     cx.v.mk_set(base)?
 }
