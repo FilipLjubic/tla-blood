@@ -595,6 +595,30 @@ pub fn Cx.check_cfg_consts(mut cx: Cx) fails { Stop } {
             return stop(151, "The next-state relation ${cx.name(cx.cfg.next)} specified in the configuration file is not defined in the specification.")?
         }
     }
+    for inv in cx.cfg.invs.clone() {
+        let t = cx.name(inv)
+        if t != "TRUE" && t != "FALSE" && cx.resolve(cx.root_ctx, inv) is .None {
+            return stop(151, "The invariant $t specified in the configuration file\nis not defined in the specification.")?
+        }
+    }
+    for prop in cx.cfg.props.clone() {
+        let t = cx.name(prop)
+        if t != "TRUE" && t != "FALSE" && cx.resolve(cx.root_ctx, prop) is .None {
+            return stop(151, "The property $t specified in the configuration file\nis not defined in the specification.")?
+        }
+    }
+    for con in cx.cfg.constraints.clone() {
+        let t = cx.name(con)
+        if t != "TRUE" && t != "FALSE" && cx.resolve(cx.root_ctx, con) is .None {
+            return stop(151, "The state constraint $t specified in the configuration file\nis not defined in the specification.")?
+        }
+    }
+    for acon in cx.cfg.act_constraints.clone() {
+        let t = cx.name(acon)
+        if t != "TRUE" && t != "FALSE" && cx.resolve(cx.root_ctx, acon) is .None {
+            return stop(151, "The action constraint $t specified in the configuration file\nis not defined in the specification.")?
+        }
+    }
 }
 
 priv fn Cx.ast_uses_name(cx: Cx, n: u32, target: u32) -> bool {

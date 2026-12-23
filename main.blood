@@ -104,8 +104,11 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     cx.check_sany(root)?
     cx.check_cfg_consts()?
     cx.check_assumes()?
-    if cx.cfg.spec == NONE && cx.cfg.next == NONE {
-        return Report.new()
+    if cx.cfg.spec == NONE && cx.cfg.init == NONE && cx.cfg.next == NONE {
+        if cx.vars.len() > 0 || cx.cfg.invs.len() > 0 || cx.cfg.props.len() > 0 || cx.cfg.act_constraints.len() > 0 {
+            return stop(151, "The configuration file did not specify the initial state predicate.")?
+        }
+        return cx.check_posts()? ?? Report.new()
     }
     cx.make_plan()?
     cx.check_tautology()?

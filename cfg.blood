@@ -136,22 +136,44 @@ pub fn read_cfg(src: [u8], mut v: Vals) -> Cfg fails { Stop } {
         if t.kind != .Ident { return cfg_err(t, "unexpected $word")? }
         r.pos += 1
         match sec {
-            1 => c.spec = t.name
-            2 => c.init = t.name
-            3 => c.next = t.name
+            1 => {
+                c.spec = t.name
+                sec = 0
+            }
+            2 => {
+                c.init = t.name
+                sec = 0
+            }
+            3 => {
+                c.next = t.name
+                sec = 0
+            }
             4 => c.invs.push(t.name)
             5 => c.props.push(t.name)
             7 => c.constraints.push(t.name)
             8 => c.act_constraints.push(t.name)
-            9 => c.symmetry = t.name
-            10 => c.view = t.name
-            11 => c.deadlock = word == "TRUE"
+            9 => {
+                c.symmetry = t.name
+                sec = 0
+            }
+            10 => {
+                c.view = t.name
+                sec = 0
+            }
+            11 => {
+                if word != "TRUE" && word != "FALSE" { return cfg_err(t, "expected TRUE or FALSE after CHECK_DEADLOCK")? }
+                c.deadlock = word == "TRUE"
+                sec = 0
+            }
             13 => {
                 c.post = t.name
                 c.posts.push(t.name)
             }
             15 => c.possible.push(t.name)
-            12 => c.alias = t.name
+            12 => {
+                c.alias = t.name
+                sec = 0
+            }
             14 => {}
             _ => return cfg_err(t, "unexpected $word")?
         }

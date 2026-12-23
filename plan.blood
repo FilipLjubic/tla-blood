@@ -822,15 +822,17 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let (a, size) = cx.root(cx.cfg.spec)?
         cx.spec_part(a.node, a.fp, size)?
     } else {
-        if cx.cfg.init == NONE || cx.cfg.next == NONE { return stop(151, "The configuration names no behavior specification")? }
+        if cx.cfg.init == NONE { return stop(151, "The configuration file did not specify the initial state predicate.")? }
         let (i, _) = cx.root(cx.cfg.init)?
         cx.plan.init.push(i)
-        let (n, size) = cx.root(cx.cfg.next)?
-        let out: Vec<Act> = []
-        cx.plan.step = act_of(n.node, size, cx.copy_frame(n.fp, size))
-        cx.split_or(n.node, n.fp, size, mut out)?
-        cx.plan.next = move out
-        cx.plan.has_next = true
+        if cx.cfg.next != NONE {
+            let (n, size) = cx.root(cx.cfg.next)?
+            let out: Vec<Act> = []
+            cx.plan.step = act_of(n.node, size, cx.copy_frame(n.fp, size))
+            cx.split_or(n.node, n.fp, size, mut out)?
+            cx.plan.next = move out
+            cx.plan.has_next = true
+        }
     }
     let names = cx.cfg.invs.clone()
     for i in names {
@@ -879,12 +881,9 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     }
 }
 
-/// Evaluates postconditions and checks that every `_POSSIBLE` predicate was hit.
-pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
-    if r.rep.rc != 0 { return }
-    cx.level = r.rep.depth
+/// Evaluates postconditions and returns the first failure report, if any.
+pub fn Cx.check_posts(mut cx: Cx) -> Option<Report> fails { Stop } {
     cx.over = true
-    if cx.plan.possible.len() > 0 { cx.publish_possible(r.possible_hits)? }
     let posts = cx.cfg.posts.clone()
     for p in posts {
         let (a, _) = cx.root(p)?
@@ -894,19 +893,36 @@ pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
         match move res {
             .Ok(ok) => {
                 if !ok {
-                    r.rep.rc = 10
-                    r.rep.status = "assumption"
-                    r.rep.msg = "Postcondition $name is false."
-                    return
+                    let rep = Report.new()
+                    rep.rc = 10
+                    rep.status = "assumption"
+                    rep.msg = "Postcondition $name is false."
+                    return .Some(rep)
                 }
             }
             .Err(e) => {
-                r.rep.rc = if e.rc == 14 { 14 } else { 10 }
-                r.rep.status = if e.rc == 14 { "assertion" } else { "assumption" }
-                r.rep.msg = "Evaluating postcondition $name failed.\n${e.msg}"
-                return
+                let rep = Report.new()
+                rep.rc = if e.rc == 14 { 14 } else { 10 }
+                rep.status = if e.rc == 14 { "assertion" } else { "assumption" }
+                rep.msg = "Evaluating postcondition $name failed.\n${e.msg}"
+                return .Some(rep)
             }
         }
+    }
+    .None
+}
+
+/// Evaluates postconditions and checks that every `_POSSIBLE` predicate was hit.
+pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
+    if r.rep.rc != 0 { return }
+    cx.level = r.rep.depth
+    cx.over = true
+    if cx.plan.possible.len() > 0 { cx.publish_possible(r.possible_hits)? }
+    if cx.check_posts()? is .Some(rep) {
+        r.rep.rc = rep.rc
+        r.rep.status = rep.status.clone()
+        r.rep.msg = rep.msg.clone()
+        return
     }
     for i in 0..cx.plan.possible.len() {
         if r.possible_hits[i] == 0 {
