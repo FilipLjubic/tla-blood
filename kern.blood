@@ -40,12 +40,15 @@ pub struct Spots {
     lost: Vec<u32>
     pub pw: Vec<u32>
     pub pm: Vec<u64>
-    /// Key parts, then the value.
+    /// Key parts, then the value (omitted when `set_only`).
     pub cells: Vec<u64>
     pub one: bool
+    pub set_only: bool
 }
 
-pub fn Spots.new(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one } }
+pub fn Spots.new(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: false } }
+
+pub fn Spots.new_set(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: true } }
 
 pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
     s.of.push(of)
@@ -58,7 +61,8 @@ pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
     s.hot.push(s.cells.len())
     s.hot.push(61)
     s.hot.push(1)
-    for _ in 0..16 { s.cells.push(0) }
+    let n: u64 = if s.set_only { 8 } else { 16 }
+    for _ in 0..n { s.cells.push(0) }
     s.of.len().to_u32() - 1
 }
 
@@ -66,30 +70,32 @@ pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
 @overflow(wrap)
 priv fn Spots.cell(s: Spots, i: u64, x: [u64]) -> u64 {
     let np = s.hot[4 * i + 3]
-    if s.one { return s.hot[4 * i + 1] + 2 * (spread(x[0] & s.hot[4 * i] | TOP) >> s.hot[4 * i + 2]) }
+    let vw: u64 = if s.set_only { 0 } else { 1 }
+    if s.one { return s.hot[4 * i + 1] + (1 + vw) * (spread(x[0] & s.hot[4 * i] | TOP) >> s.hot[4 * i + 2]) }
     let at = s.hot[4 * i]
     let h = TOP
     for j in 0..np { h = stir(h, x[s.pw[at + j].to_u64()] & s.pm[at + j]) }
-    s.hot[4 * i + 1] + (np + 1) * (spread(h) >> s.hot[4 * i + 2])
+    s.hot[4 * i + 1] + (np + vw) * (spread(h) >> s.hot[4 * i + 2])
 }
 
 /// The value kept for `x` in cache `i`, or 0.
 pub fn Spots.find(s: Spots, i: u64, x: [u64]) -> u64 {
     let c = s.cell(i, x)
-    if s.one { return if s.cells[c] == x[0] & s.hot[4 * i] | TOP { s.cells[c + 1] } else { 0 } }
+    if s.one { return if s.cells[c] == x[0] & s.hot[4 * i] | TOP { if s.set_only { 1 } else { s.cells[c + 1] } } else { 0 } }
     let at = s.hot[4 * i]
     let np = s.hot[4 * i + 3]
     for j in 0..np {
         let y = x[s.pw[at + j].to_u64()] & s.pm[at + j]
         if s.cells[c + j] != if j == 0 { y | TOP } else { y } { return 0 }
     }
-    s.cells[c + np]
+    if s.set_only { 1 } else { s.cells[c + np] }
 }
 
 /// Forgets the cells of cache `i`.
 priv fn Spots.wipe(mut s: Spots, i: u64) {
     let from = s.hot[4 * i + 1]
-    let n = (s.hot[4 * i + 3] + 1) << (64 - s.hot[4 * i + 2])
+    let vw: u64 = if s.set_only { 0 } else { 1 }
+    let n = (s.hot[4 * i + 3] + vw) << (64 - s.hot[4 * i + 2])
     for j in from..from + n { s.cells[j] = 0 }
     s.lost[i] = 0
 }
@@ -98,6 +104,7 @@ pub fn Spots.wipe_all(mut s: Spots) { for j in 0..s.cells.len() { s.cells[j] = 0
 
 /// Keeps `val` for states that agree with `x` on the bits `rm`.
 pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
+    let vw: u64 = if s.set_only { 0 } else { 1 }
     if s.one {
         if rm[0] & ~s.hot[4 * i] != 0 {
             s.hot[4 * i] = s.hot[4 * i] | rm[0]
@@ -140,7 +147,7 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
             s.hot[4 * i] = to
             s.hot[4 * i + 1] = s.cells.len()
             s.hot[4 * i + 3] = np + more
-            for _ in 0..(np + more + 1) << (64 - s.hot[4 * i + 2]) { s.cells.push(0) }
+            for _ in 0..(np + more + vw) << (64 - s.hot[4 * i + 2]) { s.cells.push(0) }
             s.lost[i] = 0
         } else if grown { s.wipe(i) }
     }
@@ -161,29 +168,31 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
             s.cells[c + j] = if j == 0 { y | TOP } else { y }
         }
     }
-    s.cells[c + np] = val
+    if !s.set_only { s.cells[c + np] = val }
 }
 
 @overflow(wrap)
 priv fn Spots.enlarge(mut s: Spots, i: u64) {
     let from = s.hot[4 * i + 1]
     let np = s.hot[4 * i + 3]
+    let vw: u64 = if s.set_only { 0 } else { 1 }
+    let stride = np + vw
     let old = 1u64 << (64 - s.hot[4 * i + 2])
     let to = s.cells.len()
     s.hot[4 * i + 1] = to
     s.hot[4 * i + 2] -= 2
     s.lost[i] = 0
-    for _ in 0..(np + 1) * old * 4 { s.cells.push(0) }
+    for _ in 0..stride * old * 4 { s.cells.push(0) }
     for e in 0..old {
-        let c = from + (np + 1) * e
+        let c = from + stride * e
         if s.cells[c] == 0 { continue }
         let h = if s.one { spread(s.cells[c]) } else {
             let g = TOP
             for j in 0..np { g = stir(g, if j == 0 { s.cells[c] & ~TOP } else { s.cells[c + j] }) }
             spread(g)
         }
-        let d = to + (np + 1) * (h >> s.hot[4 * i + 2])
-        for j in 0..np + 1 { s.cells[d + j] = s.cells[c + j] }
+        let d = to + stride * (h >> s.hot[4 * i + 2])
+        for j in 0..stride { s.cells[d + j] = s.cells[c + j] }
     }
 }
 
@@ -1358,15 +1367,39 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
     let cells = k.ok.cells.view_of()
     let needs = k.needs.view_of()
     let j = j0
+    if k.ok.one {
+        let set_only = k.ok.set_only
+        for i in i0..fresh.len() {
+            let at = fresh[i] & 0xffff_ffff
+            let n = needs[at].to_u64()
+            if j < n {
+                let s = data[i]
+                if set_only {
+                    while j < n {
+                        let c = needs[at + 2 + j].to_u64()
+                        let key = (s & hot[4 * c]) | TOP
+                        if cells[hot[4 * c + 1] + (spread(key) >> hot[4 * c + 2])] != key { return (i, j) }
+                        j += 1
+                    }
+                } else {
+                    while j < n {
+                        let c = needs[at + 2 + j].to_u64()
+                        let key = (s & hot[4 * c]) | TOP
+                        if cells[hot[4 * c + 1] + 2 * (spread(key) >> hot[4 * c + 2])] != key { return (i, j) }
+                        j += 1
+                    }
+                }
+            }
+            j = 0
+        }
+        return (fresh.len(), 0)
+    }
     for i in i0..fresh.len() {
         let at = fresh[i] & 0xffff_ffff
         let n = needs[at].to_u64()
         while j < n {
             let c = needs[at + 2 + j].to_u64()
-            if k.ok.one {
-                let key = data[i] & hot[4 * c] | TOP
-                if cells[hot[4 * c + 1] + 2 * (spread(key) >> hot[4 * c + 2])] != key { return (i, j) }
-            } else if k.ok.find(c, data[i * w..(i + 1) * w]) == 0 { return (i, j) }
+            if k.ok.find(c, data[i * w..(i + 1) * w]) == 0 { return (i, j) }
             j += 1
         }
         j = 0

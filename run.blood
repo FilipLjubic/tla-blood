@@ -274,7 +274,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     }
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
-    r.k.ok = Spots.new(r.s.exact)
+    r.k.ok = Spots.new_set(r.s.exact)
     for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
     // Paths that listed a set do not know of its new chunk, nor does what is known about steps.
     if short {
@@ -634,7 +634,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
         r.members[to].push(i)
         for s in 0..cx.ns { sums[to][s] = sums[to][s] | r.checks[i.to_u64()].reads[s] }
     }
-    r.k.ok = Spots.new(r.s.exact)
+    r.k.ok = Spots.new_set(r.s.exact)
     r.k.needs = [0, 0]
     r.lists = Map.new()
     for c in 0..r.members.len() {
