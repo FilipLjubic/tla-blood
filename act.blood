@@ -297,7 +297,7 @@ priv fn Cx.ways(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
             let (f, g) = cx.entry_head(x.a, fp)?
             let y = cx.ir[f.to_u64()]
             let w: u64 = 0
-            if y.op != .Fcn || !cx.binds_entry(y, x.b, fp, g)? { w = if cx.evalb(n, fp)? { 1 } else { 0 } } else { w = cx.ways(y.c, g)? }
+            if y.op != .Fcn || y.lvl <= 1 || !cx.binds_entry(y, x.b, fp, g)? { w = if cx.evalb(n, fp)? { 1 } else { 0 } } else { w = cx.ways(y.c, g)? }
             cx.sp = old
             w
         }
@@ -803,7 +803,7 @@ priv fn Cx.act_entry(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop }
     let old = cx.sp
     let (f, g) = cx.entry_head(x.a, fp)?
     let y = cx.ir[f.to_u64()]
-    if y.op != .Fcn || !cx.binds_entry(y, x.b, fp, g)? {
+    if y.op != .Fcn || y.lvl <= 1 || !cx.binds_entry(y, x.b, fp, g)? {
         cx.sp = old
         return cx.guard(n, fp, k)?
     }
