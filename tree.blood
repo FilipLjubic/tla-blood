@@ -319,7 +319,7 @@ pub fn Cx.cell_leaf(mut cx: Cx, set: u64, c: u64, root: u64) -> u32 fails { Stop
 }
 
 /// Puts the successors in `w` and `out` in a leaf, remembered for states like this one.
-priv fn Cx.keep_leaf(mut cx: Cx, root: u64, memo: bool) -> u32 {
+pub fn Cx.keep_leaf(mut cx: Cx, root: u64, memo: bool) -> u32 {
     let at = cx.trees.lv.len().to_u32()
     cx.trees.lv.push(cx.out.len().to_u32())
     cx.trees.lv.push(0)

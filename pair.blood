@@ -227,7 +227,7 @@ pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
     let a = cx.evalf(n, fp)?
     let old = cx.primed
     cx.primed = true
-    let b = cx.evalf(n, fp)?
+    let b = cx.evalf(n, fp) catch { e => { cx.primed = old; fail e } }
     cx.primed = old
     cx.v.eq(a, b)?
 }
@@ -421,7 +421,7 @@ pub fn Cx.step_equal(mut cx: Cx, a: u32, b: u32, fp: u64) -> u8 fails { Stop } {
         cx.bind(f.a.to_u64(), k, fp)?
         let was = cx.primed
         cx.primed = true
-        let new = cx.evalf(f.c, fp)?
+        let new = cx.evalf(f.c, fp) catch { e => { cx.primed = was; fail e } }
         cx.primed = was
         if !cx.same(new, want)? {
             cx.decided(all)
@@ -612,6 +612,14 @@ pub fn Cx.part(mut cx: Cx, n: u32, fp: u64, key: u64) -> u64 fails { Stop } {
             _ => {}
         }
     }
-    let f = cx.eval(n, fp)?
-    cx.index(f, key)?
+    let (nested, base) = (cx.nested, cx.v.tmp.len())
+    let r = try cx.eval(n, fp)
+    match move r {
+        .Ok(f) => cx.index(f, key)?
+        .Err(e) => {
+            let _ = cx.v.capture_err(move e)
+            let v = cx.entry_alone(n, fp, NONE, key, nested, base)
+            if v != UNDEF { v } else { fail cx.v.take_err() }
+        }
+    }
 }

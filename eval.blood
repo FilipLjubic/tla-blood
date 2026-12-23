@@ -841,13 +841,50 @@ priv fn Cx.exists_alts_fast_r(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
 
 @overflow(wrap)
 priv fn Cx.eval_exists_r(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
-    if x.b == 1 || x.b == 2 {
-        let rf = cx.exists_range_fast(x, fp, want)
-        if rf >= 0 { return rf }
-    }
-    cx.exists_fast_r(x, fp, 0, want)
+    let (nested, base) = (cx.nested, cx.v.tmp.len())
+    let r = if x.b <= 2 { cx.exists_range_fast(x, fp, want) } else { -1 }
+    if r < 0 { r = cx.exists_fast_r(x, fp, 0, want) }
+    if r == 2 && x.b > 1 { cx.exists_in_order(x, fp, want, nested, base) } else { r }
 }
 
+/// A quantifier with several binders again after an error, now with the first one changing fastest: what
+/// decides may come before the error.
+@inline(never)
+priv fn Cx.exists_in_order(mut cx: Cx, x: Ir, fp: u64, want: bool, nested: u64, base: u64) -> i32 {
+    let first = cx.v.take_err()
+    cx.nested = nested
+    cx.v.tmp.truncate(base)
+    let sets: Vec<u64> = []
+    for i in 0..x.b.to_u64() {
+        let s = try cx.evals(cx.xs[x.a.to_u64() + 3 * i], fp)
+        match move s {
+            .Ok(v) => { sets.push(v) }
+            .Err(_) => {
+                let _ = cx.v.capture_err(move first)
+                return 2
+            }
+        }
+    }
+    let r = try cx.exists_from(x, fp, want, sets, x.b.to_u64())
+    match move r {
+        .Ok(val) => if val { 1 } else { 0 }
+        .Err(e) => {
+            let _ = cx.v.capture_err(move e)
+            2
+        }
+    }
+}
+
+priv fn Cx.exists_from(mut cx: Cx, x: Ir, fp: u64, want: bool, sets: [u64], i: u64) -> bool fails { Stop } {
+    if i == 0 { return cx.evalb(x.c, fp)? == want }
+    let s = sets[i - 1]
+    for j in 0..cx.v.card(s)? {
+        let e = cx.v.nth(s, j)?
+        cx.bind(x.a.to_u64() + 3 * (i - 1), e, fp)?
+        if cx.exists_from(x, fp, want, sets, i - 1)? { return true }
+    }
+    false
+}
 @overflow(wrap)
 priv fn Cx.eval_memo_node(mut cx: Cx, n: u32, x: Ir, fp: u64, is_filter: bool) -> u64 {
     let idx = n.to_u64()
@@ -1582,8 +1619,9 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
                 let i = cx.evalf_r(x.b, fp)
                 return if i == UNDEF { UNDEF } else { cx.part_r(x.a, fp, i) }
             }
+            let (nested, base) = (cx.nested, cx.v.tmp.len())
             let f = cx.arg_r(x.a, fp)
-            if f == UNDEF { return UNDEF }
+            if f == UNDEF { return cx.entry_alone(x.a, fp, x.b, 0, nested, base) }
             let i = cx.arg_r(x.b, fp)
             if i == UNDEF { return UNDEF }
             if i & 7 == T_LAZY {
@@ -1795,9 +1833,9 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             }
             let old = cx.primed
             cx.primed = true
-            let r = cx.evalf(x.a, fp)?
+            let r = cx.evalf_r(x.a, fp)
             cx.primed = old
-            r
+            if r != UNDEF { r } else { fail cx.v.take_err() }
         }
         .CallArg => {
             let old = cx.sp
@@ -1818,9 +1856,9 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
                     if e.rc != 75 { fail e }
                     cx.sp = sp
                     cx.v.tmp.truncate(base)
+                    if !cx.unlisted(x.b, fp)? { fail e }
                     let s = cx.as_set(a)?
                     let c = cx.v.explicit(s)?
-                    if cx.v.set_len(c) == 0 && !cx.is_in_structural(x.b, fp) { fail e }
                     for i in 0..cx.v.set_len(c) { if !cx.is_in_node(cx.v.set_at(c, i), x.b, fp)? { return vbool(false) } }
                     return vbool(true)
                 }
@@ -1994,7 +2032,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             let want = x.op == .SqAct
             let a = cx.alts()
             // Mostly known from what the step writes, unlike the action.
-            let r = cx.unchanged(x.b, fp)?
+            let r = cx.unchanged(x.b, fp) catch { e => { if cx.evalb(x.a, fp)? != want { fail e }; return vbool(want) } }
             if !r {
                 cx.next_alt(mut a)
                 r = cx.evalb(x.a, fp)? == want
@@ -2005,6 +2043,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         .En => vbool(cx.enabled(x.a, fp)?)
         .Cdot => vbool(cx.composed(x.a, x.b, fp)?)
         .FcnOp => {
+            let many = cx.ops[x.a.to_u64()].nparams.to_u64()
             let s = cx.evals(x.b, fp)?
             let d = cx.v.explicit(s)?
             let len = cx.v.set_len(d)
@@ -2012,7 +2051,9 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             for i in 0..len { cx.v.tmp.push(cx.v.set_at(d, i)) }
             let f = closure_val(x.a, cx.frame_up(x.c, fp))
             for i in 0..len {
-                let r = cx.apply_op(f, [cx.v.set_at(d, i)])?
+                let e = cx.v.set_at(d, i)
+                let args: Vec<u64> = if many == 1 { [e] } else { Vec.from_fn(many, { j => cx.v.data[cx.v.obj(e).at + j] }) }
+                let r = cx.apply_op(f, args)?
                 let c = cx.canon(r)?
                 cx.v.tmp.push(c)
             }
@@ -2175,7 +2216,7 @@ priv fn Cx.call_memo_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
             .Err(e) => cx.v.capture_err(move e)
         }
     }
-    let old = cx.sp
+    let (old, nested, base) = (cx.sp, cx.nested, cx.v.tmp.len())
     let at = x.b.to_u64()
     let f = cx.frame(op.nslots, 0)
     let tag = x.a.to_u64() | 0x8000_0000
@@ -2187,7 +2228,7 @@ priv fn Cx.call_memo_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     for i in 0..n {
         let a = cx.xs[at + 1 + i]
         let v = if cx.ir[a.to_u64()].op == .Lam { cx.arg_r(a, fp) } else { cx.evalf_r(a, fp) }
-        if v == UNDEF { cx.sp = old; return UNDEF }
+        if v == UNDEF { return cx.call_lazily(x, op, fp, old, nested, base) }
         if v & 7 == T_OP && !cx.is_pure_op_val(v) { plain = false }
         cx.st[f + i] = v
         if i == 0 { k0 = v } else if i == 1 { k1 = v } else if i == 2 { k2 = v } else { k3 = v }
@@ -2231,7 +2272,7 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
         cx.v.rec_reads.clear()
         cx.v.rec_reads_gen = cx.v.rec_gen
     }
-    let old = cx.sp
+    let (old, nested, base) = (cx.sp, cx.nested, cx.v.tmp.len())
     let f = cx.frame(op.nslots, link)
     let a0: u64 = 0
     let a1: u64 = 0
@@ -2239,7 +2280,7 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     for i in 0..n {
         let an = cx.xs[at + 1 + i]
         let v = cx.evalf_r(an, fp)
-        if v == UNDEF { cx.sp = old; return UNDEF }
+        if v == UNDEF { return cx.call_lazily(x, op, fp, old, nested, base) }
         if v & 7 >= T_LAZY { ok = false }
         cx.st[f + i] = v
         if i == 0 { a0 = v } else { a1 = v }
@@ -2419,17 +2460,102 @@ pub fn Cx.enter_arg(mut cx: Cx, x: Ir, fp: u64) -> (u32, u64) fails { Stop } {
     (op.body, at)
 }
 
+/// The call `x` after one of its arguments failed: that only counts when the body uses it.
+@inline(never)
+priv fn Cx.call_lazily(mut cx: Cx, x: Ir, op: OpDef, fp: u64, sp: u64, nested: u64, base: u64) -> u64 {
+    let _ = cx.v.take_err()
+    cx.sp = sp
+    cx.nested = nested
+    cx.v.tmp.truncate(base)
+    let f = cx.enter(x, op, fp) catch { e => { cx.sp = sp; return cx.v.capture_err(move e) } }
+    let r = cx.evalf_r(op.body, f)
+    cx.sp = sp
+    r
+}
+
+/// Entry `key`, or the value of node `i`, of the function `n` that could not be made as a whole: only what its
+/// definition needs for that entry. Without such a definition the error stands.
+@inline(never)
+pub fn Cx.entry_alone(mut cx: Cx, n: u32, fp: u64, i: u32, key: u64, nested: u64, base: u64) -> u64 {
+    let first = cx.v.take_err()
+    if first.rc != 75 && first.rc != 14 { return cx.v.capture_err(move first) }
+    let sp = cx.sp
+    cx.nested = nested
+    cx.v.tmp.truncate(base)
+    let r = try cx.entry_made(n, fp, i, key)
+    cx.sp = sp
+    match move r {
+        .Ok(v) => if v == UNDEF { cx.v.capture_err(move first) } else { v }
+        .Err(e) => cx.v.capture_err(move e)
+    }
+}
+
+priv fn Cx.entry_made(mut cx: Cx, n: u32, fp: u64, i: u32, key: u64) -> u64 fails { Stop } {
+    let (m, g) = cx.maker(n, fp)?
+    let y = cx.ir[m.to_u64()]
+    if y.op != .Fcn { return UNDEF }
+    let k = if i == NONE { cx.canon(key)? } else { cx.evalc(i, fp)? }
+    if !cx.binds_key(y, k, g)? { return err("Attempted to apply a function to argument ${cx.show(k)}, which is not in its domain")? }
+    cx.evalf(y.c, g)?
+}
+
+/// The expression that makes the value of `n`, with its frame, behind names, calls, LET, IF and entries of
+/// other functions.
+priv fn Cx.maker(mut cx: Cx, n: u32, fp: u64) -> (u32, u64) fails { Stop } {
+    let (f, g) = (n, fp)
+    loop {
+        let y = cx.ir[f.to_u64()]
+        match y.op {
+            .Memo => {
+                g = cx.frame(y.b, 0)
+                f = y.a
+            }
+            .Call => {
+                let op = cx.ops[y.a.to_u64()]
+                g = cx.enter(y, op, g)?
+                f = op.body
+            }
+            .Let => {
+                cx.bind_lets(y, g)
+                f = y.c
+            }
+            .If => { f = if cx.evalb(y.a, g)? { y.b } else { y.c } }
+            .Loc | .Up => {
+                let at = g
+                if y.op == .Up { for _ in 0..y.a { at = cx.st[at - 1] } }
+                at += if y.op == .Up { y.b.to_u64() } else { y.a.to_u64() }
+                let v = cx.st[at]
+                if v & 7 != T_NONE || v == UNDEF { return (f, g) }
+                f = (v >> 35).to_u32()
+                g = (v >> 3) & LINK_BITS
+            }
+            .App => {
+                let (h, at) = cx.maker(y.a, g)?
+                let z = cx.ir[h.to_u64()]
+                if z.op != .Fcn || !cx.binds_entry(z, y.b, g, at)? { return (f, g) }
+                f = z.c
+                g = at
+            }
+            _ => { return (f, g) }
+        }
+    }
+}
+
 /// Calls of constant operators that loop: the result is kept per argument values.
 @overflow(wrap)
 priv fn Cx.call_memo(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
     let n = x.c.to_u64()
-    let old = cx.sp
+    let (old, nested, base) = (cx.sp, cx.nested, cx.v.tmp.len())
     let f = cx.frame(op.nslots, 0)
     let h = mix(x.a.to_u64(), 77)
     let plain = true
     for i in 0..n {
         let a = cx.xs[x.b.to_u64() + 1 + i]
-        let v = if cx.ir[a.to_u64()].op == .Lam { cx.eval(a, fp)? } else { cx.evalf(a, fp)? }
+        let v = if cx.ir[a.to_u64()].op == .Lam { cx.arg_r(a, fp) } else { cx.evalf_r(a, fp) }
+        if v == UNDEF {
+            let r = cx.call_lazily(x, op, fp, old, nested, base)
+            return if r != UNDEF { r } else { fail cx.v.take_err() }
+        }
         if v & 7 == T_OP && !cx.is_pure_op_val(v) { plain = false }
         cx.st[f + i] = v
         h = mix(h, v)
@@ -3015,6 +3141,8 @@ priv fn Cx.has_key(mut cx: Cx, d: u64, i: u64) -> bool fails { Stop } {
     if cx.v.kind(d) == O_RANGE { return i & 7 == T_INT && cx.v.member(i, d)? }
     if n <= 32 {
         for j in 0..n { if cx.v.set_at(d, j) == i { return true } }
+        // Keys that cannot be compared are an error.
+        if i & 7 == T_OBJ { for j in 0..n { let _ = cx.v.eq(cx.v.set_at(d, j), i)? } }
         return false
     }
     if (i & 7) != (cx.v.set_at(d, 0) & 7) || (i & 7) != (cx.v.set_at(d, n - 1) & 7) { return false }
@@ -3104,6 +3232,31 @@ priv fn Cx.is_in(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
 }
 
 /// Whether `n` (looking through Call/Let/Memo/Loc) leads to a Filter or Cup set description.
+/// Whether set `n`, which could not be made, is one that is only tested for elements: a filter over a set that
+/// has no list, or a union with one. Their parts have to be sound all the same.
+priv fn Cx.unlisted(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
+    let sp = cx.sp
+    let (m, g) = cx.maker(n, fp)?
+    let y = cx.ir[m.to_u64()]
+    let r = if y.op == .Filter {
+        let from = cx.xs[y.a.to_u64()]
+        let s = try cx.evals(from, g)
+        match move s {
+            .Ok(v) => !cx.v.listed(v)
+            .Err(e) => { if !cx.unlisted(from, g)? { fail e }; true }
+        }
+    } else if y.op == .Cup {
+        let open = false
+        for part in [y.a, y.b] {
+            let s = try cx.evals(part, g)
+            if s is .Err(e) { if !cx.unlisted(part, g)? { fail e }; open = true }
+        }
+        open
+    } else { false }
+    cx.sp = sp
+    r
+}
+
 priv fn Cx.is_in_structural(cx: Cx, n: u32, fp: u64) -> bool {
     let y = cx.ir[n.to_u64()]
     match y.op {

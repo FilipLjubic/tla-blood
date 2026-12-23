@@ -1452,6 +1452,13 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
     cx.done(.Let, at, pairs.len().to_u32() / 2, body, base, 0, 0)
 }
 
+priv fn Cx.product(mut cx: Cx, sets: [u32]) -> u32 {
+    let base = cx.kids.len()
+    for s in sets { cx.kids.push(s) }
+    let at = cx.xlist(sets.to_vec())
+    cx.done(.Prod, at, sets.len().to_u32(), 0, base, 0, 0)
+}
+
 /// A recursive function definition takes its bound variables as parameters.
 priv fn Cx.fcn_params(mut cx: Cx, op: u32, d: u32) {
     let f = cx.ast.nodes[cx.ast.defs[d.to_u64()].body.to_u64()]
@@ -1866,8 +1873,14 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
         // The function as a value: evaluate it over its whole domain.
         cx.ready(o)?
         let f = cx.ast.nodes[cx.ast.defs[op0.def.to_u64()].body.to_u64()]
-        if nparams != 1 { return cx.unsupported(n, "A recursive function of several arguments as a value")? }
-        let set = cx.lower_at(cx.ast.nodes[cx.ast.extra[f.a.to_u64()].to_u64()].c, op0.ctx, op0.scope)?
+        let sets: Vec<u32> = []
+        for i in 0..f.b {
+            let b = cx.ast.nodes[cx.ast.extra[(f.a + i).to_u64()].to_u64()]
+            let one = cx.lower_at(b.c, op0.ctx, op0.scope)?
+            if b.k == .BindTup { return cx.unsupported(n, "A recursive function with a tuple of names as a value")? }
+            for _ in 0..b.b { sets.push(one) }
+        }
+        let set = if nparams == 1 { sets[0] } else { cx.product(sets) }
         let done = cx.ops[o.to_u64()]
         let base = cx.kids.len()
         cx.kids.push(set)

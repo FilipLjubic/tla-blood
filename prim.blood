@@ -246,7 +246,11 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .Tail => {
             let a = cx.seq(cx.xs[at], fp, "Tail")?
-            if a & 7 == T_STR || cx.seq_len(a) == 0 { return err("Attempted to apply Tail to the empty sequence")? }
+            if a & 7 == T_STR && cx.seq_len(a) > 0 {
+                let t = "${cx.v.names.text(name_of(a))[1..cx.seq_len(a)]}"
+                return vstr(cx.v.names.id(t))
+            }
+            if cx.seq_len(a) == 0 { return err("Attempted to apply Tail to the empty sequence")? }
             let base = cx.v.tmp.len()
             for i in 1..cx.seq_len(a) { cx.v.tmp.push(cx.seq_at(a, i)) }
             cx.v.mk(O_SEQ, base)
@@ -293,6 +297,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .SelectSeq => {
             let a = cx.seq(cx.xs[at], fp, "SelectSeq")?
+            if a & 7 == T_STR { return err("Attempted to apply SelectSeq to a string")? }
             let t = cx.eval(cx.xs[at + 1], fp)?
             let base = cx.v.tmp.len()
             for i in 0..cx.seq_len(a) {
@@ -304,6 +309,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .SortSeq => {
             let a = cx.seq(cx.xs[at], fp, "SortSeq")?
+            if a & 7 == T_STR { return err("Attempted to apply SortSeq to a string")? }
             let t = cx.eval(cx.xs[at + 1], fp)?
             let out: Vec<u64> = []
             for i in 0..cx.seq_len(a) {

@@ -805,8 +805,12 @@ priv fn Cx.act_entry(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop }
 }
 
 /// Gives the bound names of function `y` in frame `g` the argument `i`, when that is in the domain.
-priv fn Cx.binds_entry(mut cx: Cx, y: Ir, i: u32, fp: u64, g: u64) -> bool fails { Stop } {
+pub fn Cx.binds_entry(mut cx: Cx, y: Ir, i: u32, fp: u64, g: u64) -> bool fails { Stop } {
     let v = cx.evalc(i, fp)?
+    cx.binds_key(y, v, g)?
+}
+
+pub fn Cx.binds_key(mut cx: Cx, y: Ir, v: u64, g: u64) -> bool fails { Stop } {
     if y.b > 1 && (cx.v.kind(v) != O_SEQ || cx.v.obj(v).n != y.b) { return false }
     for j in 0..y.b.to_u64() {
         let e = if y.b == 1 { v } else { cx.v.data[cx.v.obj(v).at + j] }

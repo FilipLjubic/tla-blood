@@ -653,7 +653,13 @@ priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
             continue
         }
         let before = cx.trees.misses
-        let _ = cx.act_leaf(r.insts[i.to_u64()], r.roots[i.to_u64()], true)?
+        let got = try cx.act_leaf(r.insts[i.to_u64()], r.roots[i.to_u64()], true)
+        if got is .Err(e) {
+            // Counts when its turn comes, after what the ones before it lead to.
+            if e.rc == RESHAPE { fail e }
+            picked.push(i)
+            continue
+        }
         r.evals[i.to_u64()] += cx.trees.misses - before
         if cx.impure || !cx.trees.dead(r.roots[i.to_u64()], key) { picked.push(i) }
     }
@@ -1766,7 +1772,22 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let rec0 = r.k.rec.len()
     let before = cx.trees.misses
     cx.level = r.rep.depth
-    let leaf = cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])?
+    let got = try cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])
+    let leaf = match move got {
+        .Ok(l) => l
+        .Err(e) => {
+            if e.rc == RESHAPE || cx.out.len() == 0 { fail e }
+            // The successors before the error count first.
+            cx.impure = true
+            let some = cx.keep_leaf(r.roots[i], false)
+            cx.masks(mut r, true)
+            let a = cx.compile(mut r, some, true, false, i)?
+            if cx.outgrown(mut r)? { return 1 }
+            let how = cx.advance(mut r, a, i)?
+            if how != 0 && how != 3 { return how }
+            fail e
+        }
+    }
     r.evals[i] += cx.trees.misses - before
     if cx.outgrown(mut r)? { return 1 }
     let pure = !cx.impure
