@@ -449,7 +449,7 @@ priv fn Cx.restart(mut cx: Cx, mut r: Run) {
 
 /// Sorts the instances by the slot they look at first, those for an element of a set by its bit.
 priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
-    r.k.go = Spots.new(r.s.exact, r.s.w == 2 && !r.symmetric)
+    r.k.go = Spots.new(r.s.w == 1, r.s.w == 2)
     r.k.part = Spots.new(r.s.exact, r.s.w == 2)
     for i in 0..r.cells.len() { let _ = r.k.part.add(i.to_u32()) }
     r.k.gword = []
@@ -1166,13 +1166,13 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
                 r.k.rec.push(sw[0])
                 r.k.rec.push(others)
                 places.push(p - 1 | steps << 32)
-            } else if r.k.go.two {
+            } else if r.s.w <= 2 {
                 r.k.rec.push(p - 1 | steps << 32)
                 r.k.rec.push(others)
-                r.k.rec.push(kw[0])
-                r.k.rec.push(sw[0])
-                r.k.rec.push(kw[1])
-                r.k.rec.push(sw[1])
+                for i in 0..r.s.w {
+                    r.k.rec.push(kw[i])
+                    r.k.rec.push(sw[i])
+                }
             } else {
                 r.k.rec.push(p - 1 | steps << 32)
                 r.k.rec.push(0)
@@ -1184,8 +1184,8 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
                     r.k.rec.push(sw[i])
                     r.k.rec[from + 2] += 1
                 }
-                if r.symmetric { cx.turn(mut r, p, n)? }
             }
+            if r.symmetric { cx.turn(mut r, p, n)? }
             if !outside { m += 1 } else {
                 if need != 0 && r.k.needs[need] > 0 {
                     for i in from..r.k.rec.len() { outer.push(r.k.rec[i]) }
@@ -1415,7 +1415,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
     for i in 0..m + o {
         r.p.gen += 1
         let need = r.k.rec[q]
-        let others = r.k.rec[if r.k.go.two { q + 2 } else { q + 3 }]
+        let others = r.k.rec[if one || r.s.w > 2 { q + 3 } else { q + 2 }]
         let turn: u64 = 0
         for j in 0..r.s.w { r.next[j] = r.s.data[base + j] }
         let place: u64 = 0
@@ -1426,13 +1426,12 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             steps = place >> 32
             place = place & 0xffff_ffff
             q += 4
-        } else if r.k.go.two {
-            r.next[0] = r.next[0] & r.k.rec[q + 3] | r.k.rec[q + 4]
-            r.next[1] = r.next[1] & r.k.rec[q + 5] | r.k.rec[q + 6]
+        } else if r.s.w <= 2 {
+            for j in 0..r.s.w { r.next[j] = r.next[j] & r.k.rec[q + 3 + 2 * j] | r.k.rec[q + 4 + 2 * j] }
             place = r.k.rec[q + 1]
             steps = place >> 32
             place = place & 0xffff_ffff
-            q += 7
+            q += 3 + 2 * r.s.w
         } else {
             place = r.k.rec[q + 1]
             steps = place >> 32
@@ -1444,10 +1443,10 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
                 r.next[x] = r.next[x] & r.k.rec[q + 1] | r.k.rec[q + 2]
                 q += 3
             }
-            if r.symmetric {
-                turn = q
-                q += 1 + r.k.rec[q] + 2 * r.sym.count
-            }
+        }
+        if r.symmetric {
+            turn = q
+            q += 1 + r.k.rec[q] + 2 * r.sym.count
         }
         if cells {
             place = INFINITE
