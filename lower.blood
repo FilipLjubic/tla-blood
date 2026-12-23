@@ -375,7 +375,7 @@ priv fn Cx.config_bind(mut cx: Cx, name: u32, module: str) -> Option<Bind> {
         let q = cx.cfg.consts[i].module
         if q != NONE && cx.v.names.text(q) != module { continue }
         let alias = cx.cfg.consts[i].alias
-        if alias != NONE { return .Some(Bind { k: B_ALIAS, a: alias, b: if q != NONE { NONE } else { 0 }, c: 0 }) }
+        if alias != NONE { return .Some(Bind { k: B_ALIAS, a: alias, b: 0, c: 0 }) }
         let v = cx.cfg.consts[i].value
         return .Some(Bind { k: B_CONST, a: cx.konst(v), b: 0, c: 0 })
     }
@@ -1165,14 +1165,18 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Const { return op.body }
     let list: Vec<u32> = []
     let kids: Vec<u32> = []
+    let primed = false
     list.push(if op.scope == NONE { 0 } else { cx.flevel - op.frame + 1 })
     for i in 0..args.len() {
         let a = args[i]
         let isop = if op.native != NONE { cx.natives[op.native.to_u64()].2 >> i.to_u32() & 1 == 1 } else if op.lam != NONE || selfref { false } else { cx.ast.defs[op.def.to_u64()].params[i].arity > 0 }
         let e = if isop { cx.closure(a)? } else { cx.lower_at(a.node, a.ctx, a.scope)? }
+        if cx.ir[e.to_u64()].lvl >= 2 { primed = true }
         list.push(e)
         kids.push(e)
     }
+    // The operator may assign to a primed argument.
+    if primed && op.native == NONE && op.state == 2 && op.fl & FL_REC == 0 && !selfref { return cx.expand(o, args)? }
     let base = cx.kids.len()
     for k in kids { cx.kids.push(k) }
     let at = cx.xlist(list)

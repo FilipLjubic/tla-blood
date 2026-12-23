@@ -422,6 +422,7 @@ pub fn Vals.set_len(v: Vals, s: u64) -> u64 {
     if o.kind == O_RANGE { (int_of(v.data[o.at + 1]) - int_of(v.data[o.at]) + 1).to_u64() } else { o.n.to_u64() }
 }
 
+@overflow(wrap)
 pub fn Vals.set_at(v: Vals, s: u64, i: u64) -> u64 {
     let o = v.objs[s >> 3]
     if o.kind == O_RANGE { v.data[o.at] + (i << 3) } else { v.data[o.at + i] }
@@ -573,6 +574,7 @@ pub fn Vals.finite(v: Vals, s: u64) -> bool {
 }
 
 /// The i-th element, 0 <= i < card. In TLC's order except for SUBSET.
+@overflow(wrap)
 pub fn Vals.nth(mut v: Vals, s: u64, i: u64) -> u64 fails { Stop } {
     let o = v.objs[s >> 3]
     if o.kind == O_RANGE { return v.data[o.at] + (i << 3) }

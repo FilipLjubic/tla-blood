@@ -13,9 +13,13 @@ pub struct Space {
     word: Vec<u32>
     shift: Vec<u32>
     width: Vec<u32>
-    /// Words the states are compared by, when that is not the state itself.
+    /// What the states are compared by, when that is not the state itself.
     keys: Vec<u64>
     kwords: u64
+    sym: Sym
+    view_root: u64
+    view_vals: Dict
+    canon: Vec<u32>
 }
 
 pub struct Report {
@@ -37,7 +41,7 @@ priv fn bits_for(n: u64) -> u32 {
 priv fn Space.new() -> Space {
     Space {
         words: 0, data: [], n: 0, parent: [], table: Vec.filled(1 << 12, 0), mask: (1 << 12) - 1, word: [], shift: [], width: [], keys: [],
-        kwords: 0
+        kwords: 0, sym: Sym.new(), view_root: 0, view_vals: Dict { vals: [], table: [] }, canon: []
     }
 }
 
@@ -152,6 +156,10 @@ priv fn Cx.relayout(mut cx: Cx, mut s: Space) {
         s.pack(old, id * cx.ns, mut out)
         for x in out { s.data.push(x) }
     }
+    if s.sym.count > 0 && s.kwords > 0 {
+        // Compared by permuted codes, which do not depend on the layout.
+        return
+    }
     if s.kwords == 0 {
         s.table = Vec.filled(s.table.len(), 0)
         for id in 0..s.n {
@@ -168,6 +176,31 @@ priv fn Cx.fault(mut cx: Cx, mut r: Report, status: str, name: str, msg: str, rc
     r.rc = rc
 }
 
+/// What the state in `cs` is compared by.
+priv fn Cx.key_of(mut cx: Cx, mut s: Space, memo: bool, mut out: Vec<u64>) fails { Stop } {
+    out.clear()
+    if cx.plan.view.node != NONE {
+        let l = if memo { cx.trees.walk(s.view_root, cx.cs) } else { 0 }
+        if l == 0 {
+            cx.fresh_eval()
+            let v = cx.evalc(cx.plan.view.node, cx.plan.view.fp)?
+            l = LEAF | s.view_vals.id(v)
+            if memo && !cx.impure { cx.learn(s.view_root, l) }
+        }
+        out.push(l.to_u64())
+        return
+    }
+    let c = std.mem.replace(mut s.canon, [])
+    cx.canonical(mut s.sym, cx.cs, mut c)?
+    // Two codes per word.
+    let i: u64 = 0
+    while i < c.len() {
+        out.push(c[i].to_u64() | if i + 1 < c.len() { c[i + 1].to_u64() << 32 } else { 0 })
+        i += 2
+    }
+    s.canon = move c
+}
+
 /// Error raised while evaluating a property: exit code 76 instead of 75.
 priv fn in_inv(e: Stop) -> Stop { Stop { rc: if e.rc == 75 { 76 } else { e.rc }, msg: e.msg.clone() } }
 
@@ -179,6 +212,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Report fails { Stop } {
     cx.init = true
     cx.sink = SINK_INIT
     cx.nxt = Vec.filled(nv, UNDEF)
+    cx.left = nv
     cx.inits.clear()
     cx.conts.clear()
     let k = NONE
@@ -202,18 +236,28 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Report fails { Stop } {
     let sp = Space.new()
     sp.layout(cx)
     let words: Vec<u64> = []
+    let key: Vec<u64> = []
+    let keyed = cx.plan.view.node != NONE || cx.plan.symmetry != UNDEF
+    if cx.plan.view.node != NONE {
+        sp.kwords = 1
+        sp.view_root = cx.trees.root()
+        sp.view_vals = Dict { vals: [], table: Vec.filled(16, 0) }
+    } else if keyed {
+        cx.make_sym(mut sp.sym)?
+        sp.kwords = (cx.ns + 1) / 2
+    }
     let invs: Vec<Act> = []
     let inv_of: Vec<u32> = []
     for i in 0..cx.plan.invs.len() {
         let before = invs.len()
         let a = cx.plan.invs[i]
-        cx.split_and(a.node, a.fp, 0, mut invs)?
+        cx.split_and(a.node, a.fp, a.size, mut invs)?
         for _ in before..invs.len() { inv_of.push(cx.plan.inv_names[i]) }
     }
     let cons: Vec<Act> = []
     for i in 0..cx.plan.constraints.len() {
         let a = cx.plan.constraints[i]
-        cx.split_and(a.node, a.fp, 0, mut cons)?
+        cx.split_and(a.node, a.fp, a.size, mut cons)?
     }
     cx.sp0 = cx.sp
     let next = cx.plan.next.clone()
@@ -241,7 +285,10 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Report fails { Stop } {
         let fresh = true
         if ok {
             sp.pack(cx.cs, 0, mut words)
-            fresh = sp.add(words, words, NONE).1
+            if keyed {
+                cx.key_of(mut sp, memo, mut key)?
+                fresh = sp.add(words, key, NONE).1
+            } else { fresh = sp.add(words, words, NONE).1 }
         }
         if !fresh { continue }
         for c in 0..invs.len() {
@@ -310,8 +357,13 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Report fails { Stop } {
                         ok = cx.succ_holds(leaf_writes(cx.trees.lv, p, writes), cons, con_roots, memo)? == NONE
                     }
                     if ok {
-                        let (_, is_new) = sp.add(words, words, id.to_u32())
-                        new = is_new
+                        if keyed {
+                            let ws = leaf_writes(cx.trees.lv, p, writes)
+                            let old = cx.swap_in(ws)
+                            cx.key_of(mut sp, memo, mut key)?
+                            cx.swap_out(ws, old)
+                            new = sp.add(words, key, id.to_u32()).1
+                        } else { new = sp.add(words, words, id.to_u32()).1 }
                     }
                     if new && invs.len() > 0 {
                         let bad = cx.succ_holds(leaf_writes(cx.trees.lv, p, writes), invs, inv_roots, memo) catch { Stop { rc, msg } => { fail in_inv(Stop { rc, msg: msg.clone() }) } }
@@ -367,12 +419,7 @@ priv fn leaf_writes(lv: Vec<u32>, p: u64, n: u64) -> Vec<u32> {
 
 /// First of the formulas that is false in the successor with these writes, or NONE.
 priv fn Cx.succ_holds(mut cx: Cx, ws: Vec<u32>, forms: Vec<Act>, roots: Vec<u64>, memo: bool) -> u32 fails { Stop } {
-    let n = ws.len() / 2
-    let old: Vec<u32> = Vec.with_capacity(n)
-    for j in 0..n {
-        old.push(cx.cs[ws[2 * j].to_u64()])
-        cx.cs[ws[2 * j].to_u64()] = ws[2 * j + 1]
-    }
+    let old = cx.swap_in(ws)
     let bad = NONE
     for c in 0..forms.len() {
         if !cx.holds(forms[c], roots[c], false, memo)? {
@@ -380,6 +427,19 @@ priv fn Cx.succ_holds(mut cx: Cx, ws: Vec<u32>, forms: Vec<Act>, roots: Vec<u64>
             break
         }
     }
-    for j in 0..n { cx.cs[ws[2 * j].to_u64()] = old[j] }
+    cx.swap_out(ws, old)
     bad
 }
+
+/// Applies writes to `cs` and returns what was there.
+priv fn Cx.swap_in(mut cx: Cx, ws: Vec<u32>) -> Vec<u32> {
+    let n = ws.len() / 2
+    let old: Vec<u32> = Vec.with_capacity(n)
+    for j in 0..n {
+        old.push(cx.cs[ws[2 * j].to_u64()])
+        cx.cs[ws[2 * j].to_u64()] = ws[2 * j + 1]
+    }
+    old
+}
+
+priv fn Cx.swap_out(mut cx: Cx, ws: Vec<u32>, old: Vec<u32>) { for j in 0..old.len() { cx.cs[ws[2 * j].to_u64()] = old[j] } }

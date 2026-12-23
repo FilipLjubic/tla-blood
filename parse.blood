@@ -157,7 +157,7 @@ priv const OPS: [OpRow; 88] = [
     OpRow { name: "\\", lo: 8, hi: 8 }, OpRow { name: "\\cap", lo: 8, hi: 8 }, OpRow { name: "\\cup", lo: 8, hi: 8 },
     OpRow { name: "..", lo: 9, hi: 9 }, OpRow { name: "...", lo: 9, hi: 9 }, OpRow { name: "!!", lo: 9, hi: 13 },
     OpRow { name: "??", lo: 9, hi: 13 }, OpRow { name: "%%", lo: 10, hi: 11 }, OpRow { name: "##", lo: 9, hi: 13 },
-    OpRow { name: "$", lo: 9, hi: 13 }, OpRow { name: "$$", lo: 9, hi: 13 }, OpRow { name: "\\sqcap", lo: 9, hi: 13 },
+    OpRow { name: "$$", lo: 9, hi: 13 }, OpRow { name: "$$$$", lo: 9, hi: 13 }, OpRow { name: "\\sqcap", lo: 9, hi: 13 },
     OpRow { name: "\\sqcup", lo: 9, hi: 13 }, OpRow { name: "\\uplus", lo: 9, hi: 13 },
     OpRow { name: "\\wr", lo: 9, hi: 14 }, OpRow { name: "+", lo: 10, hi: 10 }, OpRow { name: "++", lo: 10, hi: 10 },
     OpRow { name: "(+)", lo: 10, hi: 10 }, OpRow { name: "%", lo: 10, hi: 11 }, OpRow { name: "|", lo: 10, hi: 11 },
@@ -865,6 +865,12 @@ priv fn Parser.definition(mut p: Parser, local: bool) -> u32 fails { SyntaxErr }
     at
 }
 
+/// `ASSUME N == e` and `THEOREM N == e` also define N.
+priv fn Parser.named_formula(mut p: Parser, name: u32, body: u32) -> u32 {
+    p.ast.defs.push(Def { name, params: [], body, inst: NONE, local: false, fcn: false, selfref: false, loc: p.ast.nodes[body.to_u64()].loc })
+    p.ast.defs.len().to_u32() - 1
+}
+
 /// Theorems and their proofs carry nothing a model checker uses.
 priv fn Parser.skip_theorem(mut p: Parser, col: u32) {
     loop {
@@ -930,9 +936,12 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
                 break
             }
         } else if p.eat("ASSUME") || p.eat("ASSUMPTION") || p.eat("AXIOM") {
-            if p.peek().kind == .Ident && p.ahead_is(1, "==") { p.pos += 2 }
+            let named = p.peek().kind == .Ident && p.ahead_is(1, "==")
+            let name = p.peek().name
+            if named { p.pos += 2 }
             let body = p.expr(0)?
             m.units.push(.Assume { body })
+            if named { m.units.push(.Def { id: p.named_formula(name, body) }) }
         } else if p.eat("RECURSIVE") { p.skip_recursive()? } else if p.eat("INSTANCE") {
             let id = p.instance()?
             m.units.push(.Inst { id, local: false })
@@ -948,6 +957,15 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
             let id = p.definition(false)?
             m.units.push(.Def { id })
         } else if p.eat("THEOREM") || p.eat("LEMMA") || p.eat("PROPOSITION") || p.eat("COROLLARY") || p.eat("USE") || p.eat("HIDE") {
+            if p.peek().kind == .Ident && p.ahead_is(1, "==") && !p.ahead_is(2, "ASSUME") {
+                let from = p.pos
+                p.pos += 2
+                let r = try p.expr(0)
+                match move r {
+                    .Ok(body) => m.units.push(.Def { id: p.named_formula(p.toks[from].name, body) })
+                    .Err(_) => p.pos = from
+                }
+            }
             p.skip_theorem(t.col)
         } else {
             fail p.error("a definition or declaration")

@@ -100,6 +100,7 @@ priv fn Cx.from_seq(mut cx: Cx, xs: [u64]) -> u64 fails { Stop } {
 /// Deterministic pseudo random number below `n`.
 @overflow(wrap)
 priv fn Cx.random(mut cx: Cx, n: u64) -> u64 {
+    cx.impure = true
     cx.seed = cx.seed * 6364136223846793005 + 1442695040888963407
     mix(cx.seed, 0x5555) % n
 }
@@ -275,6 +276,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .JavaTime => vint(0)
         .TLCGet => {
+            cx.impure = true
             let k = cx.evalf(cx.xs[at], fp)?
             if k & 7 == T_INT {
                 if cx.regs.get_cloned(k) is .Some(r) { return r }
@@ -291,6 +293,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             err("TLCGet(\"$n\") is not supported")?
         }
         .TLCSet => {
+            cx.impure = true
             let k = cx.evalf(cx.xs[at], fp)?
             let r = cx.evalc(cx.xs[at + 1], fp)?
             if k & 7 == T_INT { cx.regs.insert(k, r) }
@@ -667,6 +670,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
 }
 
 pub fn Cx.print(mut cx: Cx, line: str) {
+    cx.impure = true
     cx.printed.push(line)
     cx.printed.push("\n")
 }

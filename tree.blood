@@ -75,6 +75,7 @@ pub fn Cx.fresh_eval(mut cx: Cx) {
     cx.sp = cx.sp0
     cx.v.tmp.clear()
     cx.primed = false
+    cx.impure = false
 }
 
 /// The successors of the state in `cs` by action `a`, as a leaf.
@@ -89,6 +90,9 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
     cx.out.clear()
     cx.sink = SINK_NEXT
     cx.given = false
+    // An error may have left some of them assigned.
+    for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
+    cx.left = cx.nxt.len()
     let _ = cx.act(a.node, a.fp, NONE)?
     if !memo { cx.trees.lv.truncate(2) }
     let at = cx.trees.lv.len().to_u32()
@@ -110,7 +114,7 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
         from = e.to_u64()
     }
     let leaf = LEAF | at
-    if memo { cx.learn(root, leaf) }
+    if memo && !cx.impure { cx.learn(root, leaf) }
     leaf
 }
 
@@ -125,6 +129,6 @@ pub fn Cx.holds(mut cx: Cx, a: Act, root: u64, given: bool, memo: bool) -> bool 
     cx.given = given
     let r = cx.evalb(a.node, a.fp)?
     cx.given = false
-    if memo { cx.learn(root, if r { LEAF | 1 } else { LEAF }) }
+    if memo && !cx.impure { cx.learn(root, if r { LEAF | 1 } else { LEAF }) }
     r
 }

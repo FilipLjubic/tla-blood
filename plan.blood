@@ -6,7 +6,7 @@ priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
     let n = cx.top(name)?
     cx.wrap(n)
     let size = cx.nslots
-    (Act { node: n, fp: cx.frame(size, 0) }, size)
+    (Act { node: n, size, fp: cx.frame(size, 0) }, size)
 }
 
 priv fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
@@ -73,7 +73,7 @@ priv fn Cx.split_or(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
         cx.bind_lets(x, fp)
         return cx.split_or(x.c, fp, size, mut out)?
     }
-    out.push(Act { node: n, fp })
+    out.push(Act { node: n, size, fp })
 }
 
 /// Splits a state formula into conjuncts.
@@ -100,7 +100,7 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
             return cx.split_and(op.body, f, op.nslots, mut out)?
         }
     }
-    out.push(Act { node: n, fp })
+    out.push(Act { node: n, size, fp })
 }
 
 /// One conjunct of the specification formula.
@@ -111,7 +111,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         return
     }
     if x.lvl <= 1 {
-        cx.plan.init.push(Act { node: n, fp })
+        cx.plan.init.push(Act { node: n, size, fp })
         return
     }
     if x.op == .All && cx.fixed_binders(x, fp)? {
@@ -133,9 +133,10 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         }
     }
     if x.op == .Wf || x.op == .Sf {
-        cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: Act { node: x.a, fp }, act: Act { node: x.b, fp } })
+        cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: Act { node: x.a, size, fp }, act: Act { node: x.b, size, fp } })
         return
     }
+    if x.op == .If && cx.ir[x.a.to_u64()].lvl == 0 { return cx.spec_part(if cx.evalb(x.a, fp)? { x.b } else { x.c }, fp, size)? }
     if x.op == .Imp && cx.ir[x.a.to_u64()].lvl == 0 {
         if cx.evalb(x.a, fp)? { cx.spec_part(x.b, fp, size)? }
         return
@@ -151,7 +152,7 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
         return
     }
     if x.lvl <= 1 {
-        cx.plan.implied_init.push(Act { node: n, fp })
+        cx.plan.implied_init.push(Act { node: n, size, fp })
         return
     }
     if x.op == .All && cx.fixed_binders(x, fp)? {
@@ -165,16 +166,16 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
     if x.op == .Always {
         let a = cx.ir[x.a.to_u64()]
         if a.op == .SqAct {
-            cx.plan.implied.push(Act { node: x.a, fp })
+            cx.plan.implied.push(Act { node: x.a, size, fp })
             return
         }
         if a.lvl <= 1 {
-            cx.plan.invs.push(Act { node: x.a, fp })
+            cx.plan.invs.push(Act { node: x.a, size, fp })
             cx.plan.inv_names.push(name)
             return
         }
     }
-    cx.plan.live.push(Act { node: n, fp })
+    cx.plan.live.push(Act { node: n, size, fp })
 }
 
 /// Fills `cx.plan` from the configuration.

@@ -743,22 +743,110 @@ pub fn Cx.same(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
 
 priv fn Cx.is_in(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
     let e = cx.eval(a, fp)?
+    cx.is_in_node(e, b, fp)?
+}
+
+/// Whether value `e` is in the set that node `b` describes.
+priv fn Cx.is_in_node(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop } {
     let y = cx.ir[b.to_u64()]
     if y.op == .Filter {
         // Test the predicate instead of building the set.
         let t = y.a.to_u64()
-        if !cx.is_in_value(e, cx.xs[t], fp)? { return false }
+        if !cx.is_in_node(e, cx.xs[t], fp)? { return false }
         let c = cx.canon(e)?
         cx.bind(t, c, fp)?
         return cx.evalb(y.c, fp)?
     }
-    if y.op == .Cup { return cx.is_in_value(e, y.a, fp)? || cx.is_in_value(e, y.b, fp)? }
-    cx.is_in_value(e, b, fp)?
+    if y.op == .Cup { return cx.is_in_node(e, y.a, fp)? || cx.is_in_node(e, y.b, fp)? }
+    if y.op == .Const { return cx.member(e, cx.consts[y.a.to_u64()])? }
+    let sp = cx.sp
+    let base = cx.v.tmp.len()
+    let r = try cx.evalf(b, fp)
+    match move r {
+        .Ok(s) => cx.member(e, s)?
+        .Err(x) => {
+            // The set itself cannot be built, for example [S -> {n \in Nat : n > 0}].
+            if x.rc != 75 { fail x }
+            cx.sp = sp
+            cx.v.tmp.truncate(base)
+            cx.is_in_parts(e, y, fp, x)?
+        }
+    }
 }
 
-priv fn Cx.is_in_value(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop } {
-    let s = cx.evalf(b, fp)?
-    cx.member(e, s)?
+priv fn Cx.is_in_parts(mut cx: Cx, e: u64, y: Ir, fp: u64, x: Stop) -> bool fails { Stop } {
+    match y.op {
+        .Memo => {
+            let old = cx.sp
+            let f = cx.frame(y.b, 0)
+            let r = cx.is_in_node(e, y.a, f)?
+            cx.sp = old
+            r
+        }
+        .FcnSet => {
+            let s = cx.evals(y.a, fp)?
+            let d = cx.domain(e)?
+            if !cx.v.eq(d, s)? { return false }
+            for i in 0..cx.v.set_len(d) {
+                let p = cx.index(e, cx.v.set_at(d, i))?
+                if !cx.is_in_node(p, y.b, fp)? { return false }
+            }
+            true
+        }
+        .RecSet => {
+            let d = cx.domain(e)?
+            if cx.v.set_len(d) != y.b.to_u64() { return false }
+            for i in 0..y.b.to_u64() {
+                let at = y.a.to_u64() + 2 * i
+                if !cx.v.member(vstr(cx.xs[at]), d)? { return false }
+                let p = cx.index(e, vstr(cx.xs[at]))?
+                if !cx.is_in_node(p, cx.xs[at + 1], fp)? { return false }
+            }
+            true
+        }
+        .Prod => {
+            let d = cx.domain(e)?
+            if d != cx.v.range(1, y.b.to_i64()) { return false }
+            for i in 0..y.b.to_u64() {
+                let p = cx.index(e, vint(i.to_i64() + 1))?
+                if !cx.is_in_node(p, cx.xs[y.a.to_u64() + i], fp)? { return false }
+            }
+            true
+        }
+        .Subset => {
+            let c = cx.canon(e)?
+            let s = cx.v.explicit(c)?
+            for i in 0..cx.v.set_len(s) { if !cx.is_in_node(cx.v.set_at(s, i), y.a, fp)? { return false } }
+            true
+        }
+        .B => {
+            if cx.fns[y.a.to_u64()] != .Seq { fail Stop { rc: x.rc, msg: x.msg.clone() } }
+            let c = cx.canon(e)?
+            if cx.v.kind(c) != O_SEQ { return false }
+            for i in 0..cx.v.obj(c).n.to_u64() { if !cx.is_in_node(cx.v.data[cx.v.obj(c).at + i], cx.xs[y.b.to_u64()], fp)? { return false } }
+            true
+        }
+        .Diff => cx.is_in_node(e, y.a, fp)? && !cx.is_in_node(e, y.b, fp)?
+        .Cap => cx.is_in_node(e, y.a, fp)? && cx.is_in_node(e, y.b, fp)?
+        .Call => {
+            let op = cx.ops[y.a.to_u64()]
+            let old = cx.sp
+            let f = cx.enter(y, op, fp)?
+            let r = cx.is_in_node(e, op.body, f)?
+            cx.sp = old
+            r
+        }
+        .Loc => {
+            let v = cx.st[fp + y.a.to_u64()]
+            if v & 7 != T_NONE || v == UNDEF { fail Stop { rc: x.rc, msg: x.msg.clone() } }
+            cx.is_in_node(e, (v >> 35).to_u32(), (v >> 3) & LINK_BITS)?
+        }
+        .Let => {
+            cx.bind_lets(y, fp)
+            cx.is_in_node(e, y.c, fp)?
+        }
+        _ => fail Stop { rc: x.rc, msg: x.msg.clone() }
+    }
 }
 
 /// Membership of a possibly lazy value.
