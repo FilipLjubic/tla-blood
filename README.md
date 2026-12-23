@@ -2,7 +2,7 @@
 
 A TLA+ model checker. It is the checking core of [ttla](https://github.com/voiys/tiger-tla) 0.16.0, rewritten in [Blood](https://github.com/anomalyco/blood).
 
-Across 171 models from ttla's speed tests, it gives the same results in about a third of the CPU time: 10.8 s instead of 30.6 s. On the four of them where ttla counts states differently from TLC, ttlab matches TLC.
+Across 171 models from ttla's speed tests, it gives the same results in well under half the CPU time: 11.5 s instead of 30.8 s. On the four of them where ttla counts states differently from TLC, ttlab matches TLC.
 
 ## Build and run
 
@@ -34,7 +34,7 @@ The options and exit codes are ttla's. The JSON line has the same fields, withou
 
 ### Faster build
 
-A profile-guided build is about 8% faster. Run some models of your own with the first binary below, then rebuild from the profile:
+A profile-guided build is about 9% faster. Run some models of your own with the first binary below, then rebuild from the profile:
 
 ```sh
 ./build.sh /tmp/ttlab-learn --opt 3 --lto thin --pgo generate=/tmp/runs
@@ -59,14 +59,14 @@ CPU time on one core of an Apple M5 Pro, ttla and ttlab taking turns, best of th
 
 | | Models | ttla | ttlab | Faster, total time | Faster, average model |
 |---|---:|---:|---:|---:|---:|
-| All models | 171 | 30.6 s | 10.8 s | 2.8x | 2.8x |
-| Models that take ttla 20 ms or more | 73 | 30.0 s | 10.5 s | 2.9x | 3.7x |
-| All models, built with a profile | 171 | 30.3 s | 10.0 s | 3.0x | 3.0x |
+| All models | 171 | 30.8 s | 11.5 s | 2.7x | 2.7x |
+| Models that take ttla 20 ms or more | 73 | 30.2 s | 11.2 s | 2.7x | 3.7x |
+| All models, built with a profile | 171 | 30.5 s | 10.5 s | 2.9x | 2.9x |
 
 - The other models are small and mostly measure startup time.
-- Nine short models are slower than in ttla. The worst are Barriers (127 ms instead of 36), MCVoting (29 instead of 13) and GameOfLife (22 instead of 13).
-- Memory: the largest model takes 436 MB (410 in ttla). Medium-sized models can take much more than in ttla: FastPaxos 206 MB instead of 18, MCNanoMedium 290 instead of 68.
-- ttla can use all cores and ttlab cannot. With 18 cores ttla finishes the larger models sooner: MCBoulanger takes ttla 0.2 s and ttlab 1.1 s.
+- Seven short models are slower than in ttla. The worst are Barriers (120 ms instead of 36), MCVoting (27 instead of 13) and GameOfLife (23 instead of 13).
+- Memory: adding up the peak for each of the 171 models gives 2.7 GB for ttlab and 4.7 GB for ttla. The model with the most states takes 349 MB instead of 410. Seven models still take more than in ttla, including MCNanoMedium (133 MB instead of 68) and FastPaxos (70 instead of 18), mostly because of what ttlab remembers about steps, and MCBoulanger (244 instead of 211).
+- ttla can use all cores and ttlab cannot. With 18 cores ttla finishes the larger models sooner: MCBoulanger takes ttla 0.2 s and ttlab 1.5 s.
 - The profile was recorded on 159 of the 171 models, which make up nearly all of the time. Expect less from it on other specs.
 - 21 of the models stop at a violation. Both programs report the same violation at the same depth, though state counts at that point can differ.
 - One model from ttla's speed tests is left out. EWD998ChanTrace reads a recorded trace that ttla's repository does not include. With the recording from tlaplus/examples ttla takes 17 s and ttlab 0.01 s, with the same 659 states.
