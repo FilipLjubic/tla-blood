@@ -49,7 +49,6 @@ Everything a TLC configuration file can ask for: invariants, deadlock, temporal 
 
 These parts of ttla are not here:
 
-- several workers: `-workers` is accepted, but the search uses one core
 - simulation, checkpoints, state graph dumps, trace files and `-DTLA-Library`
 - the GPU and symbolic checkers, the PlusCal translator, the language server, the MCP server and the debugger
 
@@ -65,11 +64,33 @@ CPU time on one core of an Apple M5 Pro, ttla and ttlab taking turns, best of th
 
 - The other models are small and mostly measure startup time.
 - Seven short models are slower than in ttla. The worst are Barriers (120 ms instead of 36), MCVoting (27 instead of 13) and GameOfLife (23 instead of 13).
-- Memory: adding up the peak for each of the 171 models gives 2.7 GB for ttlab and 4.7 GB for ttla. The model with the most states takes 349 MB instead of 410. Seven models still take more than in ttla, including MCNanoMedium (133 MB instead of 68) and FastPaxos (70 instead of 18), mostly because of what ttlab remembers about steps, and MCBoulanger (244 instead of 211).
-- ttla can use all cores and ttlab cannot. With 18 cores ttla finishes the larger models sooner: MCBoulanger takes ttla 0.2 s and ttlab 1.5 s.
+- Memory: adding up the peak for each of the 171 models gives 2.7 GB for ttlab and 4.7 GB for ttla. The model with the most states takes 349 MB instead of 410. Seven models still take more than in ttla, including MCNanoMedium (133 MB instead of 68) and FastPaxos (70 instead of 18), mostly because of what ttlab remembers about steps, and MCBoulanger (216 instead of 213).
 - The profile was recorded on 159 of the 171 models, which make up nearly all of the time. Expect less from it on other specs.
 - 21 of the models stop at a violation. Both programs report the same violation at the same depth, though state counts at that point can differ.
 - One model from ttla's speed tests is left out. EWD998ChanTrace reads a recorded trace that ttla's repository does not include. With the recording from tlaplus/examples ttla takes 17 s and ttlab 0.01 s, with the same 659 states.
+
+### Several workers
+
+Pass `-workers N` or `-workers auto` to use several threads. The default is 1.
+
+Wall time in ms, best of three runs on an Apple M5 Pro with 18 cores, against ttla 0.16.0:
+
+| Model | ttla 1 | ttla 6 | ttla 18 | ttlab 1 | ttlab 6 | ttlab 18 |
+|---|---:|---:|---:|---:|---:|---:|
+| MCBoulanger | 2293 | 490 | 228 | 1693 | 585 | 342 |
+| SlushMedium | 2704 | 596 | 269 | 1224 | 480 | 297 |
+| MCKVSSafetySmall | 1375 | 321 | 157 | 451 | 196 | 129 |
+| MultiPaxos_MC_small | 778 | 201 | 136 | 240 | 164 | 178 |
+| MCNanoMedium | 1003 | 316 | 306 | 938 | 892 | 880 |
+| FastPaxos | 984 | 197 | 127 | 407 | 437 | 422 |
+| MCCheckpointCoordination | 1436 | 381 | 230 | 590 | 670 | 651 |
+
+- Workers help where the trees answer nearly everything. With 18 workers, MCBoulanger finishes 5x sooner than with one, SlushMedium 4x, and MCKVSSafetySmall 3.5x.
+- Where many steps still need the evaluator (the last three rows), workers do not help. With 18 workers, ttla is 3 to 4 times faster than ttlab there.
+- ttlab measures as it goes and stays on one worker while that is faster. Across the 171 models, the most any lost with 18 workers was about 120 ms (MCCheckpointCoordination).
+- Models with temporal properties, operators such as `TLCSet`, `TLCGet` and `RandomElement`, or a `VIEW` that does more than select variables always use one worker.
+- More workers take more memory. With 18, MCBoulanger peaks at 296 MB instead of 216, and SlushMedium at 481 MB instead of 365.
+- The states, counts and verdict match one worker, except that a run that stops at a violation can report different state counts and, rarely, another violating state at the same depth.
 
 ## How it works
 
@@ -78,6 +99,7 @@ CPU time on one core of an Apple M5 Pro, ttla and ttlab taking turns, best of th
 3. While the evaluator computes a step, it notes which bits it reads. The result goes into a decision tree over those bits.
 4. The next state with the same bits gets its successors from the tree, without evaluating anything. `kern.blood` runs this loop.
 5. Anything the trees cannot hold goes back to the evaluator.
+6. With several workers, each level of the search is split into pieces so workers can follow the trees on their own. States the trees cannot answer go to one thread running the evaluator, and new states are numbered in the same order as with one worker.
 
 `--no-memo` turns the trees off, which is slow but useful for testing. `--stats` shows how often they helped.
 
@@ -86,7 +108,7 @@ CPU time on one core of an Apple M5 Pro, ttla and ttlab taking turns, best of th
 | `lex`, `parse`, `scope`, `cfg`, `bundled` | read the spec, its modules and its configuration |
 | `lower`, `ir`, `plan` | turn definitions into operations and decide what to check |
 | `eval`, `prim`, `val`, `sets`, `graphs` | the exact evaluator, built-in operators and values |
-| `act`, `pair`, `tree`, `kern`, `run` | steps, decision trees and the search |
+| `act`, `pair`, `tree`, `kern`, `crew`, `run` | steps, decision trees and the search |
 | `sym`, `live`, `trace` | symmetry, temporal properties and counterexamples |
 
 ## Known differences from TLC
