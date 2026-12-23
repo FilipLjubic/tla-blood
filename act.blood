@@ -959,7 +959,7 @@ priv fn Cx.moved_on(mut cx: Cx) {
 }
 
 /// Whether the order in which successors are found makes a difference.
-pub fn Cx.ordered(cx: Cx) -> bool { cx.plan.view.node != NONE && cx.sink != SINK_ANY }
+pub fn Cx.ordered(cx: Cx) -> bool { (cx.init || cx.plan.view.node != NONE) && cx.sink != SINK_ANY }
 
 /// \E over binder `i` and those after it, or those before it when the order matters: in TLC the first one
 /// changes fastest.
@@ -1155,7 +1155,7 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.init = false
     let r = try cx.act(a, fp, NONE)
     if cx.ahead || given { cx.take_back(kept) }
-    cx.ahead = ahead || primed && !given && !init
+    cx.ahead = ahead || init || primed && !given
     cx.put_forth(held)
     cx.nxt = move nxt
     cx.left = left
