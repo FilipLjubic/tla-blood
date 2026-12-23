@@ -148,7 +148,7 @@ priv fn bits_for(n: u64) -> u32 {
 priv fn Run.new(memo: bool) -> Run {
     Run {
         k: Kern {
-            w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), step: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
+            w: 1, go: Spots.new(true, false), ok: Spots.new(true, false), part: Spots.new(true, false), step: Spots.new(true, false), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
         s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], look_by: [], put_by: [], watched: 0, cells: [], croots: [], cfrom: Map.new(), end: Ending { under: INFINITE, fell: false }, trail: [], under: INFINITE, ckeep: [], twins: Twins { words: [], count: 0, table: [], used: [] }, cput: [],
@@ -311,7 +311,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     }
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
-    r.k.ok = Spots.new_set(r.s.exact, 1 << 16)
+    r.k.ok = Spots.new_set(r.s.exact, r.s.w == 2, 1 << 16)
     for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
     // Paths that listed a set do not know of its new chunk, nor does what is known about steps.
     if short {
@@ -328,7 +328,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
 priv fn Run.void(mut r: Run) {
     r.epoch += 1
     r.k.rec.truncate(1)
-    r.k.step = Spots.new_set(r.s.exact, 1 << 12)
+    r.k.step = Spots.new_set(r.s.exact, r.s.w == 2, 1 << 12)
 }
 
 /// Clears everything that was learned about the state parts that instances and checks depend on.
@@ -445,8 +445,8 @@ priv fn Cx.restart(mut cx: Cx, mut r: Run) {
 
 /// Sorts the instances by the slot they look at first, those for an element of a set by its bit.
 priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
-    r.k.go = Spots.new(r.s.exact)
-    r.k.part = Spots.new(r.s.exact)
+    r.k.go = Spots.new(r.s.exact, r.s.w == 2 && !r.symmetric)
+    r.k.part = Spots.new(r.s.exact, r.s.w == 2)
     for i in 0..r.cells.len() { let _ = r.k.part.add(i.to_u32()) }
     r.k.gword = []
     r.k.gshift = []
@@ -712,7 +712,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
         r.members[to].push(i)
         for s in 0..cx.ns { sums[to][s] = sums[to][s] | r.checks[i.to_u64()].reads[s] }
     }
-    r.k.ok = Spots.new_set(r.s.exact, 1 << 16)
+    r.k.ok = Spots.new_set(r.s.exact, r.s.w == 2, 1 << 16)
     r.k.needs = [0, 0]
     r.lists = Map.new()
     for c in 0..r.members.len() {
@@ -1153,6 +1153,13 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
                 r.k.rec.push(sw[0])
                 r.k.rec.push(others)
                 places.push(p - 1 | steps << 32)
+            } else if r.k.go.two {
+                r.k.rec.push(p - 1 | steps << 32)
+                r.k.rec.push(others)
+                r.k.rec.push(kw[0])
+                r.k.rec.push(sw[0])
+                r.k.rec.push(kw[1])
+                r.k.rec.push(sw[1])
             } else {
                 r.k.rec.push(p - 1 | steps << 32)
                 r.k.rec.push(0)
@@ -1384,7 +1391,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
     for i in 0..m + o {
         r.p.gen += 1
         let need = r.k.rec[q]
-        let others = r.k.rec[q + 3]
+        let others = r.k.rec[if r.k.go.two { q + 2 } else { q + 3 }]
         let turn: u64 = 0
         for j in 0..r.s.w { r.next[j] = r.s.data[base + j] }
         let place: u64 = 0
@@ -1395,6 +1402,13 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             steps = place >> 32
             place = place & 0xffff_ffff
             q += 4
+        } else if r.k.go.two {
+            r.next[0] = r.next[0] & r.k.rec[q + 3] | r.k.rec[q + 4]
+            r.next[1] = r.next[1] & r.k.rec[q + 5] | r.k.rec[q + 6]
+            place = r.k.rec[q + 1]
+            steps = place >> 32
+            place = place & 0xffff_ffff
+            q += 7
         } else {
             place = r.k.rec[q + 1]
             steps = place >> 32

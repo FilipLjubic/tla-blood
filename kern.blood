@@ -28,12 +28,17 @@ priv fn stir(h: u64, x: u64) -> u64 {
     y ^ (y >> 32)
 }
 
+/// Hash of the two words of a key.
+@inline(always)
+@overflow(wrap)
+priv fn both(x: u64, y: u64) -> u64 { spread(x) + (y ^ (y >> 32)) * K2 }
+
 // ---------------------------------------------------------------- caches
 
 /// Small direct-mapped caches, each keyed by some bits of a state.
 pub struct Spots {
     /// Per cache: first key part (for one-word states the key mask itself), first cell, shift of the
-    /// hash, number of parts.
+    /// hash, number of parts. With `two` the first and the last are the key masks of both words.
     pub hot: Vec<u64>
     /// Instance or check that the cache is for.
     pub of: Vec<u32>
@@ -43,28 +48,32 @@ pub struct Spots {
     /// Key parts, then the value (omitted when `set_only`).
     pub cells: Vec<u64>
     pub one: bool
+    pub two: bool
     pub set_only: bool
     /// Entries that a cache does not grow beyond.
     most: u64
 }
 
-pub fn Spots.new(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: false, most: 1 << 16 } }
+pub fn Spots.new(one: bool, two: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, two, set_only: false, most: 1 << 16 } }
 
-pub fn Spots.new_set(one: bool, most: u64) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, set_only: true, most } }
+pub fn Spots.new_set(one: bool, two: bool, most: u64) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, two, set_only: true, most } }
+
+/// Words of an entry of cache `i`.
+@inline(always)
+priv fn Spots.stride(s: Spots, i: u64) -> u64 { (if s.one { 1u64 } else if s.two { 2u64 } else { s.hot[4 * i + 3] }) + if s.set_only { 0u64 } else { 1u64 } }
 
 pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
     s.of.push(of)
     s.lost.push(0)
-    if s.one { s.hot.push(0) } else {
+    if s.one || s.two { s.hot.push(0) } else {
         s.hot.push(s.pw.len())
         s.pw.push(0)
         s.pm.push(0)
     }
     s.hot.push(s.cells.len())
     s.hot.push(61)
-    s.hot.push(1)
-    let n: u64 = if s.set_only { 8 } else { 16 }
-    for _ in 0..n { s.cells.push(0) }
+    s.hot.push(if s.two { 0 } else { 1 })
+    for _ in 0..8 * s.stride(s.of.len() - 1) { s.cells.push(0) }
     s.of.len().to_u32() - 1
 }
 
@@ -74,6 +83,7 @@ priv fn Spots.cell(s: Spots, i: u64, x: [u64]) -> u64 {
     let np = s.hot[4 * i + 3]
     let vw: u64 = if s.set_only { 0 } else { 1 }
     if s.one { return s.hot[4 * i + 1] + (1 + vw) * (spread(x[0] & s.hot[4 * i] | TOP) >> s.hot[4 * i + 2]) }
+    if s.two { return s.hot[4 * i + 1] + (2 + vw) * (both(x[0] & s.hot[4 * i], x[1] & np) >> s.hot[4 * i + 2]) }
     let at = s.hot[4 * i]
     let h = TOP
     for j in 0..np { h = stir(h, x[s.pw[at + j].to_u64()] & s.pm[at + j]) }
@@ -84,6 +94,7 @@ priv fn Spots.cell(s: Spots, i: u64, x: [u64]) -> u64 {
 pub fn Spots.find(s: Spots, i: u64, x: [u64]) -> u64 {
     let c = s.cell(i, x)
     if s.one { return if s.cells[c] == x[0] & s.hot[4 * i] | TOP { if s.set_only { 1 } else { s.cells[c + 1] } } else { 0 } }
+    if s.two { return if s.cells[c] == x[0] & s.hot[4 * i] | TOP && s.cells[c + 1] == x[1] & s.hot[4 * i + 3] { if s.set_only { 1 } else { s.cells[c + 2] } } else { 0 } }
     let at = s.hot[4 * i]
     let np = s.hot[4 * i + 3]
     for j in 0..np {
@@ -96,8 +107,7 @@ pub fn Spots.find(s: Spots, i: u64, x: [u64]) -> u64 {
 /// Forgets the cells of cache `i`.
 priv fn Spots.wipe(mut s: Spots, i: u64) {
     let from = s.hot[4 * i + 1]
-    let vw: u64 = if s.set_only { 0 } else { 1 }
-    let n = (s.hot[4 * i + 3] + vw) << (64 - s.hot[4 * i + 2])
+    let n = s.stride(i) << (64 - s.hot[4 * i + 2])
     for j in from..from + n { s.cells[j] = 0 }
     s.lost[i] = 0
 }
@@ -110,6 +120,12 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
     if s.one {
         if rm[0] & ~s.hot[4 * i] != 0 {
             s.hot[4 * i] = s.hot[4 * i] | rm[0]
+            s.wipe(i)
+        }
+    } else if s.two {
+        if rm[0] & ~s.hot[4 * i] | rm[1] & ~s.hot[4 * i + 3] != 0 {
+            s.hot[4 * i] = s.hot[4 * i] | rm[0]
+            s.hot[4 * i + 3] = s.hot[4 * i + 3] | rm[1]
             s.wipe(i)
         }
     } else {
@@ -162,8 +178,11 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
             c = s.cell(i, x)
         }
     }
-    let np = s.hot[4 * i + 3]
-    if s.one { s.cells[c] = x[0] & s.hot[4 * i] | TOP } else {
+    let np = s.stride(i) - vw
+    if s.one { s.cells[c] = x[0] & s.hot[4 * i] | TOP } else if s.two {
+        s.cells[c] = x[0] & s.hot[4 * i] | TOP
+        s.cells[c + 1] = x[1] & s.hot[4 * i + 3]
+    } else {
         let at = s.hot[4 * i]
         for j in 0..np {
             let y = x[s.pw[at + j].to_u64()] & s.pm[at + j]
@@ -177,8 +196,7 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
 priv fn Spots.enlarge(mut s: Spots, i: u64) {
     let from = s.hot[4 * i + 1]
     let np = s.hot[4 * i + 3]
-    let vw: u64 = if s.set_only { 0 } else { 1 }
-    let stride = np + vw
+    let stride = s.stride(i)
     let old = 1u64 << (64 - s.hot[4 * i + 2])
     let to = s.cells.len()
     s.hot[4 * i + 1] = to
@@ -188,7 +206,7 @@ priv fn Spots.enlarge(mut s: Spots, i: u64) {
     for e in 0..old {
         let c = from + stride * e
         if s.cells[c] == 0 { continue }
-        let h = if s.one { spread(s.cells[c]) } else {
+        let h = if s.one { spread(s.cells[c]) } else if s.two { both(s.cells[c] & ~TOP, s.cells[c + 1]) } else {
             let g = TOP
             for j in 0..np { g = stir(g, if j == 0 { s.cells[c] & ~TOP } else { s.cells[c + j] }) }
             spread(g)
@@ -221,7 +239,8 @@ pub struct Kern {
     /// Compiled leaves: successors generated, different ones | CARE, how many more are outside the model
     /// but still need checks, the instance's bit if its one successor is sure to be reached, its bit if it
     /// has none, and for each of all those successors (checks, keep, set, instances that do not notice this
-    /// step) with one-word states, otherwise (checks, leaf place, words, the same, (word, keep, set)..).
+    /// step) with one-word states, (checks, leaf place, the same, keep, set, keep, set) with two words that
+    /// are not turned, otherwise (checks, leaf place, words, the same, (word, keep, set)..).
     pub rec: Vec<u64>
     /// Whether steps that are sure to lead to known states are left out: when instance j was taken before i
     /// and neither looks at or changes what the other does, j after i leads to where i after j does. Bit of
@@ -636,8 +655,6 @@ priv fn gen_n2_as(
     let disp = k.disp.view_of()
     let lists = k.lists.view_of()
     let hot = k.go.hot.view_of()
-    let pw = k.go.pw.view_of()
-    let pm = k.go.pm.view_of()
     let cells = k.go.cells.view_of()
     let rec = k.rec.view_of()
     let ng = gs.len()
@@ -687,31 +704,15 @@ priv fn gen_n2_as(
                         continue
                     }
                     sp *= 4
-                    let np = hot[sp + 3]
-                    let at = hot[sp]
-                    let c: u64 = 0
-                    let same = false
-                    if np == 1 {
-                        let y0 = (if pw[at] == 0 { s0 } else { s1 }) & pm[at]
-                        c = hot[sp + 1] + 2 * (spread(stir(TOP, y0)) >> hot[sp + 2])
-                        same = cells[c] == (y0 | TOP)
-                    } else if np == 2 {
-                        let y0 = (if pw[at] == 0 { s0 } else { s1 }) & pm[at]
-                        let y1 = (if pw[at + 1] == 0 { s0 } else { s1 }) & pm[at + 1]
-                        c = hot[sp + 1] + 3 * (spread(stir(stir(TOP, y0), y1)) >> hot[sp + 2])
-                        same = cells[c] == (y0 | TOP) && cells[c + 1] == y1
-                    } else {
-                        let h = TOP
-                        for i in 0..np { h = stir(h, (if pw[at + i] == 0 { s0 } else { s1 }) & pm[at + i]) }
-                        c = hot[sp + 1] + (np + 1) * (spread(h) >> hot[sp + 2])
-                        same = cells[c] == ((if pw[at] == 0 { s0 } else { s1 }) & pm[at] | TOP)
-                        for i in 1..np { if cells[c + i] != ((if pw[at + i] == 0 { s0 } else { s1 }) & pm[at + i]) { same = false } }
-                    }
+                    let y0 = s0 & hot[sp]
+                    let y1 = s1 & hot[sp + 3]
+                    let c = hot[sp + 1] + 3 * (both(y0, y1) >> hot[sp + 2])
+                    let same = cells[c] == (y0 | TOP) && cells[c + 1] == y1
                     if !same {
                         code = GO_SPOT
                         break
                     }
-                    let r = cells[c + np]
+                    let r = cells[c + 2]
                     let m = rec[r + 1]
                     let o = rec[r + 2]
                     if n + m + o > cap {
@@ -724,78 +725,28 @@ priv fn gen_n2_as(
                     for _ in 0..m {
                         bn[n] = rec[q]
                         bp[n] = id.to_u32()
-                        let nw = rec[q + 2]
                         if nap {
-                            bs[2 * n] = done & rec[q + 3]
-                            bs[2 * n + 1] = none & rec[q + 3]
+                            bs[2 * n] = done & rec[q + 2]
+                            bs[2 * n + 1] = none & rec[q + 2]
                         }
-                        q += 4
-                        let n0 = s0
-                        let n1 = s1
-                        let lo2 = lo
-                        let hi2 = hi
-                        if nw == 1 {
-                            let idx = rec[q]
-                            if idx == 0 {
-                                n0 = (s0 & rec[q + 1]) | rec[q + 2]
-                                let nv0 = if view { n0 & vm0 } else { n0 }
-                                lo2 += (nv0 - x0) * f1_0
-                                hi2 += (nv0.rotate_left(32) - x0.rotate_left(32)) * f2_0
-                            } else {
-                                n1 = (s1 & rec[q + 1]) | rec[q + 2]
-                                let nv1 = if view { n1 & vm1 } else { n1 }
-                                lo2 += (nv1 - x1) * f1_1
-                                hi2 += (nv1.rotate_left(32) - x1.rotate_left(32)) * f2_1
-                            }
-                            q += 3
-                        } else if nw == 2 {
-                            let idx0 = rec[q]
-                            let v0 = ((if idx0 == 0 { s0 } else { s1 }) & rec[q + 1]) | rec[q + 2]
-                            let idx1 = rec[q + 3]
-                            let v1 = ((if idx1 == 0 { s0 } else { s1 }) & rec[q + 4]) | rec[q + 5]
-                            q += 6
-                            if idx0 == 0 { n0 = v0 } else { n1 = v0 }
-                            if idx1 == 0 { n0 = v1 } else { n1 = v1 }
-                            let nv0 = if view { n0 & vm0 } else { n0 }
-                            let nv1 = if view { n1 & vm1 } else { n1 }
-                            lo2 = nv0 * f1_0 + nv1 * f1_1
-                            hi2 = nv0.rotate_left(32) * f2_0 + nv1.rotate_left(32) * f2_1
-                        } else if nw > 2 {
-                            for _ in 0..nw {
-                                let idx = rec[q]
-                                let old = if idx == 0 { s0 } else { s1 }
-                                let new = (old & rec[q + 1]) | rec[q + 2]
-                                if idx == 0 { n0 = new } else { n1 = new }
-                                let ov = if view { old & (if idx == 0 { vm0 } else { vm1 }) } else { old }
-                                let nv = if view { new & (if idx == 0 { vm0 } else { vm1 }) } else { new }
-                                let k1 = if idx == 0 { f1_0 } else { f1_1 }
-                                let k2 = if idx == 0 { f2_0 } else { f2_1 }
-                                lo2 += (nv - ov) * k1
-                                hi2 += (nv.rotate_left(32) - ov.rotate_left(32)) * k2
-                                q += 3
-                            }
-                        }
+                        let n0 = (s0 & rec[q + 3]) | rec[q + 4]
+                        let n1 = (s1 & rec[q + 5]) | rec[q + 6]
+                        q += 7
+                        let nv0 = if view { n0 & vm0 } else { n0 }
+                        let nv1 = if view { n1 & vm1 } else { n1 }
                         bv[2 * n] = n0
                         bv[2 * n + 1] = n1
-                        blo[n] = lo2
-                        bhi[n] = hi2
+                        blo[n] = nv0 * f1_0 + nv1 * f1_1
+                        bhi[n] = nv0.rotate_left(32) * f2_0 + nv1.rotate_left(32) * f2_1
                         n += 1
                     }
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
                         bp[cap] = id.to_u32()
-                        let nw = rec[q + 2]
-                        q += 4
-                        let n0 = s0
-                        let n1 = s1
-                        for _ in 0..nw {
-                            let idx = rec[q]
-                            if idx == 0 { n0 = (s0 & rec[q + 1]) | rec[q + 2] } else { n1 = (s1 & rec[q + 1]) | rec[q + 2] }
-                            q += 3
-                        }
-                        bv[2 * cap] = n0
-                        bv[2 * cap + 1] = n1
+                        bv[2 * cap] = (s0 & rec[q + 3]) | rec[q + 4]
+                        bv[2 * cap + 1] = (s1 & rec[q + 5]) | rec[q + 6]
+                        q += 7
                     }
                     if nap {
                         done = done | rec[r + 3]
@@ -1507,9 +1458,29 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
         }
         return (fresh.len(), 0)
     }
+    let vw: u64 = if k.ok.set_only { 0 } else { 1 }
+    if k.ok.two {
+        for i in i0..fresh.len() {
+            let at = fresh[i] & 0xffff_ffff
+            let n = needs[at].to_u64()
+            if j < n {
+                let s0 = data[2 * i]
+                let s1 = data[2 * i + 1]
+                while j < n {
+                    let c = 4 * needs[at + 2 + j].to_u64()
+                    let y0 = s0 & hot[c]
+                    let y1 = s1 & hot[c + 3]
+                    let cell = hot[c + 1] + (2 + vw) * (both(y0, y1) >> hot[c + 2])
+                    if cells[cell] != y0 | TOP || cells[cell + 1] != y1 { return (i, j) }
+                    j += 1
+                }
+            }
+            j = 0
+        }
+        return (fresh.len(), 0)
+    }
     let pw = k.ok.pw.view_of()
     let pm = k.ok.pm.view_of()
-    let vw: u64 = if k.ok.set_only { 0 } else { 1 }
     for i in i0..fresh.len() {
         let at = fresh[i] & 0xffff_ffff
         let n = needs[at].to_u64()
