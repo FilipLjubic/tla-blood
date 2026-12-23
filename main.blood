@@ -1,11 +1,8 @@
 namespace ttlab
 
 priv fn json_str(s: str) -> str {
-    let out: str = "\""
-    for c in s.chars() {
-        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c == '\n' { out.push("\\n") } else { out.push_char(c) }
-    }
-    out.push("\"")
+    let out: str = ""
+    push_json_str(s, mut out)
     out
 }
 

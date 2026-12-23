@@ -53,6 +53,25 @@ priv fn utf16_slice(s: str, from: u64, to: u64) -> str {
     out
 }
 
+/// `r` in place of every `s` in `t`, from the left; before every character when `s` is empty.
+priv fn replace_text(r: str, s: str, t: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if s.len() > 0 && t[i..].starts_with(s) {
+            out.push(r)
+            i += s.len()
+            continue
+        }
+        let c = t.byte(i)
+        let w: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if s.len() == 0 { out.push(r) }
+        out.push(t[i..i + w])
+        i += w
+    }
+    out
+}
+
 priv fn Cx.seq_len(cx: Cx, s: u64) -> u64 { if s & 7 == T_STR { utf16_len(cx.v.str_text(s)) } else { cx.v.obj(s).n.to_u64() } }
 
 priv fn Cx.seq_at(cx: Cx, s: u64, i: u64) -> u64 { cx.v.data[cx.v.obj(s).at + i] }
@@ -867,6 +886,56 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             }
             cx.v.mk_set(base)?
         }
+        .ReplaceAllSubSeqs => {
+            let r = cx.seq(cx.xs[at], fp, "ReplaceAllSubSeqs")?
+            let s = cx.seq(cx.xs[at + 1], fp, "ReplaceAllSubSeqs")?
+            let t = cx.seq(cx.xs[at + 2], fp, "ReplaceAllSubSeqs")?
+            if cx.same(s, t)? { return r }
+            if cx.same(r, s)? { return t }
+            if r & 7 == T_STR && s & 7 == T_STR && t & 7 == T_STR {
+                let text = replace_text(cx.v.str_text(r), cx.v.str_text(s), cx.v.str_text(t))
+                return vstr(cx.v.names.id(text))
+            }
+            if r & 7 == T_STR || s & 7 == T_STR || t & 7 == T_STR { return err("Attempted to apply ReplaceAllSubSeqs to a string and a sequence")? }
+            let (m, n) = (cx.seq_len(s), cx.seq_len(t))
+            let out: Vec<u64> = []
+            let i: u64 = 0
+            while i < n {
+                let hit = i + m <= n
+                let j: u64 = 0
+                while hit && j < m {
+                    hit = cx.same(cx.seq_at(t, i + j), cx.seq_at(s, j))?
+                    j += 1
+                }
+                if hit { for k in 0..cx.seq_len(r) { out.push(cx.seq_at(r, k)) } }
+                if hit && m > 0 { i += m } else {
+                    out.push(cx.seq_at(t, i))
+                    i += 1
+                }
+            }
+            cx.from_seq(out.view_of())?
+        }
+        .CausalOrder => {
+            // An event comes after all those whose clocks it knows, so its own clock adds up to more.
+            let a = cx.seq(cx.xs[at], fp, "CausalOrder")?
+            if a & 7 == T_STR { return err("Attempted to apply CausalOrder to a string")? }
+            let clock = cx.eval(cx.xs[at + 1], fp)?
+            let order: Vec<(i64, u64)> = []
+            for i in 0..cx.seq_len(a) {
+                let e = cx.seq_at(a, i)
+                let c = cx.apply_op(clock, [e])?
+                let d = cx.domain(c)?
+                let sum: i64 = 0
+                for j in 0..cx.v.set_len(d) {
+                    let t = cx.index(c, cx.v.set_at(d, j))?
+                    if t & 7 != T_INT { return err("The clocks of CausalOrder need integers, not ${cx.show(t)}")? }
+                    sum += int_of(t)
+                }
+                order.push((sum, i))
+            }
+            order.sort_by { p, q => if p.0 == q.0 { p.1.cmp(q.1) } else { p.0.cmp(q.0) } }
+            cx.from_seq(Vec.from_fn(order.len(), { i => cx.seq_at(a, order[i].1) }).view_of())?
+        }
         .SetToSeq => {
             let s = cx.evalf(cx.xs[at], fp)?
             let xs = cx.elements(s)?
@@ -1146,7 +1215,7 @@ priv fn push_json_hex(b: u8, mut out: str) {
     out.push(if lo < 10 { "${lo}" } else { match lo { 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f" } })
 }
 
-priv fn push_json_str(text: str, mut out: str) {
+pub fn push_json_str(text: str, mut out: str) {
     out.push("\"")
     let i: u64 = 0
     while i < text.len() {

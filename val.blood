@@ -2166,13 +2166,26 @@ pub fn Vals.show(v: Vals, x: u64) -> str {
     out
 }
 
+/// The characters TLC escapes inside a string.
+priv fn push_escaped(text: str, mut out: str) {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let e: str = if b == '"' { "\\\"" } else if b == '\\' { "\\\\" } else if b == '\n' { "\\n" } else if b == '\t' { "\\t" } else if b == '\r' { "\\r" } else if b == 12 { "\\f" } else { continue }
+        out.push(text[from..i])
+        out.push(e)
+        from = i + 1
+    }
+    out.push(text[from..])
+}
+
 priv fn Vals.show_into(v: Vals, x: u64, mut out: str) {
     match x & 7 {
         0 => out.push_i64(int_of(x))
         1 => out.push(if x == TRUE { "TRUE" } else { "FALSE" })
         2 => {
             out.push("\"")
-            out.push(v.str_text(x))
+            push_escaped(v.str_text(x), mut out)
             out.push("\"")
         }
         3 => out.push(v.str_text(x))

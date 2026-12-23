@@ -88,6 +88,8 @@ pub enum F {
     UGraphAreConnectedIn
     UGraphConnectedComponents
     UGraphIsStronglyConnected
+    CausalOrder
+    ReplaceAllSubSeqs
     IOEnv
     Atoi
     Infinity
@@ -216,6 +218,7 @@ priv fn native_community(module: str, name: str) -> Option<(F, u32, u32)> {
             "FoldSeq" => (.FoldSeq, 3, 1)
             "FoldLeft" => (.FoldLeft, 3, 1)
             "FoldRight" => (.FoldRight, 3, 1)
+            "ReplaceAllSubSeqs" => (.ReplaceAllSubSeqs, 3, 0)
             _ => return .None
         }
     } else if module == "Folds" {
@@ -259,6 +262,11 @@ priv fn native_community(module: str, name: str) -> Option<(F, u32, u32)> {
             "AreConnectedIn" => (.UGraphAreConnectedIn, 3, 0)
             "ConnectedComponents" => (.UGraphConnectedComponents, 1, 0)
             "IsStronglyConnected" => (.UGraphIsStronglyConnected, 1, 0)
+            _ => return .None
+        }
+    } else if module == "VectorClocks" {
+        match name {
+            "CausalOrder" => (.CausalOrder, 4, 14)
             _ => return .None
         }
     } else if module == "IOUtils" {
