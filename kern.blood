@@ -209,6 +209,15 @@ pub struct Kern {
     /// Factors of the state hash, two per word.
     pub f1: Vec<u64>
     pub f2: Vec<u64>
+    /// Symmetry: permutations, scratch for one hash pair each, and the part of those hashes that a code
+    /// in a slot stands for: `terms[tbase[slot] + 2 * g * code..]`.
+    pub g: u64
+    pub orbit: Vec<u64>
+    pub terms: Vec<u64>
+    pub tbase: Vec<u64>
+    pub tcap: Vec<u32>
+    /// Word << 32 | shift << 8 | width of each slot.
+    pub sslot: Vec<u64>
 }
 
 /// Where the search is within a level.
@@ -405,6 +414,133 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
                     }
                     b.lo[n] = lo2
                     b.hi[n] = hi2
+                    if i < m { p.n += 1 } else { p.o += 1 }
+                }
+                p.j += 1
+            }
+            p.j = 0
+            p.g += 1
+        }
+        if p.any == 0 && dead { return GO_DEAD }
+        p.any = 0
+        p.g = 0
+        p.id += 1
+        p.gen0 = p.gen
+    }
+    GO_DONE
+}
+
+/// The smallest of `g` hashes, with its second half.
+@inline(always)
+pub fn least(h: [u64], g: u64) -> (u64, u64) {
+    let best = h[0]
+    let at: u64 = 0
+    for i in 1..g {
+        if h[i] < best {
+            best = h[i]
+            at = i
+        }
+    }
+    (best, h[g + at])
+}
+
+/// Like `gen_n`, with states compared by the smallest hash among their permuted forms. A compiled
+/// successor also has: slots whose old part has to be taken out, then what to add to every hash.
+@inline(never)
+@overflow(wrap)
+pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h: [u64]) -> u32 {
+    let w = k.w
+    let gw = k.gword.view_of()
+    let gs = k.gshift.view_of()
+    let gm = k.gmask.view_of()
+    let gb = k.gbase.view_of()
+    let disp = k.disp.view_of()
+    let lists = k.lists.view_of()
+    let rec = k.rec.view_of()
+    let terms = k.terms.view_of()
+    let tbase = k.tbase.view_of()
+    let sslot = k.sslot.view_of()
+    let ng = gs.len()
+    let cap = b.need.len()
+    let g2 = 2 * k.g
+    while p.id < p.end {
+        let base = p.id * w
+        let s = data[base..base + w]
+        let ready = false
+        while p.g < ng {
+            let g = p.g
+            let l = disp[gb[g] + ((s[gw[g]] >> gs[g]) & gm[g])].to_u64()
+            if l == 0 { return GO_GROUP }
+            let ln = lists[l].to_u64()
+            while p.j < ln {
+                let r = k.go.find(lists[l + 1 + p.j].to_u64(), s)
+                if r == 0 { return GO_SPOT }
+                let m = rec[r + 1]
+                let o = rec[r + 2]
+                if p.n + p.o + m + o > cap { return GO_FULL }
+                p.gen += rec[r]
+                p.any = p.any | rec[r]
+                if m > 0 && !ready {
+                    ready = true
+                    for i in 0..g2 { h[i] = 0 }
+                    for x in 0..sslot.len() {
+                        let y = sslot[x]
+                        let c = (s[y >> 32] >> ((y >> 8) & 0xff)) & ((1u64 << (y & 0xff)) - 1)
+                        let t = terms[tbase[x] + g2 * c..tbase[x] + g2 * c + g2]
+                        for i in 0..g2 { h[i] += t[i] }
+                    }
+                }
+                let q = r + 3
+                for i in 0..m + o {
+                    let n = if i < m { p.n } else { cap - 1 - p.o }
+                    b.need[n] = rec[q]
+                    b.par[n] = p.id.to_u32()
+                    let nw = rec[q + 2]
+                    q += 3
+                    for x in 0..w { b.v[n * w + x] = s[x] }
+                    for _ in 0..nw {
+                        let x = rec[q]
+                        b.v[n * w + x] = (s[x] & rec[q + 1]) | rec[q + 2]
+                        q += 3
+                    }
+                    let un = rec[q]
+                    let add = rec[q + 1 + un..q + 1 + un + g2]
+                    let best: u64 = std.u64.MAX
+                    let at: u64 = 0
+                    if un == 0 {
+                        for x in 0..k.g {
+                            let y = h[x] + add[x]
+                            if y < best {
+                                best = y
+                                at = x
+                            }
+                        }
+                        b.lo[n] = best
+                        b.hi[n] = h[k.g + at] + add[k.g + at]
+                    } else {
+                        let out: u64 = 0
+                        for x in 0..k.g {
+                            let y = h[x] + add[x]
+                            for u in 0..un {
+                                let z = sslot[rec[q + 1 + u]]
+                                let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
+                                y -= terms[tbase[rec[q + 1 + u]] + g2 * c + x]
+                            }
+                            if y < best {
+                                best = y
+                                at = x
+                            }
+                        }
+                        out = h[k.g + at] + add[k.g + at]
+                        for u in 0..un {
+                            let z = sslot[rec[q + 1 + u]]
+                            let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
+                            out -= terms[tbase[rec[q + 1 + u]] + g2 * c + k.g + at]
+                        }
+                        b.lo[n] = best
+                        b.hi[n] = out
+                    }
+                    q += 1 + un + g2
                     if i < m { p.n += 1 } else { p.o += 1 }
                 }
                 p.j += 1
