@@ -383,7 +383,9 @@ priv fn Cx.divisible(cx: Cx, n: u32, fp: u64) -> bool {
     if x.lvl == 0 || x.op == .Var || x.op == .VarP { return false }
     if x.op == .Loc {
         let v = cx.st[fp + x.a.to_u64()]
-        return v & 7 == T_NONE && v != UNDEF && cx.leads(n, fp)
+        if v & 7 != T_NONE || v == UNDEF { return false }
+        let w = cx.st[cx.origin(fp + x.a.to_u64())]
+        return w & 7 == T_NONE && w != UNDEF && (cx.leads((w >> 35).to_u32(), (w >> 3) & LINK_BITS) || cx.entrywise((w >> 35).to_u32()))
     }
     x.op == .Call || x.op == .Fcn || x.op == .Tuple || x.op == .Rec || x.op == .If || x.op == .Let
 }
@@ -418,6 +420,7 @@ pub fn Cx.bind_lets(mut cx: Cx, x: Ir, fp: u64) {
         cx.st[fp + cx.xs[at].to_u64()] = thunk(cx.xs[at + 1], fp)
         cx.born[fp + cx.xs[at].to_u64()] = cx.tick
     }
+    cx.tick += 1
 }
 
 // ---------------------------------------------------------------- calls
@@ -429,7 +432,7 @@ priv fn Cx.arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
     if x.op == .Lam { return cx.eval(n, fp)? }
     if x.op == .Loc {
         let v = cx.st[fp + x.a.to_u64()]
-        if v & 7 != T_NONE { return v }
+        if v & 7 != T_NONE || v != UNDEF && cx.ir[v >> 35].op == .Loc { return v }
     }
     thunk(n, fp)
 }
@@ -453,6 +456,7 @@ pub fn Cx.enter(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
         cx.st[f + i] = a
         cx.born[f + i] = cx.tick
     }
+    cx.tick += 1
     f
 }
 
@@ -528,6 +532,7 @@ pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
         cx.st[at + i] = args[i]
         cx.born[at + i] = cx.tick
     }
+    cx.tick += 1
     let r = cx.evalf(op.body, at)?
     cx.sp = old
     r
@@ -743,7 +748,8 @@ pub fn Cx.domain(mut cx: Cx, f: u64) -> u64 fails { Stop } {
         let h = cx.force(g)?
         return cx.v.domain(h)?
     }
-    cx.v.domain(cx.shapes[lazy_id(g)].proto)?
+    let sh = cx.shapes[lazy_id(g)]
+    if sh.leaf { cx.v.domain(sh.proto)? } else { sh.dom }
 }
 
 /// f with f[i] = y.

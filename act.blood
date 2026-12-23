@@ -150,7 +150,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         .Eq => {
             let l = cx.target(x.a, fp)
             if l != NONE && cx.nxt[l.to_u64()] == UNDEF {
-                let y = cx.eval(x.b, fp)?
+                let y = cx.next_value(l.to_u64(), x.b, fp)?
                 return cx.assign(l.to_u64(), y, k)?
             }
             cx.guard(n, fp, k)?
@@ -178,6 +178,93 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             r
         }
         _ => cx.guard(n, fp, k)?
+    }
+}
+
+/// What `n` makes the next value of variable `v`; entries of a function that stay as they are are not
+/// looked at.
+priv fn Cx.next_value(mut cx: Cx, v: u64, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op != .Fcn || cx.init || v >= cx.vars.len() || !cx.covers(x, cx.var_shape[v], fp)? { return cx.eval(n, fp)? }
+    let sh = cx.shapes[cx.var_shape[v].to_u64()]
+    let o = cx.v.obj(sh.proto)
+    let vals: Vec<u64> = []
+    let same: u32 = 0
+    for i in 0..sh.n {
+        cx.bind_key(x, cx.v.key_at(o, i.to_u64()), fp)?
+        let y = cx.entry_value(x.c, fp, sh.first + i)?
+        if y == lazy(0, sh.first + i) { same += 1 }
+        vals.push(y)
+    }
+    if same > 0 {
+        let f = lazy(0, cx.var_shape[v])
+        for i in 0..sh.n {
+            if vals[i.to_u64()] == lazy(0, sh.first + i) { continue }
+            cx.patches.push(Patch { base: f, key: cx.v.key_at(o, i.to_u64()), val: vals[i.to_u64()] })
+            f = lazy(2, cx.patches.len().to_u32() - 1)
+        }
+        return f
+    }
+    let base = cx.v.tmp.len()
+    if o.kind != O_SEQ { for i in 0..o.n.to_u64() { cx.v.tmp.push(cx.v.data[o.at + i]) } }
+    for y in vals {
+        let z = cx.canon(y)?
+        cx.v.tmp.push(z)
+    }
+    cx.v.mk(o.kind, base)
+}
+
+/// Whether the function constructor `x` has the domain that the function at shape `s` has.
+pub fn Cx.covers(mut cx: Cx, x: Ir, s: u32, fp: u64) -> bool fails { Stop } {
+    let sh = cx.shapes[s.to_u64()]
+    if sh.leaf || cx.v.kind(sh.proto) == O_REC { return false }
+    for i in 0..x.b.to_u64() { if !cx.steady_set(cx.xs[x.a.to_u64() + 3 * i]) { return false } }
+    if x.b == 1 { return cx.evals(cx.xs[x.a.to_u64()], fp)? == sh.dom }
+    let o = cx.v.obj(sh.proto)
+    let total: u64 = 1
+    let sets: Vec<u64> = []
+    for i in 0..x.b.to_u64() {
+        let d = cx.evals(cx.xs[x.a.to_u64() + 3 * i], fp)?
+        if !cx.v.finite(d) { return false }
+        total *= cx.v.card(d)?
+        sets.push(d)
+    }
+    if total != o.n.to_u64() { return false }
+    for i in 0..total {
+        let k = cx.v.key_at(o, i)
+        if cx.v.kind(k) != O_SEQ || cx.v.obj(k).n != x.b { return false }
+        for j in 0..x.b.to_u64() { if !cx.v.member(cx.v.data[cx.v.obj(k).at + j], sets[j])? { return false } }
+    }
+    true
+}
+
+/// Puts the key of an entry in the binders of the function constructor `x`.
+pub fn Cx.bind_key(mut cx: Cx, x: Ir, key: u64, fp: u64) fails { Stop } {
+    if x.b == 1 { return cx.bind(x.a.to_u64(), key, fp)? }
+    let at = cx.v.obj(key).at
+    for i in 0..x.b.to_u64() { cx.bind(x.a.to_u64() + 3 * i, cx.v.data[at + i], fp)? }
+}
+
+/// Value of `n`, or the shape `s` itself when `n` names what is there now.
+pub fn Cx.entry_value(mut cx: Cx, n: u32, fp: u64, s: u32) -> u64 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .If => if cx.evalb(x.a, fp)? { cx.entry_value(x.b, fp, s)? } else { cx.entry_value(x.c, fp, s)? }
+        .Let => {
+            cx.bind_lets(x, fp)
+            cx.entry_value(x.c, fp, s)?
+        }
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            if op.memo || op.fl & FL_REC != 0 { return cx.eval(n, fp)? }
+            let old = cx.sp
+            let f = cx.enter(x, op, fp)?
+            let r = cx.entry_value(op.body, f, s)?
+            cx.sp = old
+            r
+        }
+        .App | .Field => if cx.shape_named(n, fp) == s { lazy(0, s) } else { cx.eval(n, fp)? }
+        _ => cx.eval(n, fp)?
     }
 }
 
@@ -537,7 +624,7 @@ priv fn Cx.shape(mut cx: Cx, at: u32, x: u64, path: u64, fams: Vec<u32>, mut fam
         let before = cx.fam.len()
         let p = cx.new_place(at, path)
         fam_at += cx.fam.len() - before
-        cx.shapes[at.to_u64()] = Shape { leaf: true, set: true, slot: p, first: 0, n: 0, proto: 0, path }
+        cx.shapes[at.to_u64()] = Shape { leaf: true, set: true, slot: p, first: 0, n: 0, proto: 0, dom: 0, path }
         return
     }
     let split = is_fcn_kind(k) && x != cx.v.empty_seq && !whole
@@ -546,13 +633,14 @@ priv fn Cx.shape(mut cx: Cx, at: u32, x: u64, path: u64, fams: Vec<u32>, mut fam
         fam_at += 1
         let slot = cx.add_slot(f, NONE)
         cx.home.push(NONE)
-        cx.shapes[at.to_u64()] = Shape { leaf: true, set: false, slot, first: 0, n: 0, proto: 0, path }
+        cx.shapes[at.to_u64()] = Shape { leaf: true, set: false, slot, first: 0, n: 0, proto: 0, dom: 0, path }
         return
     }
     let o = cx.v.obj(x)
     let first = cx.shapes.len().to_u32()
-    for _ in 0..o.n { cx.shapes.push(Shape { leaf: true, set: false, slot: 0, first: 0, n: 0, proto: 0, path: 0 }) }
-    cx.shapes[at.to_u64()] = Shape { leaf: false, set: false, slot: 0, first, n: o.n, proto: x, path }
+    for _ in 0..o.n { cx.shapes.push(Shape { leaf: true, set: false, slot: 0, first: 0, n: 0, proto: 0, dom: 0, path: 0 }) }
+    let dom = try cx.v.domain(x)
+    cx.shapes[at.to_u64()] = Shape { leaf: false, set: false, slot: 0, first, n: o.n, proto: x, dom: dom.unwrap_or(0), path }
     if fam_at < fams.len() {
         for i in 0..o.n.to_u64() { cx.shape(first + i.to_u32(), cx.v.val_at(o, i), mix(path, if k == O_REC { i + 1 } else { 0 }), fams, mut fam_at) }
         return
@@ -582,7 +670,7 @@ pub fn Cx.make_shapes(mut cx: Cx) {
         cx.unis[u].chunks = cx.unis[u].dict.vals.len() / CHUNK + 2
     }
     for i in 0..n {
-        cx.shapes.push(Shape { leaf: true, set: false, slot: 0, first: 0, n: 0, proto: 0, path: 0 })
+        cx.shapes.push(Shape { leaf: true, set: false, slot: 0, first: 0, n: 0, proto: 0, dom: 0, path: 0 })
         cx.var_shape.push(i.to_u32())
     }
     for i in 0..n {

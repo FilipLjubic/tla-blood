@@ -195,7 +195,7 @@ pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
 }
 
 /// Whether the set `n` does not depend on the state.
-priv fn Cx.steady_set(cx: Cx, n: u32) -> bool { n != NONE && cx.ir[n.to_u64()].lvl == 0 && cx.ir[n.to_u64()].fl & (FL_IMPURE | FL_RAND) == 0 }
+pub fn Cx.steady_set(cx: Cx, n: u32) -> bool { n != NONE && cx.ir[n.to_u64()].lvl == 0 && cx.ir[n.to_u64()].fl & (FL_IMPURE | FL_RAND) == 0 }
 
 /// Whether all entries of the function `x` but the one at `key` are the same in both states.
 priv fn Cx.same_but(mut cx: Cx, x: Ir, fp: u64, key: u64) -> bool fails { Stop } {
@@ -311,7 +311,7 @@ priv fn Cx.at_rest(mut cx: Cx, n: u32, fp: u64) -> bool {
 }
 
 /// The shape of the current state that `n` names whatever the state is, or NONE.
-priv fn Cx.shape_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
+pub fn Cx.shape_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
     let x = cx.ir[n.to_u64()]
     if x.op == .Var { return cx.var_shape[x.a.to_u64()] }
     if x.op == .Loc {
@@ -464,6 +464,54 @@ priv fn Cx.plain(cx: Cx, n: u32) -> bool {
     op == .Var || op == .VarP || op == .Const || op == .Loc
 }
 
+/// The slot of the definition that slot `i` stands for, through arguments that are handed on.
+pub fn Cx.origin(cx: Cx, i: u64) -> u64 {
+    let at = i
+    loop {
+        let v = cx.st[at]
+        if v & 7 != T_NONE || v == UNDEF { return at }
+        let x = cx.ir[v >> 35]
+        if x.op != .Loc { return at }
+        at = ((v >> 3) & 0xffff_ffff) + x.a.to_u64()
+    }
+}
+
+/// Whether definition `n` is a function over a constant set, whose entries can be worked out one by one.
+pub fn Cx.entrywise(cx: Cx, n: u32) -> bool {
+    let x = cx.ir[n.to_u64()]
+    if x.lvl == 0 || x.fl & (FL_IMPURE | FL_RAND) != 0 { return false }
+    if x.op == .Call { return x.c == 0 && !cx.ops[x.a.to_u64()].memo && cx.ops[x.a.to_u64()].fl & FL_REC == 0 && cx.entrywise(cx.ops[x.a.to_u64()].body) }
+    if x.op != .Fcn { return false }
+    for i in 0..x.b.to_u64() { if !cx.steady_set(cx.xs[x.a.to_u64() + 3 * i]) { return false } }
+    true
+}
+
+/// One entry of the function defined in a slot, as long as that definition stands.
+@derive(Copy)
+pub struct Entry {
+    slot: u64
+    born: u64
+    key: u64
+    val: u64
+    epoch: u32
+}
+
+pub fn no_entries() -> Vec<Entry> { Vec.filled(256, Entry { slot: 0, born: 0, key: 0, val: 0, epoch: 0 }) }
+
+/// Entry `key` of the function that `n` defines in slot `i`, kept for the next time.
+priv fn Cx.entry(mut cx: Cx, i: u64, n: u32, fp: u64, key0: u64) -> u64 fails { Stop } {
+    let key = cx.canon(key0)?
+    let at = mix(mix(i, key), cx.born[i]) & 255
+    let e = cx.entries[at]
+    if !cx.blind && e.slot == i && e.key == key && e.born == cx.born[i] && e.epoch == cx.epoch { return e.val }
+    let from = cx.log.len()
+    let r = cx.part(n, fp, key)?
+    if cx.peeked { cx.sighted()? }
+    if cx.nested > 0 && cx.log.len() > from { cx.pins.push((from.to_u32(), cx.log.len().to_u32(), cx.born[i])) }
+    cx.entries[at] = Entry { slot: i, born: cx.born[i], key, val: r, epoch: cx.epoch }
+    r
+}
+
 /// `n`[`key`], without building the rest of `n` where its definition allows.
 pub fn Cx.part(mut cx: Cx, n: u32, fp: u64, key: u64) -> u64 fails { Stop } {
     let x = cx.ir[n.to_u64()]
@@ -485,9 +533,12 @@ pub fn Cx.part(mut cx: Cx, n: u32, fp: u64, key: u64) -> u64 fails { Stop } {
             }
             .If => { return if cx.evalb(x.a, fp)? { cx.part(x.b, fp, key)? } else { cx.part(x.c, fp, key)? } }
             .Loc => {
-                let v = cx.st[fp + x.a.to_u64()]
-                if v & 7 == T_NONE && v != UNDEF && cx.leads((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff) {
-                    return cx.part((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, key)?
+                let i = cx.origin(fp + x.a.to_u64())
+                let v = cx.st[i]
+                if v & 7 == T_NONE && v != UNDEF {
+                    let (d, at) = ((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff)
+                    if cx.leads(d, at) { return cx.part(d, at, key)? }
+                    if cx.entrywise(d) { return cx.entry(i, d, at, key)? }
                 }
             }
             .Tuple => {
