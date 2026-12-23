@@ -55,6 +55,8 @@ pub enum K {
     Bind
     /// Same, for a `<<x, y>>` pattern.
     BindTup
+    /// `a` = label name, `b` = body node, `c` = head node (.Name or .Call).
+    Label
 }
 
 @derive(Copy)
@@ -272,6 +274,10 @@ priv fn Parser.infix_prec(p: Parser, t: Tok) -> Prec {
     NO_PREC
 }
 
+priv fn is_unary_op_sym(s: str) -> bool {
+    s == "~" || s == "[]" || s == "<>" || s == "ENABLED" || s == "UNCHANGED" || s == "SUBSET" || s == "UNION" || s == "DOMAIN" || s == "'" || s == "^+" || s == "^*" || s == "^#"
+}
+
 pub fn Parser.expr(mut p: Parser, min: u8) -> u32 fails { SyntaxErr } {
     let lhs = p.unary()?
     loop {
@@ -280,6 +286,8 @@ pub fn Parser.expr(mut p: Parser, min: u8) -> u32 fails { SyntaxErr } {
         if pr.lo == 0 || pr.lo < min { break }
         // `<1>2.` starts a proof step.
         if p.is_sym("<") && p.ahead(1).kind == .Num && p.ahead_is(2, ">") { break }
+        // A prefix operator definition `-. x == ..` starts a new definition.
+        if p.is_sym("-") && p.ahead_is(1, ".") && p.ahead(2).kind == .Ident && p.ahead_is(3, "==") { break }
         // A definition starts here: `a + b == ..` never follows an expression on the same level.
         let loc = p.loc()
         p.pos += 1
@@ -329,7 +337,7 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxErr } {
         let s = p.names.text(t.name).to_owned()
         if s == "/\\" { return p.junction(.And, s)? }
         if s == "\\/" { return p.junction(.Or, s)? }
-        let operand: u8 = if s == "~" || s == "[]" || s == "<>" || s == "ENABLED" || s == "UNCHANGED" { 4 } else if s == "SUBSET" || s == "UNION" { 9 } else if s == "DOMAIN" { 10 } else if s == "-" { 12 } else { 0 }
+        let operand: u8 = if s == "~" || s == "[]" || s == "<>" || s == "ENABLED" || s == "UNCHANGED" { 4 } else if s == "SUBSET" || s == "UNION" { 9 } else if s == "DOMAIN" { 10 } else if s == "-" && !(p.ahead_is(1, ".") && p.ahead_is(2, "(")) { 12 } else { 0 }
         if operand > 0 {
             p.pos += 1
             let arg = p.expr(operand)?
@@ -359,7 +367,7 @@ priv fn Parser.postfix(mut p: Parser, base: u32) -> u32 fails { SyntaxErr } {
                 p.add(.Tuple, loc, at, args.len().to_u32(), 0)
             }
             e = p.add(.Index, loc, e, arg, 0)
-        } else if s == "." && (p.ahead(1).kind == .Ident || p.ahead(1).kind == .Sym) {
+        } else if s == "." && (p.ahead(1).kind == .Ident || p.ahead(1).kind == .Sym || p.ahead(1).kind == .Fair) {
             p.pos += 1
             let f = p.toks[p.pos].name
             p.pos += 1
@@ -393,10 +401,13 @@ priv fn Parser.exprs_until(mut p: Parser, close: str) -> Vec<u32> fails { Syntax
 /// An argument may be a bare operator symbol such as `+` or `\cup`.
 priv fn Parser.argument(mut p: Parser) -> u32 fails { SyntaxErr } {
     let t = p.peek()
-    if t.kind == .Sym && (p.ahead_is(1, ",") || p.ahead_is(1, ")")) && p.infix_prec(t).lo > 0 {
-        let loc = p.loc()
-        p.pos += 1
-        return p.add(.Name, loc, t.name, 0, 0)
+    if t.kind == .Sym && (p.ahead_is(1, ",") || p.ahead_is(1, ")")) {
+        let s = p.names.text(t.name)
+        if p.infix_prec(t).lo > 0 || is_unary_op_sym(s) {
+            let loc = p.loc()
+            p.pos += 1
+            return p.add(.Name, loc, t.name, 0, 0)
+        }
     }
     if t.kind == .Sym && p.is_sym("-") && p.ahead_is(1, ".") {
         let loc = p.loc()
@@ -495,14 +506,42 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxErr } {
         }
         .Ident => {
             let e = p.name_or_call()?
-            if p.eat("::") { return p.expr(0)? }
+            if p.eat("::") {
+                let lname = p.ast.nodes[e.to_u64()].a
+                let body = p.expr(0)?
+                return p.add(.Label, loc, lname, body, e)
+            }
             if !p.is_sym("!") { return e }
             let parts: Vec<u32> = [e]
             while p.is_sym("!") {
                 let n = p.ahead(1)
-                if n.kind == .Num || (n.kind == .Sym && (p.ahead_is(1, ":") || p.ahead_is(1, "@"))) {
+                if n.kind == .Num || (n.kind == .Sym && (p.ahead_is(1, ":") || p.ahead_is(1, "@") || p.ahead_is(1, "<<") || p.ahead_is(1, ">>"))) {
                     p.pos += 2
                     parts.push(p.add(if n.kind == .Num { .Num } else { .Name }, loc, n.name, 0, 0))
+                    continue
+                }
+                if p.ahead_is(1, "(") {
+                    p.pos += 2
+                    let outer = p.limit
+                    p.limit = 0
+                    let args = p.exprs_until(")")?
+                    p.limit = outer
+                    parts.push(p.call(loc, p.names.id("("), args))
+                    continue
+                }
+                if p.ahead_is(1, "-") && p.ahead_is(2, ".") {
+                    p.pos += 3
+                    let op = p.names.id("-.")
+                    if p.is_sym("(") {
+                        p.pos += 1
+                        let outer = p.limit
+                        p.limit = 0
+                        let args = p.exprs_until(")")?
+                        p.limit = outer
+                        parts.push(p.call(loc, op, args))
+                    } else {
+                        parts.push(p.add(.Name, loc, op, 0, 0))
+                    }
                     continue
                 }
                 p.pos += 1
@@ -592,6 +631,23 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxErr } {
         let body = p.expr(0)?
         let at = p.list(ps)
         return p.add(.Lambda, loc, at, ps.len().to_u32(), body)
+    }
+    if s == "-" && p.is_sym(".") && p.ahead_is(1, "(") {
+        p.pos += 2
+        let op = p.names.id("-.")
+        let outer = p.limit
+        p.limit = 0
+        let args = p.exprs_until(")")?
+        p.limit = outer
+        return p.call(loc, op, args)
+    }
+    if p.is_sym("(") && (p.infix_prec(t).lo > 0 || is_unary_op_sym(s)) {
+        p.pos += 1
+        let outer = p.limit
+        p.limit = 0
+        let args = p.exprs_until(")")?
+        p.limit = outer
+        return p.call(loc, t.name, args)
     }
     p.pos -= 1
     fail p.error("an expression")
@@ -690,12 +746,18 @@ priv fn Parser.has_mapsto(p: Parser) -> bool {
 
 priv fn Parser.brackets(mut p: Parser, loc: u32) -> u32 fails { SyntaxErr } {
     let t = p.peek()
-    if (t.kind == .Ident || t.kind == .Sym) && (p.ahead_is(1, "|->") || p.ahead_is(1, ":")) {
+    if (t.kind == .Ident || t.kind == .Sym || t.kind == .Fair) && (p.ahead_is(1, "|->") || p.ahead_is(1, ":")) {
         let k: K = if p.ahead_is(1, ":") { .RecSet } else { .Rec }
         let sep: str = if k == .Rec { "|->" } else { ":" }
         let items: Vec<u32> = []
         loop {
             let f = p.toks[p.pos].name
+            for j in 0..items.len() / 2 {
+                if items[2 * j] == f {
+                    let ft = p.toks[p.pos]
+                    fail SyntaxErr { line: ft.line, col: ft.col, msg: "DuplicateRecordField" }
+                }
+            }
             p.pos += 1
             p.expect(sep)?
             let e = p.expr(0)?
@@ -775,8 +837,22 @@ priv fn Parser.declared(mut p: Parser) -> Param fails { SyntaxErr } {
         p.pos += 1
         let op = p.peek()
         p.pos += 1
-        if p.peek().kind == .Ident && p.names.text(p.peek().name) == "_" { p.pos += 1 }
-        return Param { name: op.name, arity: 2 }
+        if p.peek().kind == .Ident && p.names.text(p.peek().name) == "_" {
+            p.pos += 1
+            return Param { name: op.name, arity: 2 }
+        }
+        return Param { name: op.name, arity: 1 }
+    }
+    if t.kind == .Sym && p.is_sym("-") && p.ahead_is(1, ".") && p.ahead(2).kind == .Ident && p.names.text(p.ahead(2).name) == "_" {
+        p.pos += 3
+        return Param { name: p.names.id("-."), arity: 1 }
+    }
+    if t.kind == .Sym && p.ahead(1).kind == .Ident && p.names.text(p.ahead(1).name) == "_" {
+        let s = p.names.text(t.name).to_owned()
+        if s == "-" || is_unary_op_sym(s) {
+            p.pos += 2
+            return Param { name: if s == "-" { p.names.id("-.") } else { t.name }, arity: 1 }
+        }
     }
     let name = p.ident()?
     let arity: u32 = 0
@@ -844,7 +920,7 @@ priv fn Parser.definition(mut p: Parser, local: bool) -> u32 fails { SyntaxErr }
             p.expect("]")?
         } else if !p.is_sym("==") {
             let op = p.peek()
-            if op.kind != .Sym { fail p.error("==") }
+            if op.kind != .Sym || (p.infix_prec(op).lo == 0 && !is_unary_op_sym(p.names.text(op.name))) { fail p.error("==") }
             p.pos += 1
             params.push(Param { name, arity: 0 })
             name = op.name
@@ -871,6 +947,38 @@ priv fn Parser.definition(mut p: Parser, local: bool) -> u32 fails { SyntaxErr }
 priv fn Parser.named_formula(mut p: Parser, name: u32, body: u32) -> u32 {
     p.ast.defs.push(Def { name, params: [], body, inst: NONE, local: false, fcn: false, selfref: false, loc: p.ast.nodes[body.to_u64()].loc })
     p.ast.defs.len().to_u32() - 1
+}
+
+priv fn is_unit_kw(s: str) -> bool {
+    s == "THEOREM" || s == "LEMMA" || s == "PROPOSITION" || s == "COROLLARY" || s == "ASSUME" || s == "ASSUMPTION" || s == "AXIOM" || s == "CONSTANT" || s == "CONSTANTS" || s == "VARIABLE" || s == "VARIABLES" || s == "LOCAL" || s == "INSTANCE" || s == "RECURSIVE" || s == "USE" || s == "HIDE"
+}
+
+priv fn Parser.validate_hide_facts(mut p: Parser) fails { SyntaxErr } {
+    loop {
+        let tk = p.toks[p.pos]
+        if tk.kind == .Eof || tk.kind == .ModuleEnd || tk.kind == .Dashes || tk.kind == .ModuleStart { return }
+        if tk.kind == .Sym {
+            let s = p.names.text(tk.name)
+            if s == "DEF" || s == "DEFS" || is_unit_kw(s) { return }
+        }
+        if tk.kind == .Ident && (p.ahead_is(1, "==") || p.ahead_is(1, "(") || p.ahead_is(1, "[")) { return }
+        if p.eat("MODULE") {
+            if p.toks[p.pos].kind != .Ident { fail SyntaxErr { line: tk.line, col: tk.col, msg: "InvalidHideFact" } }
+            p.pos += 1
+        } else if tk.kind == .Ident && p.names.text(tk.name) != "TRUE" && p.names.text(tk.name) != "FALSE" {
+            p.pos += 1
+            while p.eat("!") {
+                let nk = p.toks[p.pos]
+                if nk.kind != .Ident && nk.kind != .Num && !p.is_sym(":") {
+                    fail SyntaxErr { line: nk.line, col: nk.col, msg: "InvalidHideFact" }
+                }
+                p.pos += 1
+            }
+        } else {
+            fail SyntaxErr { line: tk.line, col: tk.col, msg: "InvalidHideFact" }
+        }
+        if !p.eat(",") { return }
+    }
 }
 
 /// Theorems and their proofs carry nothing a model checker uses.
@@ -959,7 +1067,10 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
             let id = p.definition(false)?
             m.units.push(.Def { id })
         } else if p.eat("THEOREM") || p.eat("LEMMA") || p.eat("PROPOSITION") || p.eat("COROLLARY") || p.eat("USE") || p.eat("HIDE") {
-            if p.peek().kind == .Ident && p.ahead_is(1, "==") && !p.ahead_is(2, "ASSUME") {
+            let kw = p.names.text(t.name).to_owned()
+            if kw == "USE" || kw == "HIDE" {
+                p.validate_hide_facts()?
+            } else if p.peek().kind == .Ident && p.ahead_is(1, "==") && !p.ahead_is(2, "ASSUME") {
                 let from = p.pos
                 p.pos += 2
                 let r = try p.expr(0)

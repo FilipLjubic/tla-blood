@@ -393,6 +393,34 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             if k & 7 == T_INT { cx.regs.insert(k, r) }
             TRUE
         }
+        .TLCGetOrDefault => {
+            cx.impure = true
+            let k = cx.evalf(cx.xs[at], fp)?
+            if cx.regs.get_cloned(k) is .Some(r) { return r }
+            cx.evalc(cx.xs[at + 1], fp)?
+        }
+        .TLCModelValue => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            if s & 7 != T_STR { return err("The argument of TLCModelValue should be a string, but instead it is ${cx.show(s)}")? }
+            cx.v.model(name_of(s))
+        }
+        .TLCFP => {
+            let a = cx.evalc(cx.xs[at], fp)?
+            let h = mix(0, a)
+            let folded = ((h ^ (h >> 32)) & 0xffff_ffff).to_u32()
+            vint(folded.to_i32().to_i64())
+        }
+        .AssertError => {
+            let _ = cx.evalf(cx.xs[at], fp)?
+            let r = try cx.evalc(cx.xs[at + 1], fp)
+            match move r {
+                .Ok(_) => FALSE
+                .Err(_) => TRUE
+            }
+        }
+        .Infinity => err("TLC cannot evaluate Infinity.")?
+        .TLCCache | .TLCNoOp => cx.evalc(cx.xs[at], fp)?
+        .TLCDefer => TRUE
         .TLCEval => cx.evalc(cx.xs[at], fp)?
         .ToString => {
             let a = cx.evalc(cx.xs[at], fp)?

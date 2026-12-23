@@ -88,6 +88,14 @@ pub enum F {
     UGraphIsStronglyConnected
     IOEnv
     Atoi
+    Infinity
+    TLCModelValue
+    TLCFP
+    AssertError
+    TLCGetOrDefault
+    TLCCache
+    TLCNoOp
+    TLCDefer
 }
 
 /// (name, function, arity, parameters that are operators as bits)
@@ -140,6 +148,14 @@ pub fn native(name: str) -> Option<(F, u32, u32)> {
         "/" => (.DivReal, 2, 0)
         "RandomSubset" => (.RandomSubset, 2, 0)
         "RandomSetOfSubsets" => (.RandomSetOfSubsets, 3, 0)
+        "Infinity" => (.Infinity, 0, 0)
+        "TLCModelValue" => (.TLCModelValue, 1, 0)
+        "TLCFP" => (.TLCFP, 1, 0)
+        "AssertError" => (.AssertError, 2, 0)
+        "TLCGetOrDefault" => (.TLCGetOrDefault, 2, 0)
+        "TLCCache" => (.TLCCache, 2, 0)
+        "TLCNoOp" => (.TLCNoOp, 1, 0)
+        "TLCDefer" => (.TLCDefer, 1, 0)
         _ => return .None
     }
     .Some(r)
@@ -357,7 +373,12 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
     let root = cx.insts[inst.to_u64()].root
     let consts = cx.ast.modules[module.to_u64()].constants.clone()
     for c in consts {
-        let b = if root { cx.config_bind(c.name, mname) ?? Bind { k: B_FREE, a: c.name, b: 0, c: 0 } } else { cx.param_bind(inst, c.name) }
+        let b = if root {
+            match cx.config_bind(c.name, mname) {
+                .Some(b) => b
+                .None => return stop(151, "The constant parameter ${cx.name(c.name)} is not assigned a value by the configuration file.")?
+            }
+        } else { cx.param_bind(inst, c.name) }
         cx.ctxs[id.to_u64()].map.insert(c.name, b)
     }
     let vars = cx.ast.modules[module.to_u64()].variables.clone()
@@ -417,7 +438,487 @@ priv fn Cx.config_bind(mut cx: Cx, name: u32, module: str) -> Option<Bind> {
         let v = cx.cfg.consts[i].value
         return .Some(Bind { k: B_CONST, a: cx.konst(v), b: 0, c: 0 })
     }
+    for i in 0..cx.cfg.op_tables.len() {
+        if cx.cfg.op_tables[i].name != name { continue }
+        let q = cx.cfg.op_tables[i].module
+        if q != NONE && cx.v.names.text(q) != module { continue }
+        let arity = cx.cfg.op_tables[i].arity
+        let entries = cx.cfg.op_tables[i].entries.clone()
+        let saved = cx.save()
+        cx.nslots = arity
+        cx.depth = arity
+        let stride = (arity + 1).to_u64()
+        let nrows = entries.len() / stride
+        let arms: Vec<u32> = []
+        let kids: Vec<u32> = []
+        for r in 0..nrows {
+            let off = r * stride
+            let tests: Vec<u32> = []
+            for k in 0..arity {
+                let loc = cx.node(.Loc, k, 0, 0, 0, 0, k + 1)
+                let val = cx.konst(entries[off + k.to_u64()])
+                tests.push(cx.op2(.Eq, loc, val))
+            }
+            let guard = if arity == 1 { tests[0] } else { cx.list_node(.And, tests, 0, 0) }
+            let res = cx.konst(entries[off + arity.to_u64()])
+            arms.push(guard)
+            arms.push(res)
+            kids.push(guard)
+            kids.push(res)
+        }
+        let base = cx.kids.len()
+        for k in kids { cx.kids.push(k) }
+        let at = cx.xlist(arms)
+        let body = cx.done(.Case, at, nrows.to_u32(), NONE, base, 0, 0)
+        cx.restore(saved)
+        let params: Vec<Param> = []
+        for k in 0..arity { params.push(Param { name: cx.v.names.id("_arg$k"), arity: 0 }) }
+        let def_id = cx.ast.defs.len().to_u32()
+        cx.ast.defs.push(Def { name, params: move params, body: 0, inst: NONE, local: false, fcn: false, selfref: false, loc: 0 })
+        let o = cx.ops.len().to_u32()
+        cx.ops.push(OpDef {
+            def: def_id, ctx: cx.root_ctx, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: arity, nslots: arity, body, low: NONE,
+            state: 2, lvl: 0, fl: 0, dom: NONE, memo: false
+        })
+        return .Some(Bind { k: B_OP, a: o, b: 0, c: 0 })
+    }
     .None
+}
+
+priv fn Cx.is_root_constant(cx: Cx, ctx: u32, name: u32) -> bool {
+    let c = cx.ctxs[ctx.to_u64()]
+    for k in cx.ast.modules[c.module.to_u64()].constants {
+        if k.name == name && k.arity == 0 { return true }
+    }
+    for e in c.exts { if cx.is_root_constant(e, name) { return true } }
+    false
+}
+
+/// Validates config constant substitutions and required config operator names.
+pub fn Cx.check_cfg_consts(mut cx: Cx) fails { Stop } {
+    for i in 0..cx.cfg.consts.len() {
+        let cname = cx.cfg.consts[i].name
+        let q = cx.cfg.consts[i].module
+        let alias = cx.cfg.consts[i].alias
+        if alias == NONE || q != NONE { continue }
+        if !cx.is_root_constant(cx.root_ctx, cname) { continue }
+        let r = cx.resolve(cx.root_ctx, alias)
+        if r is .Some(b) {
+            if b.k == B_VAR {
+                return stop(151, "The configuration file substitutes constant ${cx.name(cname)} with non-constant ${cx.name(alias)}.")?
+            }
+            if b.k == B_OP {
+                let op_id = b.a
+                if cx.ops[op_id.to_u64()].nparams == 0 {
+                    cx.ready(op_id)?
+                    let op = cx.ops[op_id.to_u64()]
+                    if op.lvl > 0 || op.fl & FL_IMPURE != 0 {
+                        return stop(151, "The configuration file substitutes constant ${cx.name(cname)} with non-constant ${cx.name(alias)}.")?
+                    }
+                }
+            }
+        }
+    }
+    if cx.cfg.spec != NONE && cx.resolve(cx.root_ctx, cx.cfg.spec) is .None {
+        return stop(151, "The specification ${cx.name(cx.cfg.spec)} specified in the configuration file is not defined in the specification.")?
+    }
+    if cx.cfg.spec == NONE {
+        if cx.cfg.init != NONE && cx.resolve(cx.root_ctx, cx.cfg.init) is .None {
+            return stop(151, "The initial predicate ${cx.name(cx.cfg.init)} specified in the configuration file is not defined in the specification.")?
+        }
+        if cx.cfg.next != NONE && cx.resolve(cx.root_ctx, cx.cfg.next) is .None {
+            return stop(151, "The next-state relation ${cx.name(cx.cfg.next)} specified in the configuration file is not defined in the specification.")?
+        }
+    }
+}
+
+priv fn Cx.ast_uses_name(cx: Cx, n: u32, target: u32) -> bool {
+    if n == NONE { return false }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Name => x.a == target
+        .Call => {
+            if x.a == target { return true }
+            for i in 0..x.c { if cx.ast_uses_name(cx.ast.extra[(x.b + i).to_u64()], target) { return true } }
+            false
+        }
+        .Bang => {
+            for i in 0..x.b { if cx.ast_uses_name(cx.ast.extra[(x.a + i).to_u64()], target) { return true } }
+            false
+        }
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..x.b { if cx.ast_uses_name(cx.ast.extra[(x.a + i).to_u64()], target) { return true } }
+            false
+        }
+        .Prime | .Field | .Label => cx.ast_uses_name(x.a, target) || (x.k == .Label && cx.ast_uses_name(x.b, target))
+        .Index | .SqAct | .AnAct | .Wf | .Sf | .FcnSet => cx.ast_uses_name(x.a, target) || cx.ast_uses_name(x.b, target)
+        .If => cx.ast_uses_name(x.a, target) || cx.ast_uses_name(x.b, target) || cx.ast_uses_name(x.c, target)
+        .Rec | .RecSet => {
+            for i in 0..x.b { if cx.ast_uses_name(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], target) { return true } }
+            false
+        }
+        .Except => {
+            if cx.ast_uses_name(x.a, target) { return true }
+            for i in 0..x.c {
+                let u = cx.ast.nodes[cx.ast.extra[(x.b + i).to_u64()].to_u64()]
+                if cx.ast_uses_name(u.c, target) { return true }
+            }
+            false
+        }
+        .Case => {
+            for i in 0..x.b {
+                if cx.ast_uses_name(cx.ast.extra[(x.a + 2 * i).to_u64()], target) { return true }
+                if cx.ast_uses_name(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], target) { return true }
+            }
+            x.c != NONE && cx.ast_uses_name(x.c, target)
+        }
+        .Let => {
+            for i in 0..x.b {
+                let d = cx.ast.extra[(x.a + i).to_u64()]
+                if cx.ast.defs[d.to_u64()].body != NONE && cx.ast_uses_name(cx.ast.defs[d.to_u64()].body, target) { return true }
+            }
+            cx.ast_uses_name(x.c, target)
+        }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => {
+            for i in 0..x.b {
+                let bn = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                if bn.c != NONE && cx.ast_uses_name(bn.c, target) { return true }
+            }
+            cx.ast_uses_name(x.c, target)
+        }
+        .Lambda => cx.ast_uses_name(x.c, target)
+        _ => false
+    }
+}
+
+priv fn Cx.ast_level(cx: Cx, n: u32, mod_id: u32, depth: u32) -> u8 {
+    if n == NONE || depth > 24 { return 0 }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Num | .Str | .At => 0
+        .Name => {
+            let nm = x.a
+            for v in cx.ast.modules[mod_id.to_u64()].variables { if v == nm { return 1 } }
+            for u in cx.ast.modules[mod_id.to_u64()].units {
+                if u is .Def(d) {
+                    if cx.ast.defs[d.to_u64()].name == nm && cx.ast.defs[d.to_u64()].params.len() == 0 && cx.ast.defs[d.to_u64()].inst == NONE {
+                        return cx.ast_level(cx.ast.defs[d.to_u64()].body, mod_id, depth + 1)
+                    }
+                }
+            }
+            0
+        }
+        .Prime => 2
+        .SqAct | .AnAct => 2
+        .Wf | .Sf | .TForall | .TExists => 3
+        .Label => cx.ast_level(x.b, mod_id, depth + 1)
+        .Field => cx.ast_level(x.a, mod_id, depth + 1)
+        .Call => {
+            let s = cx.v.names.text(x.a)
+            if s == "[]" || s == "<>" || s == "~>" || s == "-+->" { return 3 }
+            if s == "ENABLED" { return 1 }
+            if s == "UNCHANGED" { return 2 }
+            let lvl: u8 = 0
+            for i in 0..x.c {
+                let l = cx.ast_level(cx.ast.extra[(x.b + i).to_u64()], mod_id, depth + 1)
+                if l > lvl { lvl = l }
+            }
+            lvl
+        }
+        .And | .Or | .Set | .Tuple => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let l = cx.ast_level(cx.ast.extra[(x.a + i).to_u64()], mod_id, depth + 1)
+                if l > lvl { lvl = l }
+            }
+            lvl
+        }
+        .Index | .FcnSet => {
+            let l0 = cx.ast_level(x.a, mod_id, depth + 1)
+            let l1 = cx.ast_level(x.b, mod_id, depth + 1)
+            if l0 > l1 { l0 } else { l1 }
+        }
+        .If => {
+            let l = cx.ast_level(x.a, mod_id, depth + 1)
+            let l1 = cx.ast_level(x.b, mod_id, depth + 1)
+            let l2 = cx.ast_level(x.c, mod_id, depth + 1)
+            if l1 > l { l = l1 }
+            if l2 > l { l = l2 }
+            l
+        }
+        .Rec | .RecSet => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let l = cx.ast_level(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], mod_id, depth + 1)
+                if l > lvl { lvl = l }
+            }
+            lvl
+        }
+        .Case => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let l0 = cx.ast_level(cx.ast.extra[(x.a + 2 * i).to_u64()], mod_id, depth + 1)
+                let l1 = cx.ast_level(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], mod_id, depth + 1)
+                if l0 > lvl { lvl = l0 }
+                if l1 > lvl { lvl = l1 }
+            }
+            if x.c != NONE {
+                let lo = cx.ast_level(x.c, mod_id, depth + 1)
+                if lo > lvl { lvl = lo }
+            }
+            lvl
+        }
+        .Forall | .Exists | .Choose | .Filter | .MapSet | .Fcn => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let bn = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                if bn.c != NONE {
+                    let l = cx.ast_level(bn.c, mod_id, depth + 1)
+                    if l > lvl { lvl = l }
+                }
+            }
+            let lb = cx.ast_level(x.c, mod_id, depth + 1)
+            if lb > lvl { lvl = lb }
+            lvl
+        }
+        .Let => cx.ast_level(x.c, mod_id, depth + 1)
+        .Except => cx.ast_level(x.a, mod_id, depth + 1)
+        .Bang => 0
+        _ => 0
+    }
+}
+
+priv fn Cx.ast_is_non_leibniz_body(cx: Cx, n: u32, pnames: Vec<u32>) -> bool {
+    if n == NONE { return false }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Prime => {
+            for p in pnames { if cx.ast_uses_name(x.a, p) { return true } }
+            false
+        }
+        .Call => {
+            let s = cx.v.names.text(x.a)
+            if s == "UNCHANGED" || s == "ENABLED" {
+                for i in 0..x.c {
+                    let a = cx.ast.extra[(x.b + i).to_u64()]
+                    for p in pnames { if cx.ast_uses_name(a, p) { return true } }
+                }
+            }
+            for i in 0..x.c {
+                if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.b + i).to_u64()], pnames) { return true }
+            }
+            false
+        }
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..x.b { if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + i).to_u64()], pnames) { return true } }
+            false
+        }
+        .Label => cx.ast_is_non_leibniz_body(x.b, pnames)
+        .Field => cx.ast_is_non_leibniz_body(x.a, pnames)
+        .Index | .SqAct | .AnAct | .Wf | .Sf | .FcnSet => cx.ast_is_non_leibniz_body(x.a, pnames) || cx.ast_is_non_leibniz_body(x.b, pnames)
+        .If => cx.ast_is_non_leibniz_body(x.a, pnames) || cx.ast_is_non_leibniz_body(x.b, pnames) || cx.ast_is_non_leibniz_body(x.c, pnames)
+        .Rec | .RecSet => {
+            for i in 0..x.b { if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], pnames) { return true } }
+            false
+        }
+        .Case => {
+            for i in 0..x.b {
+                if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + 2 * i).to_u64()], pnames) { return true }
+                if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], pnames) { return true }
+            }
+            x.c != NONE && cx.ast_is_non_leibniz_body(x.c, pnames)
+        }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => cx.ast_is_non_leibniz_body(x.c, pnames)
+        .Let => cx.ast_is_non_leibniz_body(x.c, pnames)
+        .Lambda => cx.ast_is_non_leibniz_body(x.c, pnames)
+        _ => false
+    }
+}
+
+priv fn Cx.ast_is_non_leibniz_expr(cx: Cx, e: u32, mod_id: u32, depth: u32) -> bool {
+    if e == NONE || depth > 8 { return false }
+    let x = cx.ast.nodes[e.to_u64()]
+    if x.k == .Lambda {
+        let pnames: Vec<u32> = []
+        for i in 0..x.b { pnames.push(cx.ast.extra[(x.a + i).to_u64()]) }
+        return cx.ast_is_non_leibniz_body(x.c, pnames)
+    }
+    if x.k == .Name {
+        for u in cx.ast.modules[mod_id.to_u64()].units {
+            if u is .Def(d) {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.name == x.a && df.inst == NONE && df.params.len() > 0 {
+                    let pnames: Vec<u32> = []
+                    for p in df.params { pnames.push(p.name) }
+                    return cx.ast_is_non_leibniz_body(df.body, pnames)
+                }
+            }
+        }
+    }
+    if x.k == .Bang && x.b >= 2 {
+        let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
+        let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
+        for u in cx.ast.modules[mod_id.to_u64()].units {
+            if u is .Def(d) {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.name == first.a && df.inst != NONE {
+                    let inst = cx.ast.insts[df.inst.to_u64()]
+                    if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                        for tu in cx.ast.modules[tm.to_u64()].units {
+                            if tu is .Def(td) {
+                                let tdf = cx.ast.defs[td.to_u64()]
+                                if tdf.name == last.a && tdf.inst == NONE && tdf.params.len() > 0 {
+                                    let pnames: Vec<u32> = []
+                                    for p in tdf.params { pnames.push(p.name) }
+                                    return cx.ast_is_non_leibniz_body(tdf.body, pnames)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn Cx.check_sany_expr(cx: Cx, n: u32, mod_id: u32) fails { Stop } {
+    if n == NONE { return }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Call => {
+            let s = cx.v.names.text(x.a)
+            if (s == "~>" || s == "-+->") && x.c == 2 {
+                let l0 = cx.ast_level(cx.ast.extra[x.b.to_u64()], mod_id, 0)
+                let l1 = cx.ast_level(cx.ast.extra[(x.b + 1).to_u64()], mod_id, 0)
+                if l0 == 2 || l1 == 2 { return stop(150, "Level error: temporal operator applied to action formula.")? }
+            }
+            if (s == "[]" || s == "<>") && x.c == 1 {
+                let arg_id = cx.ast.extra[x.b.to_u64()]
+                let ak = cx.ast.nodes[arg_id.to_u64()].k
+                let allow = if s == "[]" { ak == .SqAct } else { ak == .AnAct }
+                if !allow && cx.ast_level(arg_id, mod_id, 0) == 2 {
+                    return stop(150, "Level error: temporal operator applied to action formula.")?
+                }
+            }
+            for i in 0..x.c { cx.check_sany_expr(cx.ast.extra[(x.b + i).to_u64()], mod_id)? }
+        }
+        .Bang => {
+            if x.b >= 2 {
+                let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
+                if first.k == .Call && first.c > 0 {
+                    for u in cx.ast.modules[mod_id.to_u64()].units {
+                        if u is .Def(d) {
+                            let df = cx.ast.defs[d.to_u64()]
+                            if df.name == first.a && df.inst != NONE && df.params.len() == first.c.to_u64() {
+                                let inst = cx.ast.insts[df.inst.to_u64()]
+                                if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                                    for sub in inst.with {
+                                        let is_var = false
+                                        for vn in cx.ast.modules[tm.to_u64()].variables { if vn == sub.name { is_var = true } }
+                                        if !is_var { continue }
+                                        for k in 0..df.params.len() {
+                                            if cx.ast_uses_name(sub.value, df.params[k].name) {
+                                                let arg_id = cx.ast.extra[(first.b + k.to_u32()).to_u64()]
+                                                if cx.ast_level(arg_id, mod_id, 0) >= 2 {
+                                                    return stop(150, "Level error: variable ${cx.name(sub.name)} substituted by action/temporal argument.")?
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Forall | .Exists => {
+            let body_l = cx.ast_level(x.c, mod_id, 0)
+            if body_l == 3 {
+                for i in 0..x.b {
+                    let bn = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                    if bn.c != NONE && cx.ast_level(bn.c, mod_id, 0) >= 2 {
+                        return stop(150, "Level error: temporal operator applied to action formula.")?
+                    }
+                }
+            }
+            cx.check_sany_expr(x.c, mod_id)?
+        }
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..x.b { cx.check_sany_expr(cx.ast.extra[(x.a + i).to_u64()], mod_id)? }
+        }
+        .If => {
+            cx.check_sany_expr(x.a, mod_id)?
+            cx.check_sany_expr(x.b, mod_id)?
+            cx.check_sany_expr(x.c, mod_id)?
+        }
+        .Label => cx.check_sany_expr(x.b, mod_id)?
+        .Let => {
+            for i in 0..x.b {
+                let d = cx.ast.extra[(x.a + i).to_u64()]
+                if cx.ast.defs[d.to_u64()].inst == NONE { cx.check_sany_expr(cx.ast.defs[d.to_u64()].body, mod_id)? }
+            }
+            cx.check_sany_expr(x.c, mod_id)?
+        }
+        _ => {}
+    }
+}
+
+/// Static level and Leibniz checks matching SANY (exit 150).
+pub fn Cx.check_sany(cx: Cx, mod_id: u32) fails { Stop } {
+    if cx.own_modules.get_cloned(mod_id) ?? false { return }
+    let units = cx.ast.modules[mod_id.to_u64()].units.clone()
+    for u in units {
+        match u {
+            .Inst { id: iid, .. } => {
+                let inst = cx.ast.insts[iid.to_u64()]
+                if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                    for sub in inst.with {
+                        for c in cx.ast.modules[tm.to_u64()].constants {
+                            if c.name == sub.name {
+                                if cx.ast_level(sub.value, mod_id, 0) == 3 {
+                                    return stop(150, "Level error: constant ${cx.name(sub.name)} substituted by temporal expression.")?
+                                }
+                                if c.arity > 0 && cx.ast_is_non_leibniz_expr(sub.value, mod_id, 0) {
+                                    return stop(150, "Non-Leibniz operator substituted for constant ${cx.name(sub.name)}.")?
+                                }
+                            }
+                        }
+                        for vn in cx.ast.modules[tm.to_u64()].variables {
+                            if vn == sub.name && cx.ast_level(sub.value, mod_id, 0) >= 2 {
+                                return stop(150, "Level error: variable ${cx.name(sub.name)} substituted by expression of action/temporal level.")?
+                            }
+                        }
+                    }
+                }
+            }
+            .Def(d) => {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.inst != NONE {
+                    let inst = cx.ast.insts[df.inst.to_u64()]
+                    if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                        for sub in inst.with {
+                            for c in cx.ast.modules[tm.to_u64()].constants {
+                                if c.name == sub.name {
+                                    if cx.ast_level(sub.value, mod_id, 0) == 3 {
+                                        return stop(150, "Level error: constant ${cx.name(sub.name)} substituted by temporal expression.")?
+                                    }
+                                    if c.arity > 0 && cx.ast_is_non_leibniz_expr(sub.value, mod_id, 0) {
+                                        return stop(150, "Non-Leibniz operator substituted for constant ${cx.name(sub.name)}.")?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    cx.check_sany_expr(df.body, mod_id)?
+                }
+            }
+            .Assume(body) => cx.check_sany_expr(body, mod_id)?
+            .Module(_) => {}
+        }
+    }
 }
 
 /// What the configuration replaces definition `name` of `module` with.
@@ -471,6 +972,50 @@ pub fn Cx.find(cx: Cx, ctx: u32, name: u32, outside: bool) -> Option<Bind> {
     .None
 }
 
+priv fn Cx.symbol_op(mut cx: Cx, name: u32) -> Option<u32> {
+    let text = cx.name(name)
+    let is_un = text == "~" || text == "-." || text == "SUBSET" || text == "UNION" || text == "DOMAIN" || text == "ENABLED" || text == "UNCHANGED" || text == "[]" || text == "<>" || text == "'"
+    let is_bin = text == "/\\" || text == "\\/" || text == "=" || text == "#" || text == "\\in" || text == "\\notin" || text == "\\subseteq" || text == "=>" || text == "<=>" || text == "\\cup" || text == "\\cap" || text == "\\" || text == "+" || text == "-" || text == "*" || text == "\\div" || text == "%" || text == "^" || text == "<" || text == "<=" || text == ">" || text == ">=" || text == ".." || text == "~>" || text == "\\X"
+    if !is_un && !is_bin { return .None }
+    let arity: u32 = if is_un { 1 } else { 2 }
+    let params: Vec<Param> = []
+    let pnodes: Vec<u32> = []
+    let p0 = cx.v.names.id("_a")
+    let p1 = cx.v.names.id("_b")
+    for i in 0..arity {
+        let pn = if i == 0 { p0 } else { p1 }
+        params.push(Param { name: pn, arity: 0 })
+        let idx = cx.ast.nodes.len().to_u32()
+        cx.ast.nodes.push(Node { k: .Name, loc: 0, a: pn, b: 0, c: 0 })
+        pnodes.push(idx)
+    }
+    let extra_at = cx.ast.extra.len().to_u32()
+    for pn in pnodes { cx.ast.extra.push(pn) }
+    let call_node = cx.ast.nodes.len().to_u32()
+    cx.ast.nodes.push(Node { k: .Call, loc: 0, a: name, b: extra_at, c: arity })
+    let def_id = cx.ast.defs.len().to_u32()
+    cx.ast.defs.push(Def { name, params: move params, body: call_node, inst: NONE, local: false, fcn: false, selfref: false, loc: 0 })
+    let o = cx.ops.len().to_u32()
+    cx.ops.push(OpDef {
+        def: def_id, ctx: cx.root_ctx, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: arity, nslots: arity, body: 0, low: NONE,
+        state: 2, lvl: 0, fl: 0, dom: NONE, memo: false
+    })
+    let saved = cx.save()
+    cx.nslots = arity
+    cx.depth = arity
+    let nodes: Vec<u32> = []
+    for i in 0..arity { nodes.push(cx.node(.Loc, i, 0, 0, 0, 0, i + 1)) }
+    let body = try cx.symbol(text, nodes, 0)
+    cx.restore(saved)
+    match move body {
+        .Ok(b) => {
+            cx.ops[o.to_u64()].body = b
+            .Some(o)
+        }
+        .Err(_) => .None
+    }
+}
+
 /// Follows aliases until a real binding; the second part is the context it was found in.
 pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
     let at = ctx
@@ -488,7 +1033,12 @@ pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
             continue
         }
         let text = cx.name(n)
-        if n != from || cx.cfg.consts.len() == 0 { return .None }
+        if n != from {
+            if native(text) is .Some(t) { return .Some(Bind { k: B_NATIVE, a: cx.native_op(t), b: 0, c: 0 }) }
+            if cx.symbol_op(n) is .Some(o) { return .Some(Bind { k: B_OP, a: o, b: 0, c: 0 }) }
+            return .None
+        }
+        if cx.cfg.consts.len() == 0 { return .None }
         // A native operator may be replaced by the configuration.
         let module = cx.name(cx.ast.modules[cx.ctxs[at.to_u64()].module.to_u64()].name)
         if native(text) is .None { return .None }
@@ -679,6 +1229,7 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             cx.done(.Case, at, x.b, other, base, 0, 0)
         }
         .Let => cx.lower_let(x, s)?
+        .Label => cx.lower(x.b, s)?
         .Lambda => cx.unsupported(n, "LAMBDA outside an operator argument")?
         .SqAct | .AnAct => {
             let a = cx.lower(x.a, s)?
@@ -980,6 +1531,8 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
 
 priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
     if t.1 != args.len().to_u32() { return cx.unsupported(n, "A native operator with ${args.len()} arguments")? }
+    if t.0 == .TLCCache || t.0 == .TLCNoOp { return cx.lower_at(args[0].node, args[0].ctx, args[0].scope)? }
+    if t.0 == .TLCDefer { return cx.konst(TRUE) }
     let nodes: Vec<u32> = []
     for i in 0..t.1 {
         let a = args[i.to_u64()]
@@ -989,7 +1542,7 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
 }
 
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
-    let impure = f == .TLCGet || f == .TLCSet
+    let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault
     let rand = f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
     if f == .Nat { return cx.konst(cx.v.mk(O_NAT, cx.v.tmp.len())) }
     if f == .Int { return cx.konst(cx.v.mk(O_INT, cx.v.tmp.len())) }
@@ -1020,11 +1573,12 @@ priv fn Cx.symbol(mut cx: Cx, t: str, xs: Vec<u32>, n: u32) -> u32 fails { Stop 
             "ENABLED" => .En
             "[]" => .Always
             "<>" => .Event
+            "'" => .Prime
             _ => return stop(150, "Unknown operator $t at ${cx.at(n)}")?
         }
         let base = cx.kids.len()
         cx.kids.push(xs[0])
-        if op == .Unch { return cx.done(op, xs[0], 0, 0, base, 2, FL_PRIME) }
+        if op == .Unch || op == .Prime { return cx.done(op, xs[0], 0, 0, base, 2, FL_PRIME) }
         if op == .En {
             let a = cx.done(op, xs[0], 0, 0, base, 1, FL_PRIME)
             cx.ir[a.to_u64()].lvl = 1
@@ -1315,7 +1869,33 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
     cx.cur = a.ctx
     let x = cx.ast.nodes[a.node.to_u64()]
     let o = NONE
-    if x.k == .Lambda { o = cx.new_op(NONE, a.node, a.ctx, a.scope, cx.flevel) } else if x.k == .Name {
+    if x.k == .Lambda { o = cx.new_op(NONE, a.node, a.ctx, a.scope, cx.flevel) } else if x.k == .Bang {
+        let arity = cx.bang_arity(x, a.scope)
+        o = cx.ops.len().to_u32()
+        cx.ops.push(OpDef {
+            def: NONE, ctx: a.ctx, scope: a.scope, lam: NONE, native: NONE, frame: cx.flevel, nparams: arity, nslots: arity,
+            body: 0, low: NONE, state: 2, lvl: 0, fl: 0, dom: NONE, memo: false
+        })
+        let saved = cx.save()
+        cx.nslots = 0
+        cx.depth = arity
+        let s = a.scope
+        let bargs: Vec<Arg> = []
+        for i in 0..arity {
+            let slot = cx.new_slot()
+            let pn = cx.v.names.id("_sub$i")
+            s = cx.push_scope(s, pn, S_VAL, 0, slot, 0, 0, 0)
+            let pnode = cx.ast.nodes.len().to_u32()
+            cx.ast.nodes.push(Node { k: .Name, loc: x.loc, a: pn, b: 0, c: 0 })
+            bargs.push(Arg { node: pnode, ctx: a.ctx, scope: s })
+        }
+        let body = cx.lower_bang(a.node, bargs, s)?
+        cx.ops[o.to_u64()].body = body
+        cx.ops[o.to_u64()].nslots = cx.nslots
+        cx.ops[o.to_u64()].lvl = cx.ir[body.to_u64()].lvl
+        cx.ops[o.to_u64()].fl = cx.ir[body.to_u64()].fl & (FL_IMPURE | FL_PRIME | FL_RAND)
+        cx.restore(saved)
+    } else if x.k == .Name {
         let e = cx.lookup(a.scope, x.a)
         if e != NONE {
             let sc = cx.scopes[e.to_u64()]
@@ -1342,7 +1922,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
                 let text = cx.name(x.a)
                 if native(text) is .Some(t) { o = cx.native_op(t) } else {
                     // A language operator such as + or \cup.
-                    let two: u32 = if text == "~" || text == "-." || text == "SUBSET" || text == "UNION" || text == "DOMAIN" { 1 } else { 2 }
+                    let two: u32 = if text == "~" || text == "-." || text == "SUBSET" || text == "UNION" || text == "DOMAIN" || text == "ENABLED" || text == "UNCHANGED" || text == "[]" || text == "<>" || text == "'" || text == "^+" || text == "^*" || text == "^#" { 1 } else { 2 }
                     o = cx.ops.len().to_u32()
                     cx.ops.push(OpDef {
                         def: NONE, ctx: 0, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: two, nslots: two, body: 0, low: NONE,
@@ -1392,26 +1972,146 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     r
 }
 
-/// `I!Op(..)`, `I(x)!J!Op` and `Op!2`.
+priv fn Cx.bang_arity(mut cx: Cx, x: Node, s: u32) -> u32 {
+    let old = cx.cur
+    let scope = s
+    let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
+    let mi = cx.instance_named(first.a, s)
+    let idx: u32 = 0
+    if mi != NONE {
+        while idx < x.b - 1 {
+            let p = cx.ast.nodes[cx.ast.extra[(x.a + idx).to_u64()].to_u64()]
+            let m = if idx == 0 { mi } else { cx.instance_named(p.a, NONE) }
+            if m == NONE { break }
+            let iargs = if p.k == .Call { cx.arg_list(p.b, p.c, scope) } else { [] }
+            if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+            let next_ctx = try cx.enter_instance(m, iargs)
+            match move next_ctx {
+                .Ok(c) => cx.cur = c
+                .Err(_) => {
+                    cx.cur = old
+                    return 0
+                }
+            }
+            if idx > 0 { scope = NONE }
+            idx += 1
+        }
+    }
+    let start_scope = if idx == 0 { s } else { NONE }
+    let fp = cx.ast.nodes[cx.ast.extra[(x.a + idx).to_u64()].to_u64()]
+    let op = NONE
+    if start_scope != NONE {
+        let le = cx.lookup(start_scope, fp.a)
+        if le != NONE && cx.scopes[le.to_u64()].kind == S_OP { op = cx.scopes[le.to_u64()].a }
+    }
+    if op == NONE {
+        if cx.resolve(cx.cur, fp.a) is .Some(b) { if b.k == B_OP { op = b.a } }
+    }
+    let need: u32 = 0
+    if op != NONE && cx.ops[op.to_u64()].def != NONE {
+        let d = cx.ops[op.to_u64()].def.to_u64()
+        let fctx = cx.ops[op.to_u64()].ctx
+        let cur_s = cx.ops[op.to_u64()].scope
+        let e = cx.ast.defs[d].body
+        if fp.k != .Call { need += cx.ast.defs[d].params.len().to_u32() }
+        for i in idx + 1..x.b {
+            let p = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+            if p.k == .Num {
+                let k = std.text.parse_u64(cx.v.names.text(p.a)) catch { _ => 0 }
+                let next_e = try cx.subexpr_step_num(e, k, fctx, mut cur_s)
+                match move next_e {
+                    .Ok(ne) => e = ne
+                    .Err(_) => break
+                }
+                continue
+            }
+            let pname = cx.v.names.text(p.a).to_owned()
+            if p.k == .Name && pname == ":" {
+                e = cx.unwrap_label(e)
+                continue
+            }
+            if p.k == .Name && (pname == "<<" || pname == ">>") {
+                let cur = cx.unwrap_label(e)
+                let y = cx.ast.nodes[cur.to_u64()]
+                let k: u64 = if pname == "<<" { 1 } else if y.k == .Call && y.c == 1 { 1 } else if y.k == .Call && y.c >= 2 { y.c.to_u64() } else if (y.k == .And || y.k == .Or || y.k == .Tuple || y.k == .Set) && y.b >= 1 { y.b.to_u64() } else { 2 }
+                let next_e = try cx.subexpr_step_num(e, k, fctx, mut cur_s)
+                match move next_e {
+                    .Ok(ne) => e = ne
+                    .Err(_) => break
+                }
+                continue
+            }
+            if (p.k == .Call && pname == "(") || (p.k == .Name && pname == "@") {
+                let cur = cx.unwrap_label(e)
+                let y = cx.ast.nodes[cur.to_u64()]
+                if p.k != .Call { need += cx.binder_names(y).len().to_u32() }
+                e = y.c
+                continue
+            }
+            let cur = e
+            if cx.ast.nodes[cur.to_u64()].k == .Label && cx.ast.nodes[cur.to_u64()].a != p.a { cur = cx.ast.nodes[cur.to_u64()].b }
+            let hit = false
+            if cx.ast.nodes[cur.to_u64()].k == .Let {
+                let ln = cx.ast.nodes[cur.to_u64()]
+                for j in 0..ln.b {
+                    let ld = cx.ast.extra[(ln.a + j).to_u64()]
+                    if cx.ast.defs[ld.to_u64()].name == p.a {
+                        if p.k != .Call { need += cx.ast.defs[ld.to_u64()].params.len().to_u32() }
+                        e = cx.ast.defs[ld.to_u64()].body
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if hit { continue }
+            if cx.search_label(cur, p.a, fctx, cur_s) is .Some(found) {
+                let ln = cx.ast.nodes[found.0.to_u64()]
+                let head = cx.ast.nodes[ln.c.to_u64()]
+                if head.k == .Call && p.k != .Call { need += head.c }
+                e = ln.b
+            }
+        }
+    }
+    cx.cur = old
+    need
+}
+
+/// `I!Op(..)`, `I(x)!J!Op` and `Op!2!lab(x)!<<`.
 priv fn Cx.lower_bang(mut cx: Cx, n: u32, args: Vec<Arg>, s: u32) -> u32 fails { Stop } {
     let x = cx.ast.nodes[n.to_u64()]
     let old = cx.cur
     let scope = s
     let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
-    // Operator sub-expressions: the first part names an operator, not an instance.
     let mi = cx.instance_named(first.a, s)
     if mi == NONE {
-        let r = cx.lower_part(x, s)?
+        let r = cx.lower_part(x, 0, args, s, old, s)?
+        cx.cur = old
         return r
     }
-    for i in 0..x.b - 1 {
-        let p = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
-        let m = if i == 0 { mi } else { cx.instance_named(p.a, NONE) }
-        if m == NONE { return cx.unsupported(n, "Name ${cx.name(p.a)} before !")? }
+    let idx: u32 = 0
+    while idx < x.b - 1 {
+        let p = cx.ast.nodes[cx.ast.extra[(x.a + idx).to_u64()].to_u64()]
+        let m = if idx == 0 { mi } else { cx.instance_named(p.a, NONE) }
+        if m == NONE {
+            let r = cx.lower_part(x, idx, args, NONE, old, s)?
+            cx.cur = old
+            return r
+        }
+        let mdef = cx.ast.defs[cx.minsts[m.to_u64()].def.to_u64()].inst
+        let mmod = cx.ast.insts[mdef.to_u64()].module
+        if is_std_module(cx.v.names.text(mmod)) {
+            let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
+            let list: Vec<Arg> = []
+            if last.k == .Call { for i in 0..last.c { list.push(Arg { node: cx.ast.extra[(last.b + i).to_u64()], ctx: old, scope: s }) } } else { list = args.clone() }
+            let r = cx.apply_name(last.a, list, NONE, n)?
+            cx.cur = old
+            return r
+        }
         let iargs = if p.k == .Call { cx.arg_list(p.b, p.c, scope) } else { [] }
-        if i == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+        if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
         cx.cur = cx.enter_instance(m, iargs)?
-        if i > 0 { scope = NONE }
+        if idx > 0 { scope = NONE }
+        idx += 1
     }
     let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
     let list: Vec<Arg> = []
@@ -1439,30 +2139,310 @@ pub fn Cx.enter_instance(mut cx: Cx, m: u32, args: Vec<Arg>) -> u32 fails { Stop
     let s = mi.scope
     let params = cx.ast.defs[mi.def.to_u64()].params.clone()
     if params.len() != args.len() { return stop(150, "Instance ${cx.name(cx.ast.defs[mi.def.to_u64()].name)} takes ${params.len()} arguments")? }
-    for i in 0..params.len() { s = cx.push_scope(s, params[i].name, S_SUB, 0, args[i].node, args[i].ctx, 0, args[i].scope) }
+    for i in 0..params.len() { s = cx.push_scope(s, params[i].name, if params[i].arity > 0 { S_OPSUB } else { S_SUB }, 0, args[i].node, args[i].ctx, 0, args[i].scope) }
     let inst = cx.new_inst(cx.ast.insts[d.to_u64()].with.clone(), mi.ctx, s, false)
     if params.len() == 0 { cx.minsts[m.to_u64()].made = inst }
     cx.ctx_of(inst, target, outer)?
 }
 
-/// `Op!2!1`: picks a part of a definition's body.
-priv fn Cx.lower_part(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
-    let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
-    let op = NONE
-    if cx.resolve(cx.cur, first.a) is .Some(b) { if b.k == B_OP { op = b.a } }
-    if op == NONE || cx.ops[op.to_u64()].def == NONE { return stop(150, "Unknown name ${cx.name(first.a)} before !")? }
-    let e = cx.ast.defs[cx.ops[op.to_u64()].def.to_u64()].body
-    for i in 1..x.b {
-        let p = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
-        if p.k == .Name && cx.v.names.text(p.a) == ":" { continue }
-        if p.k != .Num { return stop(150, "This use of ! is not supported (${cx.at(e)})")? }
-        let k = std.text.parse_u64(cx.v.names.text(p.a)) catch { _ => 1 }
-        let y = cx.ast.nodes[e.to_u64()]
-        if (y.k == .And || y.k == .Or) && k >= 1 && k <= y.b.to_u64() { e = cx.ast.extra[y.a.to_u64() + k - 1] } else if y.k == .Call && k >= 1 && k <= y.c.to_u64() { e = cx.ast.extra[y.b.to_u64() + k - 1] } else {
-            return stop(150, "This use of ! is not supported (${cx.at(e)})")?
+priv fn Cx.bind_sub_params(mut cx: Cx, s: u32, params: Vec<Param>, args: Vec<Arg>, tpos0: u64, q: Node, old_ctx: u32, start_scope: u32) -> u32 fails { Stop } {
+    let tpos = tpos0
+    let inner = s
+    if q.k == .Call {
+        if q.c.to_u64() != params.len() { return stop(150, "Subexpression argument count mismatch")? }
+        for i in 0..params.len() {
+            let p = params[i]
+            let an = cx.ast.extra[(q.b + i.to_u32()).to_u64()]
+            inner = cx.push_scope(inner, p.name, if p.arity > 0 { S_OPSUB } else { S_SUB }, 0, an, old_ctx, 0, start_scope)
+        }
+        return inner
+    }
+    for i in 0..params.len() {
+        if tpos >= args.len() { return stop(150, "Subexpression argument count mismatch")? }
+        let p = params[i]
+        let a = args[tpos]
+        tpos += 1
+        inner = cx.push_scope(inner, p.name, if p.arity > 0 { S_OPSUB } else { S_SUB }, 0, a.node, a.ctx, 0, a.scope)
+    }
+    inner
+}
+
+priv fn Cx.push_let_scope(mut cx: Cx, let_node: Node, ctx: u32, s: u32) -> u32 {
+    let inner = s
+    for i in 0..let_node.b {
+        let d = cx.ast.extra[(let_node.a + i).to_u64()]
+        let (dname, dbody, dinst, dself) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].selfref)
+        if dinst != NONE {
+            cx.minsts.push(ModInst { def: d, ctx, scope: inner, made: NONE })
+            inner = cx.push_scope(inner, dname, S_INST, 0, cx.minsts.len().to_u32() - 1, 0, 0, 0)
+        } else if cx.ast.defs[d.to_u64()].params.len() > 0 || dself {
+            let op = cx.new_op(d, NONE, ctx, inner, cx.flevel)
+            inner = cx.push_scope(inner, dname, S_OP, 0, op, 0, 0, 0)
+            cx.ops[op.to_u64()].scope = inner
+        } else {
+            inner = cx.push_scope(inner, dname, S_SUB, 0, dbody, ctx, 0, inner)
         }
     }
-    cx.lower_at(e, cx.ops[op.to_u64()].ctx, NONE)?
+    inner
+}
+
+priv fn Cx.unwrap_label(cx: Cx, e: u32) -> u32 {
+    let cur = e
+    while cx.ast.nodes[cur.to_u64()].k == .Label { cur = cx.ast.nodes[cur.to_u64()].b }
+    cur
+}
+
+priv fn Cx.synth_pair(mut cx: Cx, loc: u32, op: str, a: u32, b: u32) -> u32 {
+    let at = cx.ast.extra.len().to_u32()
+    cx.ast.extra.push(a)
+    cx.ast.extra.push(b)
+    let id = cx.ast.nodes.len().to_u32()
+    cx.ast.nodes.push(Node { k: .Call, loc, a: cx.v.names.id(op), b: at, c: 2 })
+    id
+}
+
+priv fn Cx.subexpr_step_num(mut cx: Cx, e: u32, k: u64, ctx: u32, mut s: u32) -> u32 fails { Stop } {
+    let cur = cx.unwrap_label(e)
+    let y = cx.ast.nodes[cur.to_u64()]
+    if y.k == .Let {
+        s = cx.push_let_scope(y, ctx, s)
+        if k == 1 { return y.c }
+        return stop(150, "Subexpression index !$k is out of range (${cx.at(cur)})")?
+    }
+    if k == 0 { return stop(150, "Subexpression index !0 is out of range (${cx.at(cur)})")? }
+    let idx = k - 1
+    match y.k {
+        .And | .Or | .Set | .Tuple => { if idx < y.b.to_u64() { return cx.ast.extra[y.a.to_u64() + idx] } }
+        .Call => { if idx < y.c.to_u64() { return cx.ast.extra[y.b.to_u64() + idx] } }
+        .Index => {
+            if idx == 0 { return y.a }
+            if idx == 1 { return y.b }
+        }
+        .Field => {
+            if idx == 0 { return y.a }
+            if idx == 1 {
+                let id = cx.ast.nodes.len().to_u32()
+                cx.ast.nodes.push(Node { k: .Str, loc: y.loc, a: y.b, b: 0, c: 0 })
+                return id
+            }
+        }
+        .Rec | .RecSet => { if idx < y.b.to_u64() { return cx.ast.extra[y.a.to_u64() + 2 * idx + 1] } }
+        .If => {
+            if idx == 0 { return y.a }
+            if idx == 1 { return y.b }
+            if idx == 2 { return y.c }
+        }
+        .Case => {
+            if idx < y.b.to_u64() {
+                let g = cx.ast.extra[y.a.to_u64() + 2 * idx]
+                let v = cx.ast.extra[y.a.to_u64() + 2 * idx + 1]
+                return cx.synth_pair(y.loc, "->", g, v)
+            }
+            if idx == y.b.to_u64() && y.c != NONE {
+                let other_nm = cx.ast.nodes.len().to_u32()
+                cx.ast.nodes.push(Node { k: .Name, loc: y.loc, a: cx.v.names.id("OTHER"), b: 0, c: 0 })
+                return cx.synth_pair(y.loc, "->", other_nm, y.c)
+            }
+        }
+        .SqAct | .AnAct | .Wf | .Sf | .FcnSet => {
+            if idx == 0 { return y.a }
+            if idx == 1 { return y.b }
+        }
+        .Except => { if idx == 0 { return y.a } }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => {
+            if idx < y.b.to_u64() {
+                let bn = cx.ast.nodes[cx.ast.extra[y.a.to_u64() + idx].to_u64()]
+                if bn.c != NONE { return bn.c }
+            }
+        }
+        .Prime => { if idx == 0 { return y.a } }
+        _ => {}
+    }
+    stop(150, "Subexpression index !$k is out of range (${cx.at(cur)})")?
+}
+
+priv fn Cx.binder_names(cx: Cx, y: Node) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..y.b {
+        let bn = cx.ast.nodes[cx.ast.extra[(y.a + i).to_u64()].to_u64()]
+        for j in 0..bn.b { out.push(cx.ast.extra[(bn.a + j).to_u64()]) }
+    }
+    out
+}
+
+priv fn Cx.search_label(mut cx: Cx, e: u32, target: u32, ctx: u32, s: u32) -> Option<(u32, u32)> {
+    let y = cx.ast.nodes[e.to_u64()]
+    if y.k == .Label {
+        if y.a == target { return .Some((e, s)) }
+        return cx.search_label(y.b, target, ctx, s)
+    }
+    if y.k == .Let {
+        let inner = cx.push_let_scope(y, ctx, s)
+        if cx.search_label(y.c, target, ctx, inner) is .Some(r) { return .Some(r) }
+        return .None
+    }
+    match y.k {
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..y.b {
+                if cx.search_label(cx.ast.extra[(y.a + i).to_u64()], target, ctx, s) is .Some(r) { return .Some(r) }
+            }
+        }
+        .Call => {
+            for i in 0..y.c {
+                if cx.search_label(cx.ast.extra[(y.b + i).to_u64()], target, ctx, s) is .Some(r) { return .Some(r) }
+            }
+        }
+        .If => {
+            if cx.search_label(y.a, target, ctx, s) is .Some(r) { return .Some(r) }
+            if cx.search_label(y.b, target, ctx, s) is .Some(r) { return .Some(r) }
+            if cx.search_label(y.c, target, ctx, s) is .Some(r) { return .Some(r) }
+        }
+        .Case => {
+            for i in 0..y.b {
+                if cx.search_label(cx.ast.extra[(y.a + 2 * i).to_u64()], target, ctx, s) is .Some(r) { return .Some(r) }
+                if cx.search_label(cx.ast.extra[(y.a + 2 * i + 1).to_u64()], target, ctx, s) is .Some(r) { return .Some(r) }
+            }
+            if y.c != NONE {
+                if cx.search_label(y.c, target, ctx, s) is .Some(r) { return .Some(r) }
+            }
+        }
+        .Index | .SqAct | .AnAct | .Wf | .Sf | .FcnSet => {
+            if cx.search_label(y.a, target, ctx, s) is .Some(r) { return .Some(r) }
+            if cx.search_label(y.b, target, ctx, s) is .Some(r) { return .Some(r) }
+        }
+        .Field | .Prime | .Except => {
+            if cx.search_label(y.a, target, ctx, s) is .Some(r) { return .Some(r) }
+        }
+        .Rec | .RecSet => {
+            for i in 0..y.b {
+                if cx.search_label(cx.ast.extra[(y.a + 2 * i + 1).to_u64()], target, ctx, s) is .Some(r) { return .Some(r) }
+            }
+        }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => {
+            for i in 0..y.b {
+                let bn = cx.ast.nodes[cx.ast.extra[(y.a + i).to_u64()].to_u64()]
+                if bn.c != NONE {
+                    if cx.search_label(bn.c, target, ctx, s) is .Some(r) { return .Some(r) }
+                }
+            }
+            if cx.search_label(y.c, target, ctx, s) is .Some(r) { return .Some(r) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// `Op!2!1`, `Op(a)!lab(x)!@!++`: picks a part of a definition's body.
+priv fn Cx.lower_part(mut cx: Cx, x: Node, start_idx: u32, tail_args: Vec<Arg>, def_scope: u32, old_ctx: u32, start_scope: u32) -> u32 fails { Stop } {
+    let first = cx.ast.nodes[cx.ast.extra[(x.a + start_idx).to_u64()].to_u64()]
+    let op = NONE
+    let fctx = cx.cur
+    let fscope: u32 = NONE
+    if def_scope != NONE {
+        let le = cx.lookup(def_scope, first.a)
+        if le != NONE && cx.scopes[le.to_u64()].kind == S_OP {
+            op = cx.scopes[le.to_u64()].a
+            fctx = cx.ops[op.to_u64()].ctx
+            fscope = cx.ops[op.to_u64()].scope
+        }
+    }
+    if op == NONE {
+        if cx.resolve(cx.cur, first.a) is .Some(b) {
+            if b.k == B_OP {
+                op = b.a
+                fctx = cx.ops[op.to_u64()].ctx
+                fscope = cx.ops[op.to_u64()].scope
+            }
+        }
+    }
+    if op == NONE || cx.ops[op.to_u64()].def == NONE { return stop(150, "Unknown name ${cx.name(first.a)} before !")? }
+    let def_id = cx.ops[op.to_u64()].def.to_u64()
+    let tpos: u64 = 0
+    let e = cx.ast.defs[def_id].body
+    let params = cx.ast.defs[def_id].params.clone()
+    let cur_s = cx.bind_sub_params(fscope, params, tail_args, tpos, first, old_ctx, start_scope)?
+    if first.k != .Call { tpos += cx.ast.defs[def_id].params.len() }
+    for i in start_idx + 1..x.b {
+        let p = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+        if p.k == .Num {
+            let k = std.text.parse_u64(cx.v.names.text(p.a)) catch { _ => 0 }
+            e = cx.subexpr_step_num(e, k, fctx, mut cur_s)?
+            continue
+        }
+        let pname = cx.v.names.text(p.a).to_owned()
+        if p.k == .Name && pname == ":" {
+            e = cx.unwrap_label(e)
+            continue
+        }
+        if p.k == .Name && pname == "<<" {
+            e = cx.subexpr_step_num(e, 1, fctx, mut cur_s)?
+            continue
+        }
+        if p.k == .Name && pname == ">>" {
+            let cur = cx.unwrap_label(e)
+            let y = cx.ast.nodes[cur.to_u64()]
+            let k: u64 = if y.k == .Call && y.c == 1 { 1 } else if y.k == .Call && y.c >= 2 { y.c.to_u64() } else if (y.k == .And || y.k == .Or || y.k == .Tuple || y.k == .Set) && y.b >= 1 { y.b.to_u64() } else { 2 }
+            e = cx.subexpr_step_num(e, k, fctx, mut cur_s)?
+            continue
+        }
+        if (p.k == .Call && pname == "(") || (p.k == .Name && pname == "@") {
+            let cur = cx.unwrap_label(e)
+            let y = cx.ast.nodes[cur.to_u64()]
+            if y.k != .Forall && y.k != .Exists && y.k != .TForall && y.k != .TExists && y.k != .Choose && y.k != .Filter && y.k != .MapSet && y.k != .Fcn {
+                return stop(150, "Cannot apply subexpression arguments (${cx.at(cur)})")?
+            }
+            let bnames = cx.binder_names(y)
+            let bps: Vec<Param> = []
+            for bn in bnames { bps.push(Param { name: bn, arity: 0 }) }
+            let nbn = bps.len()
+            cur_s = cx.bind_sub_params(cur_s, bps, tail_args, tpos, p, old_ctx, start_scope)?
+            if p.k != .Call { tpos += nbn }
+            e = y.c
+            continue
+        }
+        // `!name` or `!name(args)`: a LET definition directly at `e`, or a label below it.
+        let cur = e
+        if cx.ast.nodes[cur.to_u64()].k == .Label && cx.ast.nodes[cur.to_u64()].a != p.a { cur = cx.ast.nodes[cur.to_u64()].b }
+        let matched_let = false
+        if cx.ast.nodes[cur.to_u64()].k == .Let {
+            let ln = cx.ast.nodes[cur.to_u64()]
+            let lenv = cx.push_let_scope(ln, fctx, cur_s)
+            for j in 0..ln.b {
+                let d = cx.ast.extra[(ln.a + j).to_u64()]
+                if cx.ast.defs[d.to_u64()].name == p.a {
+                    let dps = cx.ast.defs[d.to_u64()].params.clone()
+                    let ndps = dps.len()
+                    cur_s = cx.bind_sub_params(lenv, dps, tail_args, tpos, p, old_ctx, start_scope)?
+                    if p.k != .Call { tpos += ndps }
+                    e = cx.ast.defs[d.to_u64()].body
+                    matched_let = true
+                    break
+                }
+            }
+        }
+        if matched_let { continue }
+        if cx.search_label(cur, p.a, fctx, cur_s) is .Some(found) {
+            let ln = cx.ast.nodes[found.0.to_u64()]
+            cur_s = found.1
+            let head = cx.ast.nodes[ln.c.to_u64()]
+            if head.k == .Call {
+                let lps: Vec<Param> = []
+                for j in 0..head.c {
+                    let pn = cx.ast.nodes[cx.ast.extra[(head.b + j).to_u64()].to_u64()]
+                    if pn.k == .Name { lps.push(Param { name: pn.a, arity: 0 }) }
+                }
+                let nlps = lps.len()
+                if p.k == .Call || tpos + nlps <= tail_args.len() {
+                    cur_s = cx.bind_sub_params(cur_s, lps, tail_args, tpos, p, old_ctx, start_scope)?
+                    if p.k != .Call { tpos += nlps }
+                }
+            }
+            e = ln.b
+            continue
+        }
+        return stop(150, "Unknown subexpression label $pname (${cx.at(cur)})")?
+    }
+    cx.lower_at(e, fctx, cur_s)?
 }
 
 /// Lowers the named definition as an expression with a frame of its own; the frame size is `nslots`.
