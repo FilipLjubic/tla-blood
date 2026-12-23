@@ -127,6 +127,13 @@ priv fn Cx.bag_merge(mut cx: Cx, a: u64, b: u64, sign: i64) -> u64 fails { Stop 
     cx.v.mk_fcn_unsorted(base)?
 }
 
+/// op(xn, .. op(x2, op(x1, base))) over the listed values, the order of TLC's Java folds.
+priv fn Cx.fold_up(mut cx: Cx, op: u64, base: u64, xs: Vec<u64>) -> u64 fails { Stop } {
+    let acc = base
+    for x in xs { acc = cx.apply_op2(op, x, acc)? }
+    acc
+}
+
 /// op(x1, op(x2, .. op(xn, base))) over the listed values.
 priv fn Cx.fold(mut cx: Cx, op: u64, base: u64, xs: Vec<u64>) -> u64 fails { Stop } {
     let acc = base
@@ -155,22 +162,14 @@ priv fn Cx.fold_fcn_fast(mut cx: Cx, op: u64, base: u64, g: u64) -> u64 fails { 
         if e.tag == tag && e.k0 == base && e.k1 == g && e.k2 == 0 && e.k3 == 0 { return e.val }
         let imp0 = cx.impure
         let acc = base
-        let i = n
-        while i > 0 {
-            i -= 1
-            acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)?
-        }
+        for i in 0..n { acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)? }
         if acc & 7 < T_LAZY && cx.impure == imp0 {
             cx.v.fold_cache[h] = Memo4 { tag, k0: base, k1: g, k2: 0, k3: 0, val: acc }
         }
         return acc
     }
     let acc = base
-    let i = n
-    while i > 0 {
-        i -= 1
-        acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)?
-    }
+    for i in 0..n { acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)? }
     acc
 }
 
@@ -189,22 +188,14 @@ priv fn Cx.fold_set_fast(mut cx: Cx, op: u64, base: u64, s: u64) -> u64 fails { 
         if e.tag == tag && e.k0 == base && e.k1 == s && e.k2 == 0 && e.k3 == 0 { return e.val }
         let imp0 = cx.impure
         let acc = base
-        let i = n
-        while i > 0 {
-            i -= 1
-            acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)?
-        }
+        for i in 0..n { acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)? }
         if acc & 7 < T_LAZY && cx.impure == imp0 {
             cx.v.fold_cache[h] = Memo4 { tag, k0: base, k1: s, k2: 0, k3: 0, val: acc }
         }
         return acc
     }
     let acc = base
-    let i = n
-    while i > 0 {
-        i -= 1
-        acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)?
-    }
+    for i in 0..n { acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)? }
     acc
 }
 
@@ -796,7 +787,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
                 if n == 0 { return base }
                 let xs: Vec<u64> = Vec.with_capacity(n)
                 for i in 0..n { xs.push(cx.index(g0, cx.v.set_at(d, i))?) }
-                return cx.fold(op, base, xs)?
+                return cx.fold_up(op, base, xs)?
             }
             let g = cx.force(g0)?
             if is_fcn_kind(cx.v.kind(g)) {
@@ -806,7 +797,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let n = cx.v.set_len(d)
             let xs: Vec<u64> = Vec.with_capacity(n)
             for i in 0..n { xs.push(cx.index(g, cx.v.set_at(d, i))?) }
-            cx.fold(op, base, xs)?
+            cx.fold_up(op, base, xs)?
         }
         .MapThenFoldSet => {
             let op = cx.eval(cx.xs[at], fp)?
@@ -849,13 +840,13 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let base = cx.evalf(cx.xs[at + 1], fp)?
             let b = cx.fcn_arg(cx.xs[at + 2], fp)?
             let o = cx.v.obj(b)
-            let xs: Vec<u64> = []
+            let acc = base
             for i in 0..o.n.to_u64() {
-                let h = base
-                for _ in 0..int_of(cx.v.val_at(o, i)) { h = cx.apply_op2(op, h, cx.v.key_at(o, i))? }
-                xs.push(h)
+                let count = cx.v.val_at(o, i)
+                if count & 7 != T_INT || int_of(count) < 0 { return err("Applying FoldBag to the following value,\nwhich is not an element of Nat:\n${cx.show(count)}")? }
+                for _ in 0..int_of(count) { acc = cx.apply_op2(op, acc, cx.v.key_at(o, i))? }
             }
-            cx.fold(op, base, xs)?
+            acc
         }
         .ToSet | .RangeOf => {
             let g = cx.eval(cx.xs[at], fp)?
@@ -951,6 +942,21 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let shift: u32 = u.leading_zeros()
             let mask: u32 = if shift == 0 { 0xffff_ffff } else { 0xffff_ffff >> shift }
             vint((~u & mask).to_i64())
+        }
+        .Binomial => {
+            let n = cx.int_arg(cx.xs[at], fp)?
+            let k = cx.int_arg(cx.xs[at + 1], fp)?
+            if n < 0 { return err("The first argument of choose should be a natural number, but it is ${n}")? }
+            if k < 0 || k > n { return vint(0) }
+            let m = if k > n - k { n - k } else { k }
+            let r: i64 = 1
+            let i: i64 = 1
+            while i <= m {
+                r = r * (n - m + i) / i
+                if r > 2_147_483_647 { return err("Overflow when computing choose(${n}, ${k})")? }
+                i += 1
+            }
+            vint(r)
         }
         .BitAnd | .BitOr | .BitXor | .ShiftR => {
             let a = cx.int_arg(cx.xs[at], fp)?

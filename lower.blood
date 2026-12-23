@@ -69,6 +69,7 @@ pub enum F {
     BitXor
     BitNot
     ShiftR
+    Binomial
     DivReal
     Quantify
     KSubset
@@ -229,6 +230,11 @@ priv fn native_community(module: str, name: str) -> Option<(F, u32, u32)> {
             "^^" => (.BitXor, 2, 0)
             "Not" => (.BitNot, 1, 0)
             "shiftR" => (.ShiftR, 2, 0)
+            _ => return .None
+        }
+    } else if module == "Combinatorics" {
+        match name {
+            "choose" => (.Binomial, 2, 0)
             _ => return .None
         }
     } else if module == "BagsExt" {
