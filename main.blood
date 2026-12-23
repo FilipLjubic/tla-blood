@@ -56,6 +56,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
         match move r {
             .Ok(x) => {
                 if x.rep.rc == 0 && cx.plan.live.len() > 0 { cx.check_live(mut x)? }
+                if x.rep.rc == 0 { cx.finish_checks(mut x)? }
                 cx.printed = cx.stats(x)
                 return x.rep.clone()
             }

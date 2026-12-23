@@ -706,6 +706,56 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let v = cx.evalf(a.node, a.fp)?
         cx.plan.symmetry = cx.v.explicit(v)?
     }
+    let posts = cx.cfg.posts.clone()
+    for i in posts {
+        let (a, _) = cx.root(i)?
+        cx.plan.posts.push(a)
+        cx.plan.post_names.push(i)
+    }
+    let poss = cx.cfg.possible.clone()
+    for i in poss {
+        let (a, _) = cx.root(i)?
+        cx.plan.possible.push(a)
+        cx.plan.possible_names.push(i)
+        cx.plan.possible_is_action.push(cx.ir[a.node.to_u64()].lvl == 2)
+    }
+}
+
+/// Evaluates postconditions and checks that every `_POSSIBLE` predicate was hit.
+pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
+    if r.rep.rc != 0 { return }
+    cx.level = r.rep.depth
+    for i in 0..cx.plan.posts.len() {
+        let a = cx.plan.posts[i]
+        let name = cx.name(cx.plan.post_names[i])
+        cx.fresh_eval()
+        let res = try cx.evalb(a.node, a.fp)
+        match move res {
+            .Ok(ok) => {
+                if !ok {
+                    r.rep.rc = 10
+                    r.rep.status = "assumption"
+                    r.rep.msg = "Postcondition $name is false."
+                    return
+                }
+            }
+            .Err(e) => {
+                r.rep.rc = if e.rc == 14 { 14 } else { 10 }
+                r.rep.status = if e.rc == 14 { "assertion" } else { "assumption" }
+                r.rep.msg = "Evaluating postcondition $name failed.\n${e.msg}"
+                return
+            }
+        }
+    }
+    for i in 0..cx.plan.possible.len() {
+        if r.possible_hits[i] == 0 {
+            let name = cx.name(cx.plan.possible_names[i])
+            r.rep.rc = 10
+            r.rep.status = "assumption"
+            r.rep.msg = "The _POSSIBLE predicate $name was never satisfied."
+            return
+        }
+    }
 }
 
 /// Checks the ASSUMEs of the root module.

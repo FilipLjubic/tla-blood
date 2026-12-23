@@ -19,8 +19,9 @@ priv fn cfg_section(s: str) -> u32 {
     if s == "VIEW" { return 10 }
     if s == "CHECK_DEADLOCK" { return 11 }
     if s == "ALIAS" { return 12 }
-    if s == "POSTCONDITION" { return 13 }
+    if s == "POSTCONDITION" || s == "POSTCONDITIONS" { return 13 }
     if s == "PERIODIC" || s == "RL_REWARD" || s == "_PERIODIC" { return 14 }
+    if s == "_POSSIBLE" { return 15 }
     0
 }
 
@@ -114,7 +115,11 @@ pub fn read_cfg(src: [u8], mut v: Vals) -> Cfg fails { Stop } {
             9 => c.symmetry = t.name
             10 => c.view = t.name
             11 => c.deadlock = word == "TRUE"
-            13 => c.post = t.name
+            13 => {
+                c.post = t.name
+                c.posts.push(t.name)
+            }
+            15 => c.possible.push(t.name)
             12 | 14 => {}
             _ => return cfg_err(t, "unexpected $word")?
         }

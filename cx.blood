@@ -111,6 +111,11 @@ pub struct Plan {
     /// The variables that the view is a tuple of, if it is nothing else.
     pub view_vars: Vec<u32>
     pub symmetry: u64
+    pub posts: Vec<Act>
+    pub post_names: Vec<u32>
+    pub possible: Vec<Act>
+    pub possible_names: Vec<u32>
+    pub possible_is_action: Vec<bool>
 }
 
 pub struct Cx {
@@ -257,7 +262,8 @@ pub fn Cx.new() -> Cx {
     Cx {
         plan: Plan {
             init: [], next: [], has_next: false, fair: [], invs: [], inv_names: [], constraints: [], act_constraints: [], implied: [],
-            implied_init: [], implied_names: [], implied_init_names: [], live: [], live_names: [], view: none, view_vars: [], symmetry: UNDEF
+            implied_init: [], implied_names: [], implied_init_names: [], live: [], live_names: [], view: none, view_vars: [], symmetry: UNDEF,
+            posts: [], post_names: [], possible: [], possible_names: [], possible_is_action: []
         },
         sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
