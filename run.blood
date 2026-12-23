@@ -598,6 +598,15 @@ priv fn Run.group(mut r: Run, slot: u32, bits: bool) -> u64 {
     r.gslot.len() - 1
 }
 
+priv fn Cx.act_impure(cx: Cx, a: Act) -> bool {
+    if a.node != NONE { return cx.ir[a.node.to_u64()].fl & FL_IMPURE != 0 }
+    for i in 0..a.n {
+        let p = cx.parts[(a.from + i).to_u64()]
+        if p.node != NONE && cx.ir[p.node.to_u64()].fl & FL_IMPURE != 0 { return true }
+    }
+    false
+}
+
 /// Looks at the instances that keep being evaluated: splits them, or stops remembering what they did.
 /// `since` states were expanded since the last time.
 priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
@@ -609,7 +618,7 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
         let evals = r.evals[i]
         let busy = evals * 4 > since && since >= 200
         r.evals[i] = 0
-        if !busy || !r.memo || r.direct[i] { continue }
+        if !busy || !r.memo || r.direct[i] || cx.act_impure(r.insts[i]) { continue }
         if !r.split[i] {
             r.split[i] = true
             cx.fresh_eval()
@@ -865,6 +874,11 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
                 if r.wr[s] & r.checks[i.to_u64()].reads[s] != 0 { touched = true }
             }
             if !touched { continue }
+        }
+        if cx.act_impure(r.checks[i.to_u64()].act) {
+            r.checks[i.to_u64()].wide = true
+            res = 1
+            continue
         }
         if beside && r.checks[i.to_u64()].direct {
             res = 1
@@ -1789,14 +1803,51 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         }
     }
     r.evals[i] += cx.trees.misses - before
-    if cx.outgrown(mut r)? { return 1 }
     let pure = !cx.impure
+    let refit_once = false
+    if cx.outgrown(mut r)? {
+        if pure { return 1 }
+        let at = (leaf ^ LEAF).to_u64()
+        let saved: Vec<u32> = cx.trees.lv[at..cx.trees.lv.len()].to_vec()
+        let (old_g, old_j, old_x) = (r.p.g, r.p.j, r.p.x)
+        if !cx.flush(mut r)? { return 2 }
+        cx.refit(mut r)?
+        let new_at = cx.trees.lv.len().to_u32()
+        for e in saved { cx.trees.lv.push(e) }
+        leaf = LEAF | new_at
+        lv0 = new_at.to_u64()
+        rec0 = r.k.rec.len()
+        r.p.g = old_g
+        r.p.j = old_j
+        r.p.x = old_x
+        cx.visit(mut r, r.p.id)
+        refit_once = true
+    }
     let once = !pure || !r.memo || r.direct[i] || r.has_possible
     cx.masks(mut r, true)
     for x in 0..r.s.w { r.reads[x] = r.rm[x] }
     let a = cx.compile(mut r, leaf, once, pure, i)?
     // Trying the checks may have brought up new elements.
-    if cx.outgrown(mut r)? { return 1 }
+    if cx.outgrown(mut r)? {
+        if !once { return 1 }
+        if !refit_once {
+            let at = (leaf ^ LEAF).to_u64()
+            let saved: Vec<u32> = cx.trees.lv[at..cx.trees.lv.len()].to_vec()
+            let (old_g, old_j, old_x) = (r.p.g, r.p.j, r.p.x)
+            if !cx.flush(mut r)? { return 2 }
+            cx.refit(mut r)?
+            let new_at = cx.trees.lv.len().to_u32()
+            for e in saved { cx.trees.lv.push(e) }
+            leaf = LEAF | new_at
+            lv0 = new_at.to_u64()
+            rec0 = r.k.rec.len()
+            r.p.g = old_g
+            r.p.j = old_j
+            r.p.x = old_x
+            cx.visit(mut r, r.p.id)
+            a = cx.compile(mut r, leaf, true, pure, i)?
+        }
+    }
     if once {
         let (lv1, rec1) = (cx.trees.lv.len(), r.k.rec.len())
         let how = cx.advance(mut r, a, i)?
@@ -1985,7 +2036,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
         // Actions over the elements of a set are taken apart right away, others when that pays.
         let had = cx.grows.len()
         let more: Vec<Act> = [a]
-        if r.memo { more = cx.split_deep(a, 512)? }
+        if r.memo && !cx.act_impure(a) { more = cx.split_deep(a, 512)? }
         if cx.grows.len() == had { more = [a] }
         for x in more { cx.add_inst(mut r, x, cx.grows.len() > had) }
     }
