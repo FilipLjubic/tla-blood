@@ -21,7 +21,7 @@ priv fn Cx.run_cont(mut cx: Cx, k: u32) -> bool fails { Stop } {
     }
     if c.item == CELLS_ITEM { return cx.assign(c.node.to_u64(), lazy(0, cx.var_shape[c.node.to_u64()]), c.next)? }
     if c.item == BACK_ITEM { return cx.back_in(c.node.to_u64(), c.next, false)? }
-    if cx.left == 0 { return if (if k != NONE && cx.conts[k.to_u64()].tree != 0 { cx.known_rest(k)? } else { cx.rest_holds(k)? }) { cx.emit()? } else { false } }
+    if cx.left == 0 && cx.sink != SINK_ANY { return if (if k != NONE && cx.conts[k.to_u64()].tree != 0 { cx.known_rest(k)? } else { cx.rest_holds(k)? }) { cx.emit()? } else { false } }
     if c.node & CHANGED != 0 {
         if cx.unchanged(c.node & 0x7fff_ffff, c.fp)? { return false }
         return cx.run_cont(c.next)?
