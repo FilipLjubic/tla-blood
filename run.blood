@@ -1762,7 +1762,34 @@ priv fn Cx.least_view(mut cx: Cx, r: Run, view: u64) -> u64 fails { Stop } {
             at = p
         }
     }
-    if at == INFINITE { view } else { cx.permute(view, r.sym.perms[at])? }
+    if at == INFINITE { return view }
+    let saved_prior = std.mem.replace(mut cx.prior, Vec.filled(cx.vars.len(), UNDEF))
+    let saved_prior_all = cx.prior_all
+    let saved_epoch = cx.epoch
+    let saved_gen = cx.v.rec_gen
+    let saved_max_link = cx.v.rec_max_link
+    let saved_given = cx.given
+    let saved_primed = cx.primed
+    let saved_init = cx.init
+    for i in 0..r.sym.order.len() { cx.prior[r.sym.order[i].to_u64()] = best[i] }
+    cx.prior_all = true
+    cx.given = false
+    cx.primed = false
+    cx.init = false
+    cx.v.rec_max_link = 0
+    cx.v.rec_gen += 1
+    cx.epochs += 1
+    cx.epoch = cx.epochs
+    let rv = try cx.evalc(cx.plan.view.node, cx.plan.view.fp)
+    cx.prior = move saved_prior
+    cx.prior_all = saved_prior_all
+    cx.epoch = saved_epoch
+    cx.v.rec_gen = saved_gen
+    cx.v.rec_max_link = saved_max_link
+    cx.given = saved_given
+    cx.primed = saved_primed
+    cx.init = saved_init
+    rv?
 }
 
 /// The smallest hash among the permuted forms of the state in `cs`.
