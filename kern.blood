@@ -448,12 +448,12 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
                 }
                 let ln = lists[l].to_u64()
                 while j < ln {
-                    let sp = lists[l + 1 + j].to_u64()
-                    if nap && (done | none) & bit[sp] != 0 {
+                    let sp0 = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp0] != 0 {
                         j += 1
                         continue
                     }
-                    sp *= 4
+                    let sp = sp0 * 4
                     let key = (s & hot[sp]) | TOP
                     let at = hot[sp + 1] + 2 * (spread(key) >> hot[sp + 2])
                     if cells[at] != key {
@@ -461,6 +461,17 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
                         break
                     }
                     let r = cells[at + 1]
+                    if r >= TOP {
+                        let gadd = r & 0x1fff_ffff_ffff_ffff
+                        gen += gadd
+                        any = any | gadd
+                        if nap {
+                            if (r & (1u64 << 62)) != 0 { none = none | bit[sp0] }
+                            if (r & (1u64 << 61)) != 0 { done = done | bit[sp0] }
+                        }
+                        j += 1
+                        continue
+                    }
                     let m = rec[r + 1]
                     let o = rec[r + 2]
                     if n + m + o > cap {
@@ -470,7 +481,7 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
                     gen += rec[r]
                     any = any | rec[r]
                     let q = r + FRONT
-                    for _ in 0..m {
+                    if m == 1 && o == 0 {
                         bn[n] = rec[q]
                         bv[n] = (s & rec[q + 1]) | rec[q + 2]
                         bp[n] = id.to_u32()
@@ -479,14 +490,27 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
                             bs[2 * n + 1] = none & rec[q + 3]
                         }
                         n += 1
-                        q += 4
-                    }
-                    for _ in 0..o {
-                        cap -= 1
-                        bn[cap] = rec[q]
-                        bp[cap] = id.to_u32()
-                        bv[cap] = (s & rec[q + 1]) | rec[q + 2]
-                        q += 4
+                    } else {
+                        for _ in 0..m {
+                            bn[n] = rec[q]
+                            bv[n] = (s & rec[q + 1]) | rec[q + 2]
+                            bp[n] = id.to_u32()
+                            if nap {
+                                bs[2 * n] = done & rec[q + 3]
+                                bs[2 * n + 1] = none & rec[q + 3]
+                            }
+                            n += 1
+                            q += 4
+                        }
+                        if o != 0 {
+                            for _ in 0..o {
+                                cap -= 1
+                                bn[cap] = rec[q]
+                                bp[cap] = id.to_u32()
+                                bv[cap] = (s & rec[q + 1]) | rec[q + 2]
+                                q += 4
+                            }
+                        }
                     }
                     if nap {
                         done = done | rec[r + 3]
@@ -613,12 +637,12 @@ priv fn gen_n1_as(
                 }
                 let ln = lists[l].to_u64()
                 while j < ln {
-                    let sp = lists[l + 1 + j].to_u64()
-                    if nap && (done | none) & bit[sp] != 0 {
+                    let sp0 = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp0] != 0 {
                         j += 1
                         continue
                     }
-                    sp *= 4
+                    let sp = sp0 * 4
                     let y = s0 & hot[sp] | TOP
                     let c = hot[sp + 1] + 2 * (spread(y) >> hot[sp + 2])
                     if cells[c] != y {
@@ -626,6 +650,17 @@ priv fn gen_n1_as(
                         break
                     }
                     let r = cells[c + 1]
+                    if r >= TOP {
+                        let gadd = r & 0x1fff_ffff_ffff_ffff
+                        gen += gadd
+                        any = any | gadd
+                        if nap {
+                            if (r & (1u64 << 62)) != 0 { none = none | bit[sp0] }
+                            if (r & (1u64 << 61)) != 0 { done = done | bit[sp0] }
+                        }
+                        j += 1
+                        continue
+                    }
                     let m = rec[r + 1]
                     let o = rec[r + 2]
                     if n + m + o > cap {
@@ -635,7 +670,7 @@ priv fn gen_n1_as(
                     gen += rec[r]
                     any = any | rec[r]
                     let q = r + FRONT
-                    for _ in 0..m {
+                    if m == 1 && o == 0 {
                         bn[n] = rec[q]
                         bp[n] = id.to_u32()
                         if nap {
@@ -643,19 +678,36 @@ priv fn gen_n1_as(
                             bs[2 * n + 1] = none & rec[q + 2]
                         }
                         let n0 = (s0 & rec[q + 3]) | rec[q + 4]
-                        q += 5
                         let nv0 = if view { n0 & vm0 } else { n0 }
                         bv[n] = n0
                         blo[n] = nv0 * f1_0
                         bhi[n] = nv0.rotate_left(32) * f2_0
                         n += 1
-                    }
-                    for _ in 0..o {
-                        cap -= 1
-                        bn[cap] = rec[q]
-                        bp[cap] = id.to_u32()
-                        bv[cap] = (s0 & rec[q + 3]) | rec[q + 4]
-                        q += 5
+                    } else {
+                        for _ in 0..m {
+                            bn[n] = rec[q]
+                            bp[n] = id.to_u32()
+                            if nap {
+                                bs[2 * n] = done & rec[q + 2]
+                                bs[2 * n + 1] = none & rec[q + 2]
+                            }
+                            let n0 = (s0 & rec[q + 3]) | rec[q + 4]
+                            q += 5
+                            let nv0 = if view { n0 & vm0 } else { n0 }
+                            bv[n] = n0
+                            blo[n] = nv0 * f1_0
+                            bhi[n] = nv0.rotate_left(32) * f2_0
+                            n += 1
+                        }
+                        if o != 0 {
+                            for _ in 0..o {
+                                cap -= 1
+                                bn[cap] = rec[q]
+                                bp[cap] = id.to_u32()
+                                bv[cap] = (s0 & rec[q + 3]) | rec[q + 4]
+                                q += 5
+                            }
+                        }
                     }
                     if nap {
                         done = done | rec[r + 3]
@@ -758,12 +810,12 @@ priv fn gen_n2_as(
                 }
                 let ln = lists[l].to_u64()
                 while j < ln {
-                    let sp = lists[l + 1 + j].to_u64()
-                    if nap && (done | none) & bit[sp] != 0 {
+                    let sp0 = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp0] != 0 {
                         j += 1
                         continue
                     }
-                    sp *= 4
+                    let sp = sp0 * 4
                     let y0 = s0 & hot[sp]
                     let y1 = s1 & hot[sp + 3]
                     let c = hot[sp + 1] + 3 * (both(y0, y1) >> hot[sp + 2])
@@ -773,6 +825,17 @@ priv fn gen_n2_as(
                         break
                     }
                     let r = cells[c + 2]
+                    if r >= TOP {
+                        let gadd = r & 0x1fff_ffff_ffff_ffff
+                        gen += gadd
+                        any = any | gadd
+                        if nap {
+                            if (r & (1u64 << 62)) != 0 { none = none | bit[sp0] }
+                            if (r & (1u64 << 61)) != 0 { done = done | bit[sp0] }
+                        }
+                        j += 1
+                        continue
+                    }
                     let m = rec[r + 1]
                     let o = rec[r + 2]
                     if n + m + o > cap {
@@ -782,7 +845,7 @@ priv fn gen_n2_as(
                     gen += rec[r]
                     any = any | rec[r]
                     let q = r + FRONT
-                    for _ in 0..m {
+                    if m == 1 && o == 0 {
                         bn[n] = rec[q]
                         bp[n] = id.to_u32()
                         if nap {
@@ -791,7 +854,6 @@ priv fn gen_n2_as(
                         }
                         let n0 = (s0 & rec[q + 3]) | rec[q + 4]
                         let n1 = (s1 & rec[q + 5]) | rec[q + 6]
-                        q += 7
                         let nv0 = if view { n0 & vm0 } else { n0 }
                         let nv1 = if view { n1 & vm1 } else { n1 }
                         bv[2 * n] = n0
@@ -799,14 +861,35 @@ priv fn gen_n2_as(
                         blo[n] = nv0 * f1_0 + nv1 * f1_1
                         bhi[n] = nv0.rotate_left(32) * f2_0 + nv1.rotate_left(32) * f2_1
                         n += 1
-                    }
-                    for _ in 0..o {
-                        cap -= 1
-                        bn[cap] = rec[q]
-                        bp[cap] = id.to_u32()
-                        bv[2 * cap] = (s0 & rec[q + 3]) | rec[q + 4]
-                        bv[2 * cap + 1] = (s1 & rec[q + 5]) | rec[q + 6]
-                        q += 7
+                    } else {
+                        for _ in 0..m {
+                            bn[n] = rec[q]
+                            bp[n] = id.to_u32()
+                            if nap {
+                                bs[2 * n] = done & rec[q + 2]
+                                bs[2 * n + 1] = none & rec[q + 2]
+                            }
+                            let n0 = (s0 & rec[q + 3]) | rec[q + 4]
+                            let n1 = (s1 & rec[q + 5]) | rec[q + 6]
+                            q += 7
+                            let nv0 = if view { n0 & vm0 } else { n0 }
+                            let nv1 = if view { n1 & vm1 } else { n1 }
+                            bv[2 * n] = n0
+                            bv[2 * n + 1] = n1
+                            blo[n] = nv0 * f1_0 + nv1 * f1_1
+                            bhi[n] = nv0.rotate_left(32) * f2_0 + nv1.rotate_left(32) * f2_1
+                            n += 1
+                        }
+                        if o != 0 {
+                            for _ in 0..o {
+                                cap -= 1
+                                bn[cap] = rec[q]
+                                bp[cap] = id.to_u32()
+                                bv[2 * cap] = (s0 & rec[q + 3]) | rec[q + 4]
+                                bv[2 * cap + 1] = (s1 & rec[q + 5]) | rec[q + 6]
+                                q += 7
+                            }
+                        }
                     }
                     if nap {
                         done = done | rec[r + 3]
@@ -908,12 +991,12 @@ priv fn gen_n_as(
                 }
                 let ln = lists[l].to_u64()
                 while j < ln {
-                    let sp = lists[l + 1 + j].to_u64()
-                    if nap && (done | none) & bit[sp] != 0 {
+                    let sp0 = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp0] != 0 {
                         j += 1
                         continue
                     }
-                    sp *= 4
+                    let sp = sp0 * 4
                     let np = hot[sp + 3]
                     let at = hot[sp]
                     let h = TOP
@@ -926,6 +1009,17 @@ priv fn gen_n_as(
                         break
                     }
                     let r = cells[c + np]
+                    if r >= TOP {
+                        let gadd = r & 0x1fff_ffff_ffff_ffff
+                        gen += gadd
+                        any = any | gadd
+                        if nap {
+                            if (r & (1u64 << 62)) != 0 { none = none | bit[sp0] }
+                            if (r & (1u64 << 61)) != 0 { done = done | bit[sp0] }
+                        }
+                        j += 1
+                        continue
+                    }
                     let m = rec[r + 1]
                     let o = rec[r + 2]
                     if n + m + o > cap {
@@ -1102,12 +1196,12 @@ priv fn gen_sym_as(
                 }
                 let ln = lists[l].to_u64()
                 while j < ln {
-                    let sp = lists[l + 1 + j].to_u64()
-                    if nap && (done | none) & bit[sp] != 0 {
+                    let sp0 = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp0] != 0 {
                         j += 1
                         continue
                     }
-                    sp *= 4
+                    let sp = sp0 * 4
                     let c: u64 = 0
                     let same = false
                     if wide == 1 {
@@ -1136,6 +1230,17 @@ priv fn gen_sym_as(
                         break
                     }
                     let r = cells[c]
+                    if r >= TOP {
+                        let gadd = r & 0x1fff_ffff_ffff_ffff
+                        gen += gadd
+                        any = any | gadd
+                        if nap {
+                            if (r & (1u64 << 62)) != 0 { none = none | bit[sp0] }
+                            if (r & (1u64 << 61)) != 0 { done = done | bit[sp0] }
+                        }
+                        j += 1
+                        continue
+                    }
                     let m = rec[r + 1]
                     let o = rec[r + 2]
                     if n + m + o > cap {
@@ -1360,35 +1465,40 @@ priv fn add1(
     bv: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64],
     n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool,
 ) -> u64 requires table.len > 0 && mask < table.len && n <= bv.len && n <= bat.len && n <= bneed.len && n <= bpar.len {
-    for i in 0..n {
-        let v = bv[i]
-        let h = (spread(v) >> shift) & mask
-        let e = table[h]
-        bat[i] = if e == (v | TOP) { std.u64.MAX } else { h }
-    }
     let more: u64 = 0
-    for i in 0..n {
-        let h = bat[i]
-        if h == std.u64.MAX { continue }
-        let v = bv[i]
-        let key = v | TOP
-        loop {
+    let from: u64 = 0
+    while from < n {
+        let to = if from + 256 < n { from + 256 } else { n }
+        for i in from..to {
+            let v = bv[i]
+            let h = (spread(v) >> shift) & mask
             let e = table[h]
-            if e == key { break }
-            if e == 0 {
-                table[h] = key
-                data.push(v)
-                parent.push(bpar[i])
-                fresh.push(bneed[i])
-                if nap {
-                    rest.push(brest[2 * i])
-                    rest.push(brest[2 * i + 1])
-                }
-                more += 1
-                break
-            }
-            h = (h + 1) & mask
+            bat[i] = if e == (v | TOP) { std.u64.MAX } else { h }
         }
+        for i in from..to {
+            let h = bat[i]
+            if h == std.u64.MAX { continue }
+            let v = bv[i]
+            let key = v | TOP
+            loop {
+                let e = table[h]
+                if e == key { break }
+                if e == 0 {
+                    table[h] = key
+                    data.push(v)
+                    parent.push(bpar[i])
+                    fresh.push(bneed[i])
+                    if nap {
+                        rest.push(brest[2 * i])
+                        rest.push(brest[2 * i + 1])
+                    }
+                    more += 1
+                    break
+                }
+                h = (h + 1) & mask
+            }
+        }
+        from = to
     }
     more
 }
@@ -1400,63 +1510,68 @@ priv fn add_n(
     bv: [u64], blo: [u64], bhi: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64], mut bids: [u32],
     n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool, old: u64,
 ) -> u64 requires table.len > 1 && 2 * mask + 1 < table.len && n <= blo.len && n <= bhi.len && n <= bat.len && n <= bids.len && n <= bneed.len && n <= bpar.len {
-    if !record {
-        for i in 0..n {
-            let lo = blo[i]
-            let hi_raw = bhi[i]
-            let h = (place(lo, hi_raw) >> shift) & mask
-            let k = table[2 * h]
-            let e = table[2 * h + 1]
-            let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
-            let empty: u64 = if e == 0 { 1 } else { 0 }
-            bat[i] = if (diff | empty) == 0 { std.u64.MAX } else { h }
-        }
-    } else {
-        for i in 0..n {
-            let lo = blo[i]
-            let hi_raw = bhi[i]
-            let h = (place(lo, hi_raw) >> shift) & mask
-            let k = table[2 * h]
-            let e = table[2 * h + 1]
-            let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
-            let empty: u64 = if e == 0 { 1 } else { 0 }
-            bids[i] = (e & 0xffff_ffff).to_u32() - 1
-            bat[i] = if (diff | empty) == 0 { std.u64.MAX } else { h }
-        }
-    }
     let have = old
-    for i in 0..n {
-        let h = bat[i]
-        if h == std.u64.MAX { continue }
-        let lo = blo[i]
-        let hi = bhi[i] & 0xffff_ffff_0000_0000
-        loop {
-            let e = table[2 * h + 1]
-            if e == 0 {
-                have += 1
-                table[2 * h] = lo
-                table[2 * h + 1] = hi | have
-                if w == 2 {
-                    data.push(bv[2 * i])
-                    data.push(bv[2 * i + 1])
-                } else {
-                    for j in 0..w { data.push(bv[i * w + j]) }
-                }
-                parent.push(bpar[i])
-                fresh.push(bneed[i])
-                if nap {
-                    rest.push(brest[2 * i])
-                    rest.push(brest[2 * i + 1])
-                }
-                if record { bids[i] = have.to_u32() - 1 }
-                break
+    let from: u64 = 0
+    while from < n {
+        let to = if from + 256 < n { from + 256 } else { n }
+        if !record {
+            for i in from..to {
+                let lo = blo[i]
+                let hi_raw = bhi[i]
+                let h = (place(lo, hi_raw) >> shift) & mask
+                let k = table[2 * h]
+                let e = table[2 * h + 1]
+                let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
+                let empty: u64 = if e == 0 { 1 } else { 0 }
+                bat[i] = if (diff | empty) == 0 { std.u64.MAX } else { h }
             }
-            if table[2 * h] == lo && (e ^ hi) >> 32 == 0 {
-                if record { bids[i] = (e & 0xffff_ffff).to_u32() - 1 }
-                break
+        } else {
+            for i in from..to {
+                let lo = blo[i]
+                let hi_raw = bhi[i]
+                let h = (place(lo, hi_raw) >> shift) & mask
+                let k = table[2 * h]
+                let e = table[2 * h + 1]
+                let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
+                let empty: u64 = if e == 0 { 1 } else { 0 }
+                bids[i] = (e & 0xffff_ffff).to_u32() - 1
+                bat[i] = if (diff | empty) == 0 { std.u64.MAX } else { h }
             }
-            h = (h + 1) & mask
         }
+        for i in from..to {
+            let h = bat[i]
+            if h == std.u64.MAX { continue }
+            let lo = blo[i]
+            let hi = bhi[i] & 0xffff_ffff_0000_0000
+            loop {
+                let e = table[2 * h + 1]
+                if e == 0 {
+                    have += 1
+                    table[2 * h] = lo
+                    table[2 * h + 1] = hi | have
+                    if w == 2 {
+                        data.push(bv[2 * i])
+                        data.push(bv[2 * i + 1])
+                    } else {
+                        for j in 0..w { data.push(bv[i * w + j]) }
+                    }
+                    parent.push(bpar[i])
+                    fresh.push(bneed[i])
+                    if nap {
+                        rest.push(brest[2 * i])
+                        rest.push(brest[2 * i + 1])
+                    }
+                    if record { bids[i] = have.to_u32() - 1 }
+                    break
+                }
+                if table[2 * h] == lo && (e ^ hi) >> 32 == 0 {
+                    if record { bids[i] = (e & 0xffff_ffff).to_u32() - 1 }
+                    break
+                }
+                h = (h + 1) & mask
+            }
+        }
+        from = to
     }
     have - old
 }

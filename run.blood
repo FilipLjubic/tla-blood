@@ -316,7 +316,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     }
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
-    r.k.ok = Spots.new_set(r.s.exact, r.s.w == 2, 1 << 16)
+    r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
     for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
     // Paths that listed a set do not know of its new chunk, nor does what is known about steps.
     if short {
@@ -333,7 +333,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
 priv fn Run.void(mut r: Run) {
     r.epoch += 1
     r.k.rec.truncate(1)
-    r.k.step = Spots.new_set(r.s.exact, r.s.w == 2, 1 << 12)
+    r.k.step = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 12)
 }
 
 /// Clears everything that was learned about the state parts that instances and checks depend on.
@@ -727,7 +727,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
         r.members[to].push(i)
         for s in 0..cx.ns { sums[to][s] = sums[to][s] | r.checks[i.to_u64()].reads[s] }
     }
-    r.k.ok = Spots.new_set(r.s.exact, r.s.w == 2, 1 << 16)
+    r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
     r.k.needs = [0, 0]
     r.lists = Map.new()
     for c in 0..r.members.len() {
@@ -1947,7 +1947,10 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         r.p.j += 1
         return 0
     }
-    r.k.go.put(spot, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w], r.reads, a)
+    let put_a = if r.k.rec[a + 1] == 0 && r.k.rec[a + 2] == 0 && r.k.rec[a] < (1u64 << 61) {
+        TOP | r.k.rec[a] | (if r.k.rec[a + 4] != 0 { 1u64 << 62 } else { 0 }) | (if r.k.rec[a + 3] != 0 { 1u64 << 61 } else { 0 })
+    } else { a }
+    r.k.go.put(spot, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w], r.reads, put_a)
     0
 }
 

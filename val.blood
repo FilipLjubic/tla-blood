@@ -1887,6 +1887,7 @@ priv fn find_key_bsearch(objs: [Obj], data: [u64], keys: [u64], x: u64) -> u64 {
 }
 
 /// Position of key `x` in function `f`, or `INFINITE`.
+@inline(always)
 @overflow(wrap)
 priv fn find_key_raw(objs: [Obj], data: [u64], o: Obj, x: u64) -> u64 {
     let n = o.n.to_u64()

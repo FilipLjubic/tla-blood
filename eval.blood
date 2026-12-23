@@ -3566,6 +3566,7 @@ priv fn Cx.touch_all_r(mut cx: Cx, at: u64) {
     cx.touch_all_slow(at)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn Cx.shape_value_r(mut cx: Cx, s: u32, next: bool) -> u64 {
     let sh = cx.shapes[s.to_u64()]
