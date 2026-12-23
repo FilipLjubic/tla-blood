@@ -282,6 +282,53 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
             i = j
             continue
         }
+        if c >= 0x80 {
+            let (cp, ulen) = decode_utf8(src, i)
+            if cp == 0x00a0 {
+                col += 1
+                i += ulen
+                continue
+            }
+            if cp == 0x2019 {
+                out.push(Tok { kind: .Sym, name: names.id("'"), at: i.to_u32(), line, col: tok_col, end: 0 })
+                col += 1
+                i += ulen
+                continue
+            }
+            if cp == 0x2033 {
+                out.push(Tok { kind: .Sym, name: names.id("'"), at: i.to_u32(), line, col: tok_col, end: 0 })
+                out.push(Tok { kind: .Sym, name: names.id("'"), at: i.to_u32(), line, col: tok_col, end: 0 })
+                col += 1
+                i += ulen
+                continue
+            }
+            if cp == 0x2205 {
+                out.push(Tok { kind: .Sym, name: names.id("{"), at: i.to_u32(), line, col: tok_col, end: 0 })
+                out.push(Tok { kind: .Sym, name: names.id("}"), at: i.to_u32(), line, col: tok_col, end: 0 })
+                col += 1
+                i += ulen
+                continue
+            }
+            let uid = unicode_ident(cp)
+            if uid != "" {
+                out.push(Tok { kind: .Ident, name: names.id(uid), at: i.to_u32(), line, col: tok_col, end: 0 })
+                col += 1
+                i += ulen
+                continue
+            }
+            let uop = unicode_op(cp)
+            if uop != "" {
+                let emit: str = if (cp == 0x27e9 || cp == 0x27eb) && i + ulen < n && src[i + ulen] == '_' {
+                    ulen += 1
+                    col += 1
+                    ">>_"
+                } else { uop }
+                out.push(Tok { kind: .Sym, name: names.id(canonical(emit)), at: i.to_u32(), line, col: tok_col, end: 0 })
+                col += 1
+                i += ulen
+                continue
+            }
+        }
         let found = false
         for s in SYMBOLS {
             let m = s.len()
@@ -298,6 +345,106 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
     if out.len() > ended { out[out.len() - 1].end = col - 1 }
     out.push(Tok { kind: .Eof, name: 0, at: n.to_u32(), line, col: 0, end: 0 })
     out
+}
+
+priv fn decode_utf8(src: [u8], i: u64) -> (u32, u64) {
+    let b0 = src[i].to_u32()
+    if b0 & 0xe0 == 0xc0 && i + 1 < src.len() {
+        return (((b0 & 0x1f) << 6) | (src[i + 1].to_u32() & 0x3f), 2)
+    }
+    if b0 & 0xf0 == 0xe0 && i + 2 < src.len() {
+        return (((b0 & 0x0f) << 12) | ((src[i + 1].to_u32() & 0x3f) << 6) | (src[i + 2].to_u32() & 0x3f), 3)
+    }
+    if b0 & 0xf8 == 0xf0 && i + 3 < src.len() {
+        return (((b0 & 0x07) << 18) | ((src[i + 1].to_u32() & 0x3f) << 12) | ((src[i + 2].to_u32() & 0x3f) << 6) | (src[i + 3].to_u32() & 0x3f), 4)
+    }
+    (0, 1)
+}
+
+/// Canonical ASCII spelling for a TLA+ Unicode operator code point, or "" if not one.
+priv fn unicode_op(cp: u32) -> str {
+    match cp {
+        0x00ac => "~"
+        0x00d7 => "\\X"
+        0x00f7 => "\\div"
+        0x2025 => ".."
+        0x2026 => "..."
+        0x2032 => "'"
+        0x2190 => "<-"
+        0x2192 => "->"
+        0x219d => "~>"
+        0x21a6 => "|->"
+        0x21d2 => "=>"
+        0x21d4 => "<=>"
+        0x2200 => "\\A"
+        0x2203 => "\\E"
+        0x2208 => "\\in"
+        0x2209 => "\\notin"
+        0x2212 => "-"
+        0x2216 => "\\"
+        0x2218 => "\\o"
+        0x221d => "\\propto"
+        0x2227 => "/\\"
+        0x2228 => "\\/"
+        0x2229 => "\\cap"
+        0x222a => "\\cup"
+        0x223c => "\\sim"
+        0x2243 => "\\simeq"
+        0x2245 => "\\cong"
+        0x2248 => "\\approx"
+        0x224d => "\\asymp"
+        0x2250 => "\\doteq"
+        0x2254 => ":="
+        0x2259 | 0x225c => "=="
+        0x2260 => "#"
+        0x2261 => "<=>"
+        0x2264 => "<="
+        0x2265 => ">="
+        0x226a => "\\ll"
+        0x226b => "\\gg"
+        0x227a => "\\prec"
+        0x227b => "\\succ"
+        0x2282 => "\\subset"
+        0x2283 => "\\supset"
+        0x2286 => "\\subseteq"
+        0x2287 => "\\supseteq"
+        0x228e => "\\uplus"
+        0x228f => "\\sqsubset"
+        0x2290 => "\\sqsupset"
+        0x2291 => "\\sqsubseteq"
+        0x2292 => "\\sqsupseteq"
+        0x2293 => "\\sqcap"
+        0x2294 => "\\sqcup"
+        0x2295 => "(+)"
+        0x2296 => "(-)"
+        0x2297 => "(\\X)"
+        0x2298 => "(/)"
+        0x2299 => "(.)"
+        0x22a2 => "|-"
+        0x22a3 => "-|"
+        0x22a8 => "|="
+        0x22c5 => "\\cdot"
+        0x22c6 => "\\star"
+        0x25a1 => "[]"
+        0x25c7 => "<>"
+        0x25ef => "\\bigcirc"
+        0x27e8 | 0x27ea => "<<"
+        0x27e9 | 0x27eb => ">>"
+        0x2aaf => "\\preceq"
+        0x2ab0 => "\\succeq"
+        _ => ""
+    }
+}
+
+priv fn unicode_ident(cp: u32) -> str {
+    match cp {
+        0x2115 => "Nat"
+        0x211d => "Real"
+        0x2124 => "Int"
+        0x22a4 => "TRUE"
+        0x22a5 => "FALSE"
+        _ => ""
+    }
 }
 
 priv fn is_base_digit(c: u8, base: u64) -> bool {
