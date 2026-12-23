@@ -92,10 +92,6 @@ pub struct Vals {
     pub booleans: u64
     pub err_rc: u32
     pub err_msg: str
-    pub op_meta: Vec<u8>
-    pub op_free_from: Vec<u32>
-    pub op_free_len: Vec<u32>
-    pub op_free_data: Vec<(u32, u32)>
     pub nm_meta: Vec<u8>
     pub nm_from: Vec<u32>
     pub nm_len: Vec<u32>
@@ -135,7 +131,6 @@ pub fn Vals.new() -> Vals {
         objs: Vec.with_capacity(1024), data: Vec.with_capacity(4096), table: Vec.filled(4096, 0), mask: 4095,
         names: Names.new(), tmp: Vec.with_capacity(1024), aux: [], empty_set: 0, empty_seq: 0, booleans: 0,
         err_rc: 0, err_msg: "",
-        op_meta: [], op_free_from: [], op_free_len: [], op_free_data: [],
         nm_meta: [], nm_from: [], nm_len: [], nm_free: [], nm_cache: [],
         cm_cache: [], rec_cache: [], rec_gen: 1, rec_epoch: 0, rec_flags: 0, rec_max_link: 0, in_scratch: 0
     }
@@ -203,6 +198,30 @@ priv fn find_slot(table: [u32], mask: u64, objs: [Obj], data: [u64], kind: u8, h
 }
 
 @overflow(wrap)
+priv fn find_slot_kv(table: [u32], mask: u64, objs: [Obj], data: [u64], kind: u8, h: u64, ks: [u64], vs: [u64]) -> (u64, u64) requires table.len > 0 && mask < table.len {
+    let m = ks.len()
+    let words = m * 2
+    let slot = h & mask
+    loop {
+        let e = table[slot]
+        if e == 0 { return (slot, 0) }
+        let o = objs[e.to_u64() - 1]
+        if o.hash == h && o.kind == kind && o.words.to_u64() == words && o.at + words <= data.len() {
+            let d = data[o.at..o.at + words]
+            let same = true
+            for i in 0..m {
+                if d[i] != ks[i] || d[m + i] != vs[i] {
+                    same = false
+                    break
+                }
+            }
+            if same { return (slot, e.to_u64()) }
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+@overflow(wrap)
 priv fn find_slot1(table: [u32], mask: u64, objs: [Obj], data: [u64], kind: u8, h: u64, a: u64) -> (u64, u64) requires table.len > 0 && mask < table.len {
     let slot = h & mask
     loop {
@@ -244,7 +263,7 @@ pub fn Vals.mk(mut v: Vals, kind: u8, base: u64) -> u64 {
         return vobj(hit - 1)
     }
     let at = v.data.len()
-    v.data.reserve(words)
+    if v.data.cap() - at < words { v.data.reserve(words) }
     for i in 0..words { v.data.push(xs[i]) }
     v.tmp.truncate(base)
     let id = v.objs.len()
@@ -268,6 +287,41 @@ pub fn Vals.alloc_temp_seq(mut v: Vals, n: u64) -> (u64, u64) {
 pub fn Vals.free_temp_seq(mut v: Vals, saved_o: u64, saved_d: u64) {
     v.objs.truncate(saved_o)
     v.data.truncate(saved_d)
+}
+
+/// Reserves an uninterned `O_REC` slot with `keys` for scratch predicate testing; returns `(val, vals_at)`.
+pub fn Vals.alloc_temp_rec(mut v: Vals, keys: [u64]) -> (u64, u64) {
+    let m = keys.len()
+    let words = m * 2
+    let at = v.data.len()
+    if v.data.cap() - at < words { v.data.reserve(words) }
+    for i in 0..m { v.data.push(keys[i]) }
+    for _ in 0..m { v.data.push(0) }
+    let id = v.objs.len()
+    v.objs.push(Obj { kind: O_REC, n: m.to_u32(), words: words.to_u32(), mat: 0, at, hash: 0 })
+    (vobj(id), at + m)
+}
+
+/// Interns an `O_REC` whose keys are `ks` and values are `v.data[vals_at..vals_at + m]`.
+@overflow(wrap)
+pub fn Vals.intern_rec_kv(mut v: Vals, h_pre: u64, ks: [u64], vals_at: u64) -> u64 {
+    let m = ks.len()
+    let words = m * 2
+    let h = h_pre
+    let dview = v.data.view_of()
+    for i in 0..m { h = mix(h, dview[vals_at + i]) }
+    let vs = dview[vals_at..vals_at + m]
+    let (slot, hit) = find_slot_kv(v.table.view_of(), v.mask, v.objs.view_of(), dview, O_REC, h, ks, vs)
+    if hit != 0 { return vobj(hit - 1) }
+    let at = v.data.len()
+    if v.data.cap() - at < words { v.data.reserve(words) }
+    for i in 0..m { v.data.push(ks[i]) }
+    for i in 0..m { v.data.push(v.data[vals_at + i]) }
+    let id = v.objs.len()
+    v.objs.push(Obj { kind: O_REC, n: m.to_u32(), words: words.to_u32(), mat: 0, at, hash: h })
+    v.table[slot] = id.to_u32() + 1
+    if v.objs.len() * 2 > v.mask { v.grow() }
+    vobj(id)
 }
 
 /// Interns `v.data[at..at + n]` as a canonical `O_SEQ`.
@@ -394,35 +448,79 @@ priv fn Vals.sort_tmp(mut v: Vals, base: u64) fails { Stop } {
         }
     }
     if sorted { return }
-    let width: u64 = 1
+    let start: u64 = 0
+    while start < n {
+        let end = if start + 16 < n { start + 16 } else { n }
+        for i in start + 1..end {
+            let x = v.tmp[base + i]
+            let j = i
+            while j > start {
+                let prev = v.tmp[base + j - 1]
+                let c = cmp_raw(objs, data, prev, x)
+                if c == CMP_ERR { let _ = v.cmp(prev, x)? }
+                if c <= 0 { break }
+                v.tmp[base + j] = prev
+                j -= 1
+            }
+            v.tmp[base + j] = x
+        }
+        start = end
+    }
+    v.aux.clear()
+    if v.aux.cap() < n { v.aux.reserve(n) }
+    for _ in 0..n { v.aux.push(0) }
+    let width: u64 = 16
+    let to_aux = true
     while width < n {
-        v.aux.clear()
         let lo: u64 = 0
         while lo < n {
             let mid = if lo + width < n { lo + width } else { n }
             let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
             let i = lo
             let j = mid
-            while i < mid || j < hi {
-                let left = if i >= mid { false } else if j >= hi { true } else {
+            let w = lo
+            if to_aux {
+                while i < mid && j < hi {
                     let a = v.tmp[base + i]
                     let b = v.tmp[base + j]
                     let c = cmp_raw(objs, data, a, b)
                     if c == CMP_ERR { let _ = v.cmp(a, b)? }
-                    c <= 0
+                    if c <= 0 {
+                        v.aux[w] = a
+                        i += 1
+                    } else {
+                        v.aux[w] = b
+                        j += 1
+                    }
+                    w += 1
                 }
-                if left {
-                    v.aux.push(v.tmp[base + i])
-                    i += 1
-                } else {
-                    v.aux.push(v.tmp[base + j])
-                    j += 1
+                while i < mid { v.aux[w] = v.tmp[base + i]; i += 1; w += 1 }
+                while j < hi { v.aux[w] = v.tmp[base + j]; j += 1; w += 1 }
+            } else {
+                while i < mid && j < hi {
+                    let a = v.aux[i]
+                    let b = v.aux[j]
+                    let c = cmp_raw(objs, data, a, b)
+                    if c == CMP_ERR { let _ = v.cmp(a, b)? }
+                    if c <= 0 {
+                        v.tmp[base + w] = a
+                        i += 1
+                    } else {
+                        v.tmp[base + w] = b
+                        j += 1
+                    }
+                    w += 1
                 }
+                while i < mid { v.tmp[base + w] = v.aux[i]; i += 1; w += 1 }
+                while j < hi { v.tmp[base + w] = v.aux[j]; j += 1; w += 1 }
             }
             lo = hi
         }
-        for i in 0..n { v.tmp[base + i] = v.aux[i] }
+        to_aux = !to_aux
         width *= 2
+    }
+    if !to_aux {
+        for i in 0..n { v.tmp[base + i] = v.aux[i] }
     }
 }
 
@@ -506,6 +604,42 @@ priv fn cmp_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     let ta = a & 7
     let tb = b & 7
     if ta == tb && ta < T_MV { return if a.to_i64() < b.to_i64() { -1 } else { 1 } }
+    if ta != T_OBJ || tb != T_OBJ { return cmp_raw_more(objs, data, a, b) }
+    let oa = objs[a >> 3]
+    let ob = objs[b >> 3]
+    let ka = oa.kind
+    let kb = ob.kind
+    if ka == O_SET && kb == O_SET {
+        if oa.n != ob.n { return if oa.n < ob.n { -1 } else { 1 } }
+        return cmp_words_raw(objs, data, oa.at, ob.at, oa.n.to_u64())
+    }
+    if ka == O_SEQ && kb == O_SEQ {
+        if oa.n != ob.n { return if oa.n < ob.n { -1 } else { 1 } }
+        let n = oa.n.to_u64()
+        if n == 2 && oa.at + 2 <= data.len() && ob.at + 2 <= data.len() {
+            let x0 = data[oa.at]
+            let y0 = data[ob.at]
+            if x0 != y0 {
+                if (x0 | y0) & 7 == 0 { return if x0.to_i64() < y0.to_i64() { -1 } else { 1 } }
+                let c = cmp_raw(objs, data, x0, y0)
+                if c != 0 { return c }
+            }
+            let x1 = data[oa.at + 1]
+            let y1 = data[ob.at + 1]
+            if x1 == y1 { return 0 }
+            if (x1 | y1) & 7 == 0 { return if x1.to_i64() < y1.to_i64() { -1 } else { 1 } }
+            return cmp_raw(objs, data, x1, y1)
+        }
+        return cmp_words_raw(objs, data, oa.at, ob.at, n)
+    }
+    cmp_raw_more(objs, data, a, b)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cmp_raw_more(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
+    let ta = a & 7
+    let tb = b & 7
     if ta == T_MV || tb == T_MV {
         if ta == tb {
             if mv_type(a) != mv_type(b) { return CMP_ERR }
@@ -524,10 +658,6 @@ priv fn cmp_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
         if ka >= O_SUBSET || kb >= O_SUBSET {
             if ka != kb { return if ka < kb { -1 } else { 1 } }
             return cmp_words_raw(objs, data, oa.at, ob.at, oa.words.to_u64())
-        }
-        if ka == O_SET && kb == O_SET {
-            if oa.n != ob.n { return if oa.n < ob.n { -1 } else { 1 } }
-            return cmp_words_raw(objs, data, oa.at, ob.at, oa.n.to_u64())
         }
         let na = if ka == O_RANGE { (int_of(data[oa.at + 1]) - int_of(data[oa.at]) + 1).to_u64() } else { oa.n.to_u64() }
         let nb = if kb == O_RANGE { (int_of(data[ob.at + 1]) - int_of(data[ob.at]) + 1).to_u64() } else { ob.n.to_u64() }
@@ -551,23 +681,6 @@ priv fn cmp_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     }
     if oa.n != ob.n { return if oa.n < ob.n { -1 } else { 1 } }
     let n = oa.n.to_u64()
-    if ka == O_SEQ && kb == O_SEQ {
-        if n == 2 && oa.at + 2 <= data.len() && ob.at + 2 <= data.len() {
-            let x0 = data[oa.at]
-            let y0 = data[ob.at]
-            if x0 != y0 {
-                if (x0 | y0) & 7 == 0 { return if x0.to_i64() < y0.to_i64() { -1 } else { 1 } }
-                let c = cmp_raw(objs, data, x0, y0)
-                if c != 0 { return c }
-            }
-            let x1 = data[oa.at + 1]
-            let y1 = data[ob.at + 1]
-            if x1 == y1 { return 0 }
-            if (x1 | y1) & 7 == 0 { return if x1.to_i64() < y1.to_i64() { -1 } else { 1 } }
-            return cmp_raw(objs, data, x1, y1)
-        }
-        return cmp_words_raw(objs, data, oa.at, ob.at, n)
-    }
     if ka != O_SEQ && kb != O_SEQ {
         let c = cmp_words_raw(objs, data, oa.at, ob.at, n)
         if c != 0 { return c }
@@ -706,6 +819,7 @@ pub fn Vals.set_len(v: Vals, s: u64) -> u64 {
     if o.kind == O_RANGE { (int_of(v.data[o.at + 1]) - int_of(v.data[o.at]) + 1).to_u64() } else { o.n.to_u64() }
 }
 
+@inline
 @overflow(wrap)
 pub fn Vals.set_at(v: Vals, s: u64, i: u64) -> u64 {
     let o = v.objs[s >> 3]
@@ -730,6 +844,55 @@ priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     let ta = a & 7
     let tb = b & 7
     if ta == tb && ta < T_MV { return 0 }
+    if ta != T_OBJ || tb != T_OBJ { return eq_canon_raw_more(objs, data, a, b) }
+    let oa = objs[a >> 3]
+    let ob = objs[b >> 3]
+    let ka = oa.kind
+    let kb = ob.kind
+    if ka == O_SET && kb == O_SET {
+        if oa.n != ob.n { return 0 }
+        let n = oa.n.to_u64()
+        if oa.at + n > data.len() || ob.at + n > data.len() { return CMP_ERR }
+        let sa = data[oa.at..oa.at + n]
+        let sb = data[ob.at..ob.at + n]
+        for i in 0..n {
+            let ea = sa[i]
+            let eb = sb[i]
+            if ea == eb { continue }
+            if (ea | eb) & 7 == 0 { return 0 }
+            let r = eq_canon_raw(objs, data, ea, eb)
+            if r != 1 { return r }
+        }
+        return 1
+    }
+    if ka == kb && ka < O_SET {
+        if oa.n != ob.n { return 0 }
+        let n = oa.n.to_u64()
+        let words = oa.words.to_u64()
+        if oa.at + words > data.len() || ob.at + words > data.len() { return CMP_ERR }
+        let sa = data[oa.at..oa.at + words]
+        let sb = data[ob.at..ob.at + words]
+        if ka == O_REC {
+            for i in 0..n { if sa[i] != sb[i] { return 0 } }
+        }
+        for i in 0..words {
+            let ea = sa[i]
+            let eb = sb[i]
+            if ea == eb { continue }
+            if (ea | eb) & 7 == 0 { return 0 }
+            let r = eq_canon_raw(objs, data, ea, eb)
+            if r != 1 { return r }
+        }
+        return 1
+    }
+    eq_canon_raw_more(objs, data, a, b)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn eq_canon_raw_more(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
+    let ta = a & 7
+    let tb = b & 7
     if ta == T_MV || tb == T_MV {
         if ta == tb && mv_type(a) == mv_type(b) { return 0 }
         if (ta == T_MV && mv_type(a) != 0) || (tb == T_MV && mv_type(b) != 0) { return CMP_ERR }
@@ -743,22 +906,6 @@ priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     if is_set_kind(ka) != is_set_kind(kb) { return CMP_ERR }
     if is_set_kind(ka) {
         if ka >= O_SUBSET || kb >= O_SUBSET { return 0 }
-        if ka == O_SET && kb == O_SET {
-            if oa.n != ob.n { return 0 }
-            let n = oa.n.to_u64()
-            if oa.at + n > data.len() || ob.at + n > data.len() { return CMP_ERR }
-            let sa = data[oa.at..oa.at + n]
-            let sb = data[ob.at..ob.at + n]
-            for i in 0..n {
-                let ea = sa[i]
-                let eb = sb[i]
-                if ea == eb { continue }
-                if (ea | eb) & 7 == 0 { return 0 }
-                let r = eq_canon_raw(objs, data, ea, eb)
-                if r != 1 { return r }
-            }
-            return 1
-        }
         let n = if ka == O_RANGE { (int_of(data[oa.at + 1]) - int_of(data[oa.at]) + 1).to_u64() } else { oa.n.to_u64() }
         let nb = if kb == O_RANGE { (int_of(data[ob.at + 1]) - int_of(data[ob.at]) + 1).to_u64() } else { ob.n.to_u64() }
         if n != nb { return 0 }
@@ -772,24 +919,7 @@ priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
         }
         return 1
     }
-    if ka != kb || oa.n != ob.n { return 0 }
-    let n = oa.n.to_u64()
-    let words = oa.words.to_u64()
-    if oa.at + words > data.len() || ob.at + words > data.len() { return CMP_ERR }
-    let sa = data[oa.at..oa.at + words]
-    let sb = data[ob.at..ob.at + words]
-    if ka == O_REC {
-        for i in 0..n { if sa[i] != sb[i] { return 0 } }
-    }
-    for i in 0..words {
-        let ea = sa[i]
-        let eb = sb[i]
-        if ea == eb { continue }
-        if (ea | eb) & 7 == 0 { return 0 }
-        let r = eq_canon_raw(objs, data, ea, eb)
-        if r != 1 { return r }
-    }
-    1
+    0
 }
 
 priv fn Vals.eq_canon(v: Vals, a: u64, b: u64) -> bool fails { Stop } {
@@ -862,6 +992,76 @@ pub fn Vals.explicit(mut v: Vals, x: u64) -> u64 fails { Stop } {
         for i in 0..v.set_len(a) {
             let e = v.set_at(a, i)
             if v.member(e, other)? == (o.kind == O_CAP) { v.tmp.push(e) }
+        }
+        out = v.mk_sorted_set(base)
+    } else if o.kind == O_RECSET {
+        let m = o.words.to_u64() / 2
+        let lens: Vec<u64> = Vec.with_capacity(m)
+        let p_at: Vec<u64> = Vec.with_capacity(m)
+        let p_lo: Vec<u64> = Vec.with_capacity(m)
+        let p_range: Vec<bool> = Vec.with_capacity(m)
+        let total: u64 = 1
+        for k in 0..m {
+            let p = v.explicit(v.data[o.at + m + k])?
+            let po = v.objs[p >> 3]
+            let is_r = po.kind == O_RANGE
+            let lo: u64 = if is_r { v.data[po.at] } else { 0 }
+            let ln = if is_r { (int_of(v.data[po.at + 1]) - int_of(lo) + 1).to_u64() } else { po.n.to_u64() }
+            if ln == 0 {
+                v.objs[x >> 3].mat = (v.empty_set >> 3).to_u32()
+                return v.empty_set
+            }
+            lens.push(ln)
+            p_at.push(po.at)
+            p_lo.push(lo)
+            p_range.push(is_r)
+            total = if total > 0x7fff_ffff_ffff / ln { 0x7fff_ffff_ffff_ffff } else { total * ln }
+        }
+        let words = m * 2
+        let h_pre = mix(words * 64 + O_REC.to_u64(), 0x1234_5678_9abc_def1)
+        let keys: Vec<u64> = Vec.with_capacity(m)
+        for k in 0..m {
+            let key = v.data[o.at + k]
+            keys.push(key)
+            h_pre = mix(h_pre, key)
+        }
+        let cur: Vec<u64> = Vec.with_capacity(m)
+        let idx: Vec<u64> = Vec.filled(m, 0)
+        for k in 0..m {
+            cur.push(if p_range[k] { p_lo[k] } else { v.data[p_at[k]] })
+        }
+        if total < 0x7fff_ffff_ffff && v.tmp.cap() - v.tmp.len() < total { v.tmp.reserve(total) }
+        loop {
+            let h = h_pre
+            for k in 0..m { h = mix(h, cur[k]) }
+            let (slot, hit) = find_slot_kv(v.table.view_of(), v.mask, v.objs.view_of(), v.data.view_of(), O_REC, h, keys.view_of(), cur.view_of())
+            if hit != 0 {
+                v.tmp.push(vobj(hit - 1))
+            } else {
+                let at = v.data.len()
+                if v.data.cap() - at < words { v.data.reserve(words) }
+                for k in 0..m { v.data.push(keys[k]) }
+                for k in 0..m { v.data.push(cur[k]) }
+                let id = v.objs.len()
+                v.objs.push(Obj { kind: O_REC, n: m.to_u32(), words: words.to_u32(), mat: 0, at, hash: h })
+                v.table[slot] = id.to_u32() + 1
+                if v.objs.len() * 2 > v.mask { v.grow() }
+                v.tmp.push(vobj(id))
+            }
+            let pos = m
+            while pos > 0 {
+                pos -= 1
+                let nx = idx[pos] + 1
+                if nx < lens[pos] {
+                    idx[pos] = nx
+                    cur[pos] = if p_range[pos] { p_lo[pos] + (nx << 3) } else { v.data[p_at[pos] + nx] }
+                    break
+                }
+                idx[pos] = 0
+                cur[pos] = if p_range[pos] { p_lo[pos] } else { v.data[p_at[pos]] }
+                if pos == 0 { pos = INFINITE; break }
+            }
+            if pos == INFINITE { break }
         }
         out = v.mk_sorted_set(base)
     } else {
@@ -1051,7 +1251,7 @@ priv fn member_explicit_raw(objs: [Obj], data: [u64], e: u64, o: Obj) -> i32 {
     if n == 0 { return 0 }
     if o.at + n > data.len() { return CMP_ERR }
     let s = data[o.at..o.at + n]
-    if n <= 16 || (e & 7 < T_OBJ && n <= 32) {
+    if n <= 32 {
         for i in 0..n { if s[i] == e { return 1 } }
         let r = eq_canon_raw(objs, data, e, s[0])
         return if r == CMP_ERR { CMP_ERR } else { 0 }
@@ -1314,6 +1514,122 @@ pub fn Vals.diff(mut v: Vals, a: u64, b: u64) -> u64 fails { Stop } {
     v.mk_sorted_set(base)
 }
 
+@overflow(wrap)
+pub fn Vals.diff_one(mut v: Vals, a: u64, rem0: u64) -> u64 fails { Stop } {
+    let rem = v.canon(rem0)?
+    let oa = v.objs[a >> 3]
+    if oa.kind == O_RANGE {
+        if rem & 7 == T_INT {
+            let lo = int_of(v.data[oa.at])
+            let hi = int_of(v.data[oa.at + 1])
+            let rv = int_of(rem)
+            if rv < lo || rv > hi { return a }
+            if rv == lo { return v.range(lo + 1, hi) }
+            if rv == hi { return v.range(lo, hi - 1) }
+            let base = v.tmp.len()
+            v.tmp.reserve((hi - lo).to_u64())
+            let i = lo
+            while i < rv { v.tmp.push(vint(i)); i += 1 }
+            let j = rv + 1
+            while j <= hi { v.tmp.push(vint(j)); j += 1 }
+            return v.mk_sorted_set(base)
+        }
+        if rem & 7 == T_MV && mv_type(rem) == 0 { return a }
+        let one = v.mk1(O_SET, rem)
+        return v.diff(a, one)?
+    }
+    if oa.kind == O_SET {
+        let n = oa.n.to_u64()
+        if n == 0 { return v.empty_set }
+        let se = v.data.view_of()[oa.at..oa.at + n]
+        let hit = INFINITE
+        if n <= 24 {
+            for k in 0..n { if se[k] == rem { hit = k; break } }
+        } else {
+            let objs = v.objs.view_of()
+            let data = v.data.view_of()
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                let c = cmp_raw(objs, data, se[mid], rem)
+                if c == CMP_ERR {
+                    let one = v.mk1(O_SET, rem)
+                    return v.diff(a, one)?
+                }
+                if c == 0 { hit = mid; break }
+                if c < 0 { lo = mid + 1 } else { hi = mid }
+            }
+        }
+        if hit != INFINITE {
+            if n == 1 { return v.empty_set }
+            let base = v.tmp.len()
+            v.tmp.reserve(n - 1)
+            for k in 0..hit { v.tmp.push(se[k]) }
+            for k in hit + 1..n { v.tmp.push(se[k]) }
+            return v.mk_sorted_set(base)
+        }
+        if eq_canon_raw(v.objs.view_of(), v.data.view_of(), se[0], rem) != CMP_ERR { return a }
+    }
+    let one = v.mk1(O_SET, rem)
+    v.diff(a, one)?
+}
+
+@overflow(wrap)
+pub fn Vals.cup_one(mut v: Vals, a: u64, add0: u64) -> u64 fails { Stop } {
+    let add = v.canon(add0)?
+    let oa = v.objs[a >> 3]
+    if oa.kind == O_SET {
+        let n = oa.n.to_u64()
+        if n == 0 { return v.mk1(O_SET, add) }
+        let objs = v.objs.view_of()
+        let data = v.data.view_of()
+        let sa = data[oa.at..oa.at + n]
+        let pos = n
+        if n <= 16 {
+            for k in 0..n {
+                let c = cmp_raw(objs, data, sa[k], add)
+                if c == CMP_ERR {
+                    let one = v.mk1(O_SET, add)
+                    return v.cup(a, one)?
+                }
+                if c == 0 { return a }
+                if c > 0 { pos = k; break }
+            }
+        } else {
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                let c = cmp_raw(objs, data, sa[mid], add)
+                if c == CMP_ERR {
+                    let one = v.mk1(O_SET, add)
+                    return v.cup(a, one)?
+                }
+                if c == 0 { return a }
+                if c < 0 { lo = mid + 1 } else { hi = mid }
+            }
+            pos = lo
+        }
+        let base = v.tmp.len()
+        v.tmp.reserve(n + 1)
+        for k in 0..pos { v.tmp.push(sa[k]) }
+        v.tmp.push(add)
+        for k in pos..n { v.tmp.push(sa[k]) }
+        return v.mk_sorted_set(base)
+    }
+    if oa.kind == O_RANGE && add & 7 == T_INT {
+        let lo = int_of(v.data[oa.at])
+        let hi = int_of(v.data[oa.at + 1])
+        let av = int_of(add)
+        if av >= lo && av <= hi { return a }
+        if av == lo - 1 { return v.range(av, hi) }
+        if av == hi + 1 { return v.range(lo, av) }
+    }
+    let one = v.mk1(O_SET, add)
+    v.cup(a, one)?
+}
+
 /// UNION s
 pub fn Vals.big_union(mut v: Vals, s0: u64) -> u64 fails { Stop } {
     if v.kind(s0) == O_SUBSET { return v.data[v.obj(s0).at] }
@@ -1324,9 +1640,30 @@ pub fn Vals.big_union(mut v: Vals, s0: u64) -> u64 fails { Stop } {
     let base = v.tmp.len()
     for i in 0..n {
         let part = v.explicit(v.set_at(s, i))?
-        for j in 0..v.set_len(part) { v.tmp.push(v.set_at(part, j)) }
+        let po = v.objs[part >> 3]
+        if po.kind == O_SET {
+            let pn = po.n.to_u64()
+            let pd = v.data.view_of()[po.at..po.at + pn]
+            if v.tmp.cap() - v.tmp.len() < pn { v.tmp.reserve(pn) }
+            for j in 0..pn { v.tmp.push(pd[j]) }
+        } else {
+            let lo = v.data[po.at]
+            let pn = (int_of(v.data[po.at + 1]) - int_of(lo) + 1).to_u64()
+            if v.tmp.cap() - v.tmp.len() < pn { v.tmp.reserve(pn) }
+            for j in 0..pn { v.tmp.push(lo + (j << 3)) }
+        }
     }
-    v.mk_set(base)?
+    v.sort_tmp(base)?
+    let w = base
+    for i in base..v.tmp.len() {
+        let x = v.tmp[i]
+        if w == base || v.tmp[w - 1] != x {
+            v.tmp[w] = x
+            w += 1
+        }
+    }
+    v.tmp.truncate(w)
+    v.mk_sorted_set(base)
 }
 
 pub fn Vals.domain(mut v: Vals, f: u64) -> u64 fails { Stop } {
@@ -1407,6 +1744,57 @@ pub fn Vals.take_err(mut v: Vals) -> Stop {
     let msg = std.mem.take(mut v.err_msg)
     v.err_rc = 0
     Stop { rc, msg }
+}
+
+/// Returns 0 (not disjoint), 1 (disjoint), or 2 (needs slow path) for `a \cap (UNION b) = {}`.
+@overflow(wrap)
+pub fn Vals.disjoint_union_fast(v: Vals, a: u64, b: u64, skip: u64, has_skip: bool) -> i32 {
+    if a & 7 != T_OBJ || b & 7 != T_OBJ { return 2 }
+    let objs = v.objs.view_of()
+    let data = v.data.view_of()
+    let oa = objs[a >> 3]
+    let ob = objs[b >> 3]
+    if ob.kind != O_SET { return 2 }
+    if oa.kind != O_SET && oa.kind != O_RANGE { return 2 }
+    let bn = ob.n.to_u64()
+    if ob.at + bn > data.len() { return 2 }
+    let bs = data[ob.at..ob.at + bn]
+    if oa.kind == O_SET {
+        let an = oa.n.to_u64()
+        if an == 0 || bn == 0 { return 1 }
+        if oa.at + an > data.len() { return 2 }
+        let as_ = data[oa.at..oa.at + an]
+        for j in 0..bn {
+            let part = bs[j]
+            if has_skip && part == skip { continue }
+            if part & 7 != T_OBJ { return 2 }
+            let po = objs[part >> 3]
+            if po.kind == O_SET {
+                let pn = po.n.to_u64()
+                if pn == 0 { continue }
+                for i in 0..an {
+                    let r = member_explicit_raw(objs, data, as_[i], po)
+                    if r == CMP_ERR { return 2 }
+                    if r == 1 { return 0 }
+                }
+            } else if po.kind == O_RANGE {
+                let lo = data[po.at].to_i64()
+                let hi = data[po.at + 1].to_i64()
+                for i in 0..an {
+                    let e = as_[i]
+                    if e & 7 == T_INT {
+                        if e.to_i64() >= lo && e.to_i64() <= hi { return 0 }
+                    } else if !(e & 7 == T_MV && mv_type(e) == 0) {
+                        return 2
+                    }
+                }
+            } else {
+                return 2
+            }
+        }
+        return 1
+    }
+    2
 }
 
 /// Fast membership test returning 0 (false), 1 (true), or 2 (needs slow path).

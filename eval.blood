@@ -115,8 +115,63 @@ priv fn Cx.evalb_r(mut cx: Cx, n: u32, fp: u64) -> i32 {
     cx.bad_bool(x)
 }
 
+@inline(always)
+priv fn Cx.evali_c(mut cx: Cx, n: u32, fp: u64) -> u64 {
+    let y = cx.ir[n.to_u64()]
+    if y.op == .Const {
+        let v = cx.consts[y.a.to_u64()]
+        if v & 7 == T_INT { return v }
+    }
+    if y.op == .Loc {
+        let v = cx.st[fp + y.a.to_u64()]
+        if v & 7 == T_INT { return v }
+    }
+    cx.evali_r(n, fp)
+}
+
+priv fn Cx.field_var_r(mut cx: Cx, var_idx: u64, name: u32, next: bool) -> u64 {
+    let sh = cx.shapes[cx.var_shape[var_idx].to_u64()]
+    if !sh.set {
+        let po = cx.v.objs[sh.proto >> 3]
+        if po.kind == O_REC {
+            let key = vstr(name)
+            let pn = po.n.to_u64()
+            for i in 0..pn {
+                if cx.v.data[po.at + i] == key {
+                    let s2 = cx.shapes[(sh.first + i.to_u32()).to_u64()]
+                    if s2.leaf && !s2.set {
+                        let slot = s2.slot.to_u64()
+                        let at = if next { 3 * slot + 1 } else { 3 * slot }
+                        cx.touch_all_r(at)
+                        return cx.dicts[cx.fam[slot].to_u64()].vals[cx.cs[at].to_u64()]
+                    }
+                    return cx.shape_value_r(sh.first + i.to_u32(), next)
+                }
+            }
+        }
+    }
+    let f = cx.var_value_r(var_idx, next)
+    if f == UNDEF { return UNDEF }
+    cx.field_r(f, name)
+}
+
 priv fn Cx.evali_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
-    let x = cx.arg_r(n, fp)
+    let y = cx.ir[n.to_u64()]
+    let x: u64 = if y.op == .Field {
+        let ya = cx.ir[y.a.to_u64()]
+        if ya.op == .Var || ya.op == .VarP {
+            let next = ya.op == .VarP || cx.primed
+            if !cx.init && !(next && !cx.given) && !cx.blind {
+                cx.field_var_r(ya.a.to_u64(), y.b, next)
+            } else {
+                cx.arg_r(n, fp)
+            }
+        } else {
+            cx.arg_r(n, fp)
+        }
+    } else {
+        cx.arg_r(n, fp)
+    }
     if x == UNDEF { return UNDEF }
     if x & 7 == T_INT { return x }
     cx.bad_int(x)
@@ -527,6 +582,105 @@ priv fn Cx.exists_range_fast(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
         }
         let f0 = fp + slot0.to_u64()
         let f1 = fp + cx.xs[t0 + 4].to_u64()
+        // Fast path for \A i, j \in lo..hi : (i < j) => (s[i] <op> s[j]).
+        if !want && f0 != f1 {
+            let cy = cx.ir[x.c.to_u64()]
+            if cy.op == .Imp {
+                let lhs = cx.ir[cy.a.to_u64()]
+                let rhs = cx.ir[cy.b.to_u64()]
+                let is_ij_lt = lhs.op == .Lt
+                    && cx.ir[lhs.a.to_u64()].op == .Loc && cx.ir[lhs.a.to_u64()].a == slot0
+                    && cx.ir[lhs.b.to_u64()].op == .Loc && cx.ir[lhs.b.to_u64()].a == cx.xs[t0 + 4]
+                if is_ij_lt && (rhs.op == .Le || rhs.op == .Lt || rhs.op == .Ge || rhs.op == .Gt || rhs.op == .Eq || rhs.op == .Ne) {
+                    let ra = cx.ir[rhs.a.to_u64()]
+                    let rb = cx.ir[rhs.b.to_u64()]
+                    if ra.op == .App && rb.op == .App {
+                        let s_a = cx.ir[ra.a.to_u64()]
+                        let s_b = cx.ir[rb.a.to_u64()]
+                        let ia = cx.ir[ra.b.to_u64()]
+                        let ib = cx.ir[rb.b.to_u64()]
+                        if s_a.op == .Loc && s_b.op == .Loc && s_a.a == s_b.a && s_a.a != slot0 && s_a.a != cx.xs[t0 + 4]
+                            && ia.op == .Loc && ia.a == slot0 && ib.op == .Loc && ib.a == cx.xs[t0 + 4] {
+                            let sv = cx.st[fp + s_a.a.to_u64()]
+                            if sv & 7 == T_OBJ {
+                                let so = cx.v.objs[sv >> 3]
+                                let sn = so.n.to_u64()
+                                if so.kind == O_SEQ && lo0 >= 1 && lo1 >= 1 && hi0.to_u64() <= sn && hi1.to_u64() <= sn {
+                                    let data = cx.v.data.view_of()
+                                    if so.at + sn <= data.len() {
+                                        let seq = data[so.at..so.at + sn]
+                                        let rop = rhs.op
+                                        let fell_back = false
+                                        if lo0 == lo1 && hi0 == hi1 && rop != .Ne {
+                                            if hi0 > lo0 {
+                                                let prev = seq[lo0.to_u64() - 1]
+                                                if prev & 7 != T_INT {
+                                                    fell_back = true
+                                                } else {
+                                                    let pi = prev.to_i64()
+                                                    let i = lo0 + 1
+                                                    while i <= hi0 {
+                                                        let cur = seq[i.to_u64() - 1]
+                                                        if cur & 7 != T_INT { fell_back = true; break }
+                                                        let ci = cur.to_i64()
+                                                        let ok = match rop {
+                                                            .Le => pi <= ci
+                                                            .Lt => pi < ci
+                                                            .Ge => pi >= ci
+                                                            .Gt => pi > ci
+                                                            _ => pi == ci
+                                                        }
+                                                        if !ok {
+                                                            let k = i + 1
+                                                            while k <= hi0 {
+                                                                if seq[k.to_u64() - 1] & 7 != T_INT { fell_back = true; break }
+                                                                k += 1
+                                                            }
+                                                            if !fell_back { return 1 }
+                                                            break
+                                                        }
+                                                        pi = ci
+                                                        i += 1
+                                                    }
+                                                }
+                                            }
+                                            if !fell_back { return 0 }
+                                        }
+                                        let i = lo0
+                                        while i <= hi0 {
+                                            let j = if lo1 > i + 1 { lo1 } else { i + 1 }
+                                            if j <= hi1 {
+                                                let av = seq[i.to_u64() - 1]
+                                                if av & 7 != T_INT { fell_back = true; break }
+                                                let ai = av.to_i64()
+                                                while j <= hi1 {
+                                                    let bv = seq[j.to_u64() - 1]
+                                                    if bv & 7 != T_INT { fell_back = true; break }
+                                                    let bi = bv.to_i64()
+                                                    let ok = match rop {
+                                                        .Le => ai <= bi
+                                                        .Lt => ai < bi
+                                                        .Ge => ai >= bi
+                                                        .Gt => ai > bi
+                                                        .Eq => ai == bi
+                                                        _ => ai != bi
+                                                    }
+                                                    if !ok { return 1 }
+                                                    j += 1
+                                                }
+                                                if fell_back { break }
+                                            }
+                                            i += 1
+                                        }
+                                        if !fell_back { return 0 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let i = lo0
         while i <= hi0 {
             cx.st[f0] = vint(i)
@@ -556,12 +710,12 @@ priv fn Cx.eval_exists_r(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
 
 @overflow(wrap)
 priv fn Cx.eval_memo_node(mut cx: Cx, n: u32, x: Ir, fp: u64, is_filter: bool) -> u64 {
-    if is_filter && cx.v.in_scratch == 0 {
-        let ff = cx.filter_fast_r(n, x, fp)
-        if ff != 0 { return ff }
-    }
     let idx = n.to_u64()
     if cx.v.in_scratch != 0 || cx.ensure_nm_meta(n, x) != 2 {
+        if is_filter && cx.v.in_scratch == 0 {
+            let ff = cx.filter_fast_r(n, x, fp)
+            if ff != 0 { return ff }
+        }
         return if is_filter {
             cx.eval_rest_r(n, x, fp)
         } else {
@@ -593,7 +747,8 @@ priv fn Cx.eval_memo_node(mut cx: Cx, n: u32, x: Ir, fp: u64, is_filter: bool) -
         }
         let imp0 = cx.impure
         let r = if is_filter {
-            cx.eval_rest_r(n, x, fp)
+            let ff = cx.filter_fast_r(n, x, fp)
+            if ff != 0 { ff } else { cx.eval_rest_r(n, x, fp) }
         } else {
             let b = cx.eval_exists_r(x, fp, x.op == .Any)
             if b == 2 { UNDEF } else { vbool((b == 1) == (x.op == .Any)) }
@@ -602,6 +757,10 @@ priv fn Cx.eval_memo_node(mut cx: Cx, n: u32, x: Ir, fp: u64, is_filter: bool) -
             cx.v.nm_cache[h] = Memo4 { tag, k0, k1, k2, k3, val: r }
         }
         return r
+    }
+    if is_filter && cx.v.in_scratch == 0 {
+        let ff = cx.filter_fast_r(n, x, fp)
+        if ff != 0 { return ff }
     }
     if is_filter {
         cx.eval_rest_r(n, x, fp)
@@ -617,18 +776,17 @@ pub fn Cx.eval(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
 }
 
 @overflow(wrap)
-priv fn Cx.safe_uninterned(cx: Cx, n: u32, slot: u32) -> bool {
+priv fn Cx.safe_uninterned_rec(cx: Cx, n: u32, slot: u32, mut seen: Vec<(u32, u32)>) -> bool {
     if n == NONE { return true }
     let y = cx.ir[n.to_u64()]
     match y.op {
         .Const | .Memo => true
         .Loc => y.a != slot
         .App => {
-            let ia_ok = cx.safe_uninterned(y.b, slot)
-            if !ia_ok { return false }
+            if !cx.safe_uninterned_rec(y.b, slot, mut seen) { return false }
             let fa = cx.ir[y.a.to_u64()]
             if fa.op == .Loc && fa.a == slot { return true }
-            cx.safe_uninterned(y.a, slot)
+            cx.safe_uninterned_rec(y.a, slot, mut seen)
         }
         .B => {
             let f = cx.fns[y.a.to_u64()]
@@ -638,36 +796,100 @@ priv fn Cx.safe_uninterned(cx: Cx, n: u32, slot: u32) -> bool {
                 if ax.op == .Loc && ax.a == slot { return true }
             }
             for i in 0..y.c.to_u64() {
-                if !cx.safe_uninterned(cx.xs[y.b.to_u64() + i], slot) { return false }
+                if !cx.safe_uninterned_rec(cx.xs[y.b.to_u64() + i], slot, mut seen) { return false }
             }
             true
         }
-        .Domain => {
+        .Domain | .Field => {
             let ax = cx.ir[y.a.to_u64()]
             if ax.op == .Loc && ax.a == slot { return true }
-            cx.safe_uninterned(y.a, slot)
+            cx.safe_uninterned_rec(y.a, slot, mut seen)
         }
-        .Not | .Neg => cx.safe_uninterned(y.a, slot)
-        .Imp | .Iff | .Eq | .Ne | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Range => {
-            cx.safe_uninterned(y.a, slot) && cx.safe_uninterned(y.b, slot)
+        .Not | .Neg => cx.safe_uninterned_rec(y.a, slot, mut seen)
+        .Imp | .Iff | .Eq | .Ne | .In | .NotIn | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Range | .Diff | .Cup | .Cap | .SetOf => {
+            if y.op == .SetOf {
+                for i in 0..y.b.to_u64() {
+                    if !cx.safe_uninterned_rec(cx.xs[y.a.to_u64() + i], slot, mut seen) { return false }
+                }
+                return true
+            }
+            cx.safe_uninterned_rec(y.a, slot, mut seen) && cx.safe_uninterned_rec(y.b, slot, mut seen)
         }
-        .If => cx.safe_uninterned(y.a, slot) && cx.safe_uninterned(y.b, slot) && cx.safe_uninterned(y.c, slot)
+        .If => {
+            cx.safe_uninterned_rec(y.a, slot, mut seen)
+                && cx.safe_uninterned_rec(y.b, slot, mut seen)
+                && cx.safe_uninterned_rec(y.c, slot, mut seen)
+        }
         .And | .Or => {
             for i in 0..y.b.to_u64() {
-                if !cx.safe_uninterned(cx.xs[y.a.to_u64() + i], slot) { return false }
+                if !cx.safe_uninterned_rec(cx.xs[y.a.to_u64() + i], slot, mut seen) { return false }
             }
             true
+        }
+        .Let => {
+            for i in 0..y.b.to_u64() {
+                let at = y.a.to_u64() + 2 * i
+                if cx.xs[at] == slot { return false }
+                if !cx.safe_uninterned_rec(cx.xs[at + 1], slot, mut seen) { return false }
+            }
+            cx.safe_uninterned_rec(y.c, slot, mut seen)
+        }
+        .Choose => {
+            let t = y.a.to_u64()
+            if cx.xs[t + 1] == slot { return false }
+            cx.safe_uninterned_rec(cx.xs[t], slot, mut seen) && cx.safe_uninterned_rec(y.c, slot, mut seen)
         }
         .All | .Any => {
             for i in 0..y.b.to_u64() {
                 let t = y.a.to_u64() + 3 * i
                 if cx.xs[t + 1] == slot { return false }
-                if !cx.safe_uninterned(cx.xs[t], slot) { return false }
+                if !cx.safe_uninterned_rec(cx.xs[t], slot, mut seen) { return false }
             }
-            cx.safe_uninterned(y.c, slot)
+            cx.safe_uninterned_rec(y.c, slot, mut seen)
+        }
+        .Call => {
+            let at = y.b.to_u64()
+            if cx.xs[at] != 0 { return false }
+            let op = cx.ops[y.a.to_u64()]
+            if op.state != 2 || op.lvl != 0 || op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) != 0 { return false }
+            let mask: u32 = 0
+            for i in 0..y.c.to_u64() {
+                let an = cx.xs[at + 1 + i]
+                let ax = cx.ir[an.to_u64()]
+                if ax.op == .Loc && ax.a == slot {
+                    if i >= 32 { return false }
+                    mask = mask | (1u32 << i.to_u32())
+                } else if !cx.safe_uninterned_rec(an, slot, mut seen) {
+                    return false
+                }
+            }
+            if mask == 0 { return true }
+            for s in seen { if s.0 == y.a && s.1 == mask { return true } }
+            seen.push((y.a, mask))
+            for i in 0..y.c.to_u64() {
+                if (mask >> i.to_u32()) & 1 != 0 {
+                    if !cx.safe_uninterned_rec(op.body, i.to_u32(), mut seen) { return false }
+                }
+            }
+            true
         }
         _ => false
     }
+}
+
+priv fn Cx.safe_uninterned(cx: Cx, n: u32, slot: u32) -> bool {
+    let seen: Vec<(u32, u32)> = []
+    cx.safe_uninterned_rec(n, slot, mut seen)
+}
+
+priv fn Cx.is_one_to_len_slot(cx: Cx, nd: Ir, slot_off: u64) -> bool {
+    if nd.op != .Range { return false }
+    let lo = cx.ir[nd.a.to_u64()]
+    if lo.op != .Const || cx.consts[lo.a.to_u64()] != vint(1) { return false }
+    let hi = cx.ir[nd.b.to_u64()]
+    if hi.op != .B || cx.fns[hi.a.to_u64()] != .Len || hi.c != 1 { return false }
+    let arg = cx.ir[cx.xs[hi.b.to_u64()].to_u64()]
+    arg.op == .Loc && arg.a.to_u64() == slot_off
 }
 
 /// Evaluates `{s \in [1..m -> R] : P(s)}` using an odometer loop and optional uninterned scratch `O_SEQ`.
@@ -690,13 +912,17 @@ priv fn Cx.filter_one_fcnset(mut cx: Cx, fset: u64, slot_off: u64, pred: u32, fp
             return 2
         }
     }
-    let m = cx.v.set_len(rset)
+    let rset_o = cx.v.objs[rset >> 3]
+    let r_is_range = rset_o.kind == O_RANGE
+    let r_at = rset_o.at
+    let r_lo: u64 = if r_is_range { cx.v.data[r_at] } else { 0 }
+    let m = if r_is_range { (int_of(cx.v.data[r_at + 1]) - int_of(r_lo) + 1).to_u64() } else { rset_o.n.to_u64() }
     if m == 0 { return 1 }
     let idx: Vec<u64> = Vec.filled(n, 0)
     let saved_o = cx.v.objs.len()
     let saved_d = cx.v.data.len()
     let (scratch_val, scratch_at) = cx.v.alloc_temp_seq(n)
-    let first_r = cx.v.set_at(rset, 0)
+    let first_r = if r_is_range { r_lo } else { cx.v.data[r_at] }
     for k in 0..n { cx.v.data[scratch_at + k] = first_r }
     let saved_rec = cx.v.rec_max_link
     if saved_rec != 0 && fp <= saved_rec {
@@ -707,13 +933,121 @@ priv fn Cx.filter_one_fcnset(mut cx: Cx, fset: u64, slot_off: u64, pred: u32, fp
         cx.v.in_scratch += 1
         cx.st[fp + slot_off] = scratch_val
     }
+    let py = cx.ir[pred.to_u64()]
+    let pred_quant: u8 = if use_scratch && py.op == .All { 1 } else if use_scratch && py.op == .Any { 2 } else { 0 }
+    let sorted_op: u8 = 0
+    if pred_quant == 1 && py.b == 2 && cx.xs[py.a.to_u64() + 2] == 0 && cx.xs[py.a.to_u64() + 5] == 0 {
+        let pt = py.a.to_u64()
+        let sn0 = cx.ir[cx.xs[pt].to_u64()]
+        let sn1 = cx.ir[cx.xs[pt + 3].to_u64()]
+        let slot0 = cx.xs[pt + 1]
+        let slot1 = cx.xs[pt + 4]
+        if slot0 != slot1 && cx.is_one_to_len_slot(sn0, slot_off) && cx.is_one_to_len_slot(sn1, slot_off) {
+            let cy = cx.ir[py.c.to_u64()]
+            if cy.op == .Imp {
+                let lhs = cx.ir[cy.a.to_u64()]
+                let rhs = cx.ir[cy.b.to_u64()]
+                let is_ij_lt = lhs.op == .Lt
+                    && cx.ir[lhs.a.to_u64()].op == .Loc && cx.ir[lhs.a.to_u64()].a == slot0
+                    && cx.ir[lhs.b.to_u64()].op == .Loc && cx.ir[lhs.b.to_u64()].a == slot1
+                if is_ij_lt {
+                    let ra = cx.ir[rhs.a.to_u64()]
+                    let rb = cx.ir[rhs.b.to_u64()]
+                    if ra.op == .App && rb.op == .App {
+                        let sa = cx.ir[ra.a.to_u64()]
+                        let sb = cx.ir[rb.a.to_u64()]
+                        let ia = cx.ir[ra.b.to_u64()]
+                        let ib = cx.ir[rb.b.to_u64()]
+                        if sa.op == .Loc && sb.op == .Loc && sa.a.to_u64() == slot_off && sb.a.to_u64() == slot_off
+                            && ia.op == .Loc && ia.a == slot0 && ib.op == .Loc && ib.a == slot1 {
+                            sorted_op = match rhs.op {
+                                .Le => 1u8
+                                .Lt => 2u8
+                                .Ge => 3u8
+                                .Gt => 4u8
+                                .Eq => 5u8
+                                _ => 0u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sorted_op != 0 {
+        let all_int = r_is_range
+        if !all_int {
+            all_int = true
+            for k in 0..m {
+                if cx.v.data[r_at + k] & 7 != T_INT { all_int = false; break }
+            }
+        }
+        if !all_int { sorted_op = 0 }
+    }
+    if sorted_op != 0 {
+        let vals: Vec<i64> = Vec.with_capacity(m)
+        for k in 0..m {
+            let rv = if r_is_range { r_lo + (k << 3) } else { cx.v.data[r_at + k] }
+            vals.push(int_of(rv))
+        }
+        let pos: u64 = 0
+        idx[0] = 0
+        cx.v.data[scratch_at] = if r_is_range { r_lo } else { cx.v.data[r_at] }
+        loop {
+            let ok = true
+            if pos > 0 {
+                let pv = vals[idx[pos - 1]]
+                let cv = vals[idx[pos]]
+                ok = match sorted_op {
+                    1 => pv <= cv
+                    2 => pv < cv
+                    3 => pv >= cv
+                    4 => pv > cv
+                    _ => pv == cv
+                }
+            }
+            if ok {
+                if pos + 1 == n {
+                    cx.v.tmp.push(cx.v.intern_data_seq(scratch_at, n))
+                } else {
+                    pos += 1
+                    idx[pos] = 0
+                    cx.v.data[scratch_at + pos] = first_r
+                    continue
+                }
+            }
+            while true {
+                let nx = idx[pos] + 1
+                if nx < m {
+                    idx[pos] = nx
+                    cx.v.data[scratch_at + pos] = if r_is_range { r_lo + (nx << 3) } else { cx.v.data[r_at + nx] }
+                    break
+                }
+                if pos == 0 { pos = INFINITE; break }
+                pos -= 1
+            }
+            if pos == INFINITE { break }
+        }
+        cx.v.in_scratch -= 1
+        if cx.v.objs.len() == saved_o + 1 && cx.v.data.len() == saved_d + n {
+            cx.v.free_temp_seq(saved_o, saved_d)
+        }
+        return 1
+    }
     let res: i32 = 1
     loop {
         if !use_scratch {
             let elem = cx.v.intern_data_seq(scratch_at, n)
             cx.st[fp + slot_off] = elem
         }
-        let b = cx.evalb_r(pred, fp)
+        let b: i32 = if pred_quant == 1 {
+            let r = cx.eval_exists_r(py, fp, false)
+            if r == 2 { 2 } else if r == 0 { 1 } else { 0 }
+        } else if pred_quant == 2 {
+            cx.eval_exists_r(py, fp, true)
+        } else {
+            cx.evalb_r(pred, fp)
+        }
         if b == 2 { res = 2; break }
         if b == 1 {
             let kept = if use_scratch { cx.v.intern_data_seq(scratch_at, n) } else { cx.st[fp + slot_off] }
@@ -725,7 +1059,7 @@ priv fn Cx.filter_one_fcnset(mut cx: Cx, fset: u64, slot_off: u64, pred: u32, fp
             let nx = idx[pos] + 1
             if nx < m {
                 idx[pos] = nx
-                cx.v.data[scratch_at + pos] = cx.v.set_at(rset, nx)
+                cx.v.data[scratch_at + pos] = if r_is_range { r_lo + (nx << 3) } else { cx.v.data[r_at + nx] }
                 break
             }
             idx[pos] = 0
@@ -748,7 +1082,6 @@ priv fn Cx.filter_fast_r(mut cx: Cx, _n: u32, x: Ir, fp: u64) -> u64 {
     if cx.xs[t + 2] != 0 { return 0 }
     let sn = cx.xs[t]
     let slot = cx.xs[t + 1]
-    let use_scratch = cx.safe_uninterned(x.c, slot)
     let cur = sn
     let cfp = fp
     let old_sp = cx.sp
@@ -790,7 +1123,9 @@ priv fn Cx.filter_fast_r(mut cx: Cx, _n: u32, x: Ir, fp: u64) -> u64 {
                 }
             }
         }
-        if y.op == .Union && use_scratch {
+        if y.op == .Union {
+            let use_scratch = cx.safe_uninterned(x.c, slot)
+            if !use_scratch { cx.sp = old_sp; return 0 }
             let my = cx.ir[y.a.to_u64()]
             if my.op == .MapSet && my.b == 1 && cx.ir[my.c.to_u64()].op == .FcnSet {
                 let mt = my.a.to_u64()
@@ -885,6 +1220,7 @@ priv fn Cx.filter_fast_r(mut cx: Cx, _n: u32, x: Ir, fp: u64) -> u64 {
             cx.sp = old_sp
             if fset == UNDEF { return UNDEF }
             if fset & 7 != T_OBJ || cx.v.objs[fset >> 3].kind != O_FCNSET { return 0 }
+            let use_scratch = cx.safe_uninterned(x.c, slot)
             let base = cx.v.tmp.len()
             let st = cx.filter_one_fcnset(fset, slot.to_u64(), x.c, fp, use_scratch)
             if st == 2 { cx.v.tmp.truncate(base); return UNDEF }
@@ -895,6 +1231,75 @@ priv fn Cx.filter_fast_r(mut cx: Cx, _n: u32, x: Ir, fp: u64) -> u64 {
     }
     cx.sp = old_sp
     0
+}
+
+@inline(never)
+priv fn Cx.cap_union_empty_r(mut cx: Cx, cap_node: Ir, fp: u64) -> i32 {
+    let a = cx.arg_r(cap_node.a, fp)
+    if a == UNDEF { return 2 }
+    if a & 7 == T_LAZY {
+        a = cx.force_r(a)
+        if a == UNDEF { return 2 }
+    }
+    let ub = cx.ir[cap_node.b.to_u64()]
+    let uarg = cx.ir[ub.a.to_u64()]
+    let b: u64 = 0
+    if uarg.op == .Diff {
+        let dyb = cx.ir[uarg.b.to_u64()]
+        if dyb.op == .SetOf && dyb.b == 1 {
+            let b0 = cx.arg_r(uarg.a, fp)
+            if b0 == UNDEF { return 2 }
+            if b0 & 7 == T_LAZY {
+                b0 = cx.force_r(b0)
+                if b0 == UNDEF { return 2 }
+            }
+            let skip = cx.arg_r(cx.xs[dyb.a.to_u64()], fp)
+            if skip == UNDEF { return 2 }
+            if skip & 7 == T_LAZY {
+                skip = cx.force_r(skip)
+                if skip == UNDEF { return 2 }
+            }
+            let r = cx.v.disjoint_union_fast(a, b0, skip, true)
+            if r != 2 { return r }
+            if b0 & 7 == T_OBJ && (cx.v.objs[b0 >> 3].kind == O_SET || cx.v.objs[b0 >> 3].kind == O_RANGE) {
+                let d = try cx.v.diff_one(b0, skip)
+                b = match move d {
+                    .Ok(val) => val
+                    .Err(e) => { let _ = cx.v.capture_err(move e); return 2 }
+                }
+            } else {
+                let d = try {
+                    let s1 = cx.v.mk1(O_SET, cx.v.canon(skip)?)
+                    cx.v.diff(b0, s1)?
+                }
+                b = match move d {
+                    .Ok(val) => val
+                    .Err(e) => { let _ = cx.v.capture_err(move e); return 2 }
+                }
+            }
+        } else {
+            let bv = cx.arg_r(ub.a, fp)
+            if bv == UNDEF { return 2 }
+            b = if bv & 7 == T_LAZY { cx.force_r(bv) } else { bv }
+            if b == UNDEF { return 2 }
+        }
+    } else {
+        let bv = cx.arg_r(ub.a, fp)
+        if bv == UNDEF { return 2 }
+        b = if bv & 7 == T_LAZY { cx.force_r(bv) } else { bv }
+        if b == UNDEF { return 2 }
+    }
+    let r = cx.v.disjoint_union_fast(a, b, 0, false)
+    if r != 2 { return r }
+    let res = try {
+        let uv = cx.v.big_union(b)?
+        let cv = cx.v.cap(a, uv)?
+        cx.v.eq(cv, cx.v.empty_set)?
+    }
+    match move res {
+        .Ok(eq) => if eq { 1 } else { 0 }
+        .Err(e) => { let _ = cx.v.capture_err(move e); 2 }
+    }
 }
 
 @overflow(wrap)
@@ -946,6 +1351,15 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             if b == 2 { UNDEF } else { vbool(a == b) }
         }
         .Eq | .Ne => {
+            let ya = cx.ir[x.a.to_u64()]
+            let yb = cx.ir[x.b.to_u64()]
+            if yb.op == .Const && cx.consts[yb.a.to_u64()] == cx.v.empty_set && ya.op == .Cap && cx.ir[ya.b.to_u64()].op == .Union {
+                let d = cx.cap_union_empty_r(ya, fp)
+                return if d == 2 { UNDEF } else { vbool((d == 1) == (x.op == .Eq)) }
+            } else if ya.op == .Const && cx.consts[ya.a.to_u64()] == cx.v.empty_set && yb.op == .Cap && cx.ir[yb.b.to_u64()].op == .Union {
+                let d = cx.cap_union_empty_r(yb, fp)
+                return if d == 2 { UNDEF } else { vbool((d == 1) == (x.op == .Eq)) }
+            }
             let a = cx.arg_r(x.a, fp)
             if a == UNDEF { return UNDEF }
             let b = cx.arg_r(x.b, fp)
@@ -988,6 +1402,13 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             cx.index_r(f, i)
         }
         .Field => {
+            let ya = cx.ir[x.a.to_u64()]
+            if ya.op == .Var || ya.op == .VarP {
+                let next = ya.op == .VarP || cx.primed
+                if !cx.init && !(next && !cx.given) && !cx.blind {
+                    return cx.field_var_r(ya.a.to_u64(), x.b, next)
+                }
+            }
             let f = cx.arg_r(x.a, fp)
             if f == UNDEF { return UNDEF }
             if f & 7 == T_LAZY {
@@ -1005,7 +1426,7 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
                                     if s2.leaf && !s2.set && !cx.blind {
                                         let slot = s2.slot.to_u64()
                                         let at = if k == 1 { 3 * slot + 1 } else { 3 * slot }
-                                        cx.touch_bits(at, ALL)
+                                        cx.touch_all_r(at)
                                         return cx.dicts[cx.fam[slot].to_u64()].vals[cx.cs[at].to_u64()]
                                     }
                                     return cx.shape_value_r(sh.first + i.to_u32(), k == 1)
@@ -1018,36 +1439,36 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             cx.field_r(f, x.b)
         }
         .Add => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             let r = int_of(a) + int_of(b)
             if r > 2_147_483_647 || r < -2_147_483_648 { return cx.bad_overflow("a sum") }
             vint(r)
         }
         .Sub => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             let r = int_of(a) - int_of(b)
             if r > 2_147_483_647 || r < -2_147_483_648 { return cx.bad_overflow("a difference") }
             vint(r)
         }
         .Mul => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             let r = int_of(a) * int_of(b)
             if r > 2_147_483_647 || r < -2_147_483_648 { return cx.bad_overflow("a product") }
             vint(r)
         }
         .Mod => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             let bi = int_of(b)
             if bi <= 0 { return cx.eval_rest_r(n, x, fp) }
@@ -1055,37 +1476,37 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             vint(if r < 0 { r + bi } else { r })
         }
         .Range => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             cx.v.range(int_of(a), int_of(b))
         }
         .Lt => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             vbool(a.to_i64() < b.to_i64())
         }
         .Le => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             vbool(a.to_i64() <= b.to_i64())
         }
         .Gt => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             vbool(a.to_i64() > b.to_i64())
         }
         .Ge => {
-            let a = cx.evali_r(x.a, fp)
+            let a = cx.evali_c(x.a, fp)
             if a == UNDEF { return UNDEF }
-            let b = cx.evali_r(x.b, fp)
+            let b = cx.evali_c(x.b, fp)
             if b == UNDEF { return UNDEF }
             vbool(a.to_i64() >= b.to_i64())
         }
@@ -1095,7 +1516,23 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             let yb = cx.ir[x.b.to_u64()]
             let m: i32 = 2
             if yb.op == .Const {
-                m = cx.v.member_fast(e, cx.consts[yb.a.to_u64()])
+                let sv = cx.consts[yb.a.to_u64()]
+                if e & 7 == T_INT && sv & 7 == T_OBJ {
+                    let so = cx.v.objs[sv >> 3]
+                    if so.kind == O_RANGE {
+                        m = if e.to_i64() >= cx.v.data[so.at].to_i64() && e.to_i64() <= cx.v.data[so.at + 1].to_i64() { 1 } else { 0 }
+                    } else {
+                        m = cx.v.member_fast(e, sv)
+                    }
+                } else {
+                    m = cx.v.member_fast(e, sv)
+                }
+            } else if yb.op == .Range && e & 7 == T_INT {
+                let lo = cx.evali_c(yb.a, fp)
+                if lo == UNDEF { return UNDEF }
+                let hi = cx.evali_c(yb.b, fp)
+                if hi == UNDEF { return UNDEF }
+                m = if e.to_i64() >= lo.to_i64() && e.to_i64() <= hi.to_i64() { 1 } else { 0 }
             } else if yb.op == .Loc {
                 let s = cx.st[fp + yb.a.to_u64()]
                 if s & 7 == T_OBJ { m = cx.v.member_fast(e, s) }
@@ -1108,7 +1545,22 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             if m == 2 { m = cx.is_in_node_r(e, x.b, fp) }
             if m == 2 { UNDEF } else { vbool((m == 1) == (x.op == .In)) }
         }
-        .Call => cx.call_r(x, fp)
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            if op.nparams == 0 && !op.memo && cx.xs[x.b.to_u64()] == 0 {
+                if op.nslots == 0 { return cx.eval_r(op.body, 0) }
+                let old = cx.sp
+                let f = cx.frame(op.nslots, 0)
+                let r = cx.eval_r(op.body, f)
+                cx.sp = old
+                if cx.v.rec_max_link != 0 && old < cx.v.rec_max_link {
+                    cx.v.rec_max_link = 0
+                    cx.v.rec_gen += 1
+                }
+                return r
+            }
+            cx.call_r(x, fp)
+        }
         .All | .Any => {
             if x.lvl == 0 {
                 cx.eval_memo_node(n, x, fp, false)
@@ -1230,6 +1682,16 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             if x.op == .RecSet { cx.described(O_RECSET, base, x.b.to_u64())? } else { cx.v.mk(O_REC, base) }
         }
         .Tuple => {
+            if x.b == 0 { return cx.v.empty_seq }
+            if x.b == 1 {
+                let e0 = cx.evalc(cx.xs[x.a.to_u64()], fp)?
+                return cx.v.mk1(O_SEQ, e0)
+            }
+            if x.b == 2 {
+                let e0 = cx.evalc(cx.xs[x.a.to_u64()], fp)?
+                let e1 = cx.evalc(cx.xs[x.a.to_u64() + 1], fp)?
+                return cx.v.mk2(O_SEQ, e0, e1)
+            }
             let base = cx.v.tmp.len()
             for i in 0..x.b.to_u64() {
                 let e = cx.evalc(cx.xs[x.a.to_u64() + i], fp)?
@@ -1238,6 +1700,18 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.v.mk(O_SEQ, base)
         }
         .SetOf => {
+            if x.b == 0 { return cx.v.empty_set }
+            if x.b == 1 {
+                let e0 = cx.evalc(cx.xs[x.a.to_u64()], fp)?
+                return cx.v.mk1(O_SET, e0)
+            }
+            if x.b == 2 {
+                let e0 = cx.evalc(cx.xs[x.a.to_u64()], fp)?
+                let e1 = cx.evalc(cx.xs[x.a.to_u64() + 1], fp)?
+                if e0 == e1 { return cx.v.mk1(O_SET, e0) }
+                let c = cx.v.cmp(e0, e1)?
+                return if c < 0 { cx.v.mk2(O_SET, e0, e1) } else if c > 0 { cx.v.mk2(O_SET, e1, e0) } else { cx.v.mk1(O_SET, e0) }
+            }
             let base = cx.v.tmp.len()
             for i in 0..x.b.to_u64() {
                 let e = cx.evalc(cx.xs[x.a.to_u64() + i], fp)?
@@ -1287,6 +1761,16 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.v.range(a, b)
         }
         .Cup => {
+            let yb = cx.ir[x.b.to_u64()]
+            if yb.op == .SetOf && yb.b == 1 {
+                let a = cx.eval(x.a, fp)?
+                if a & 7 == T_OBJ && (cx.v.objs[a >> 3].kind == O_SET || cx.v.objs[a >> 3].kind == O_RANGE) {
+                    let elem = cx.evalf(cx.xs[yb.a.to_u64()], fp)?
+                    return cx.v.cup_one(a, elem)?
+                }
+                let b = cx.eval(x.b, fp)?
+                return cx.union2(a, b)?
+            }
             let a = cx.eval(x.a, fp)?
             let b = cx.eval(x.b, fp)?
             cx.union2(a, b)?
@@ -1297,6 +1781,16 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.meet(a, b)?
         }
         .Diff => {
+            let yb = cx.ir[x.b.to_u64()]
+            if yb.op == .SetOf && yb.b == 1 {
+                let a = cx.eval(x.a, fp)?
+                if a & 7 == T_OBJ && (cx.v.objs[a >> 3].kind == O_SET || cx.v.objs[a >> 3].kind == O_RANGE) {
+                    let elem = cx.evalf(cx.xs[yb.a.to_u64()], fp)?
+                    return cx.v.diff_one(a, elem)?
+                }
+                let b = cx.eval(x.b, fp)?
+                return cx.minus(a, b)?
+            }
             let a = cx.eval(x.a, fp)?
             let b = cx.eval(x.b, fp)?
             cx.minus(a, b)?
@@ -1688,11 +2182,103 @@ priv fn Cx.map_set(mut cx: Cx, x: Ir, fp: u64, i: u64) fails { Stop } {
     }
 }
 
+@overflow(wrap)
+priv fn Cx.filter_one_recset(mut cx: Cx, rset: u64, slot_off: u64, pred: u32, fp: u64, use_scratch: bool) -> i32 {
+    let ro = cx.v.objs[rset >> 3]
+    if ro.kind != O_RECSET { return 0 }
+    let m = ro.words.to_u64() / 2
+    let lens: Vec<u64> = Vec.with_capacity(m)
+    let p_at: Vec<u64> = Vec.with_capacity(m)
+    let p_lo: Vec<u64> = Vec.with_capacity(m)
+    let p_range: Vec<bool> = Vec.with_capacity(m)
+    for k in 0..m {
+        let p_res = try cx.v.explicit(cx.v.data[ro.at + m + k])
+        let p = match move p_res {
+            .Ok(val) => val
+            .Err(e) => { let _ = cx.v.capture_err(move e); return 2 }
+        }
+        let po = cx.v.objs[p >> 3]
+        let is_r = po.kind == O_RANGE
+        let lo: u64 = if is_r { cx.v.data[po.at] } else { 0 }
+        let ln = if is_r { (int_of(cx.v.data[po.at + 1]) - int_of(lo) + 1).to_u64() } else { po.n.to_u64() }
+        if ln == 0 { return 1 }
+        lens.push(ln)
+        p_at.push(po.at)
+        p_lo.push(lo)
+        p_range.push(is_r)
+    }
+    let words = m * 2
+    let h_pre = mix(words * 64 + O_REC.to_u64(), 0x1234_5678_9abc_def1)
+    let keys: Vec<u64> = Vec.with_capacity(m)
+    for k in 0..m {
+        let key = cx.v.data[ro.at + k]
+        keys.push(key)
+        h_pre = mix(h_pre, key)
+    }
+    let idx: Vec<u64> = Vec.filled(m, 0)
+    let saved_o = cx.v.objs.len()
+    let saved_d = cx.v.data.len()
+    let (scratch_val, vals_at) = cx.v.alloc_temp_rec(keys.view_of())
+    for k in 0..m {
+        cx.v.data[vals_at + k] = if p_range[k] { p_lo[k] } else { cx.v.data[p_at[k]] }
+    }
+    let saved_rec = cx.v.rec_max_link
+    if saved_rec != 0 && fp <= saved_rec {
+        cx.v.rec_max_link = 0
+        cx.v.rec_gen += 1
+    }
+    if use_scratch {
+        cx.v.in_scratch += 1
+        cx.st[fp + slot_off] = scratch_val
+    }
+    let res: i32 = 1
+    loop {
+        if !use_scratch {
+            let elem = cx.v.intern_rec_kv(h_pre, keys.view_of(), vals_at)
+            cx.st[fp + slot_off] = elem
+        }
+        let b = cx.evalb_r(pred, fp)
+        if b == 2 { res = 2; break }
+        if b == 1 {
+            let kept = if use_scratch { cx.v.intern_rec_kv(h_pre, keys.view_of(), vals_at) } else { cx.st[fp + slot_off] }
+            cx.v.tmp.push(kept)
+        }
+        let pos = m
+        while pos > 0 {
+            pos -= 1
+            let nx = idx[pos] + 1
+            if nx < lens[pos] {
+                idx[pos] = nx
+                cx.v.data[vals_at + pos] = if p_range[pos] { p_lo[pos] + (nx << 3) } else { cx.v.data[p_at[pos] + nx] }
+                break
+            }
+            idx[pos] = 0
+            cx.v.data[vals_at + pos] = if p_range[pos] { p_lo[pos] } else { cx.v.data[p_at[pos]] }
+            if pos == 0 { pos = INFINITE; break }
+        }
+        if pos == INFINITE { break }
+    }
+    if use_scratch { cx.v.in_scratch -= 1 }
+    if cx.v.objs.len() == saved_o + 1 && cx.v.data.len() == saved_d + words {
+        cx.v.free_temp_seq(saved_o, saved_d)
+    }
+    res
+}
+
 priv fn Cx.filter(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     let t = x.a.to_u64()
     let s0 = cx.eval(cx.xs[t], fp)?
     if cx.is_bits(s0) && lazy_kind(s0) < 2 { return cx.filter_bits(x, s0, fp)? }
     let s = cx.as_set(s0)?
+    if cx.v.kind(s) == O_RECSET && cx.v.obj(s).mat == 0 && cx.xs[t + 2] == 0 {
+        let slot = cx.xs[t + 1]
+        let use_scratch = cx.safe_uninterned(x.c, slot)
+        let base = cx.v.tmp.len()
+        let st = cx.filter_one_recset(s, slot.to_u64(), x.c, fp, use_scratch)
+        if st == 2 { cx.v.tmp.truncate(base); fail cx.v.take_err() }
+        if st == 1 { return cx.v.mk_sorted_set(base) }
+        cx.v.tmp.truncate(base)
+    }
     let n = cx.v.card(s)?
     let sorted = cx.v.kind(s) != O_SUBSET
     let base = cx.v.tmp.len()
@@ -2231,6 +2817,22 @@ pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
     if r != UNDEF { r } else { fail cx.v.take_err() }
 }
 
+@inline(always)
+priv fn Cx.touch_all_r(mut cx: Cx, at: u64) {
+    if cx.blind {
+        cx.peeked = true
+        return
+    }
+    if cx.seen[at] != cx.epoch {
+        cx.seen[at] = cx.epoch
+        cx.got[at] = 0
+    }
+    let left = ALL & ~cx.got[at]
+    if left == 0 { return }
+    cx.got[at] = cx.got[at] | left
+    cx.log.push((at.to_u32(), left))
+}
+
 priv fn Cx.shape_value_r(mut cx: Cx, s: u32, next: bool) -> u64 {
     let sh = cx.shapes[s.to_u64()]
     if !sh.leaf || sh.set { return lazy(if next { 1 } else { 0 }, s) }
@@ -2240,7 +2842,7 @@ priv fn Cx.shape_value_r(mut cx: Cx, s: u32, next: bool) -> u64 {
     }
     let slot = sh.slot.to_u64()
     let at = if next { 3 * slot + 1 } else { 3 * slot }
-    cx.touch_bits(at, ALL)
+    cx.touch_all_r(at)
     cx.dicts[cx.fam[slot].to_u64()].vals[cx.cs[at].to_u64()]
 }
 
@@ -2250,6 +2852,7 @@ priv fn Cx.shape_value(mut cx: Cx, s: u32, next: bool) -> u64 fails { Stop } {
 }
 
 /// Logs the first read of bits `m` of an entry of `cs`.
+@inline
 pub fn Cx.touch_bits(mut cx: Cx, at: u64, m: u32) {
     if cx.blind {
         cx.peeked = true
