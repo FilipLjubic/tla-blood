@@ -1685,6 +1685,8 @@ priv fn Cx.key_here(mut cx: Cx, mut r: Run) -> (u64, u64) fails { Stop } {
     let a: u64 = 0x51_7c_c1_b7_27_22_0a_95
     let b: u64 = 0x6a_09_e6_67_f3_bc_c9_08
     if cx.plan.view.node != NONE {
+        let saved_level = cx.level
+        cx.level = r.rep.depth + 1
         let l = if r.memo { cx.trees.walk(r.view_root, cx.cs, mut cx.log) } else { 0 }
         if l == 0 {
             cx.fresh_eval()
@@ -1693,6 +1695,7 @@ priv fn Cx.key_here(mut cx: Cx, mut r: Run) -> (u64, u64) fails { Stop } {
             if r.memo && !cx.impure { cx.learn(r.view_root, l) }
         }
         if r.sym.perms.len() > 0 { l = LEAF | r.view_vals.id(cx.least_view(r, r.view_vals.vals[(l & ~LEAF).to_u64()])?) }
+        cx.level = saved_level
         return (mix(a, l.to_u64()), mix(b, l.to_u64()) * 0x9E37_79B9_7F4A_7C15)
     }
     if r.sym.block_mode { return cx.block_key(mut r)? }
