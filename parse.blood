@@ -317,6 +317,10 @@ pub fn Parser.expr(mut p: Parser, min: u8) -> u32 fails { SyntaxErr } {
         // A definition starts here: `a + b == ..` never follows an expression on the same level.
         let loc = p.loc()
         p.pos += 1
+        if pr.lo > 12 && p.is_sym("-") && !(p.ahead_is(1, ".") && p.ahead_is(2, "(")) {
+            let mt = p.peek()
+            fail SyntaxErr { line: mt.line, col: mt.col, msg: "PrecedenceConflict" }
+        }
         let rhs = p.expr(pr.hi + 1)?
         let name = p.names.text(t.name)
         if name == "/\\" {
@@ -365,9 +369,17 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxErr } {
         if s == "/\\" { return p.junction(.And, s)? }
         if s == "\\/" { return p.junction(.Or, s)? }
         let operand: u8 = if s == "~" || s == "[]" || s == "<>" || s == "ENABLED" || s == "UNCHANGED" { 4 } else if s == "SUBSET" || s == "UNION" { 9 } else if s == "DOMAIN" { 10 } else if s == "-" && !(p.ahead_is(1, ".") && p.ahead_is(2, "(")) { 12 } else { 0 }
+        let plo: u8 = if s == "SUBSET" || s == "UNION" { 8 } else if s == "DOMAIN" { 9 } else if s == "-" { 12 } else { 0 }
         if operand > 0 {
             p.pos += 1
             let arg = p.expr(operand)?
+            if plo > 0 {
+                let nt = p.peek()
+                let npr = p.infix_prec(nt)
+                if npr.lo > 0 && npr.lo <= plo && npr.hi >= plo {
+                    fail SyntaxErr { line: nt.line, col: nt.col, msg: "PrecedenceConflict" }
+                }
+            }
             let op = if s == "-" { p.names.id("-.") } else { t.name }
             return p.call(loc, op, [arg])
         }
