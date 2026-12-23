@@ -160,10 +160,10 @@ priv fn Cx.fold_fcn_fast(mut cx: Cx, op: u64, base: u64, g: u64) -> u64 fails { 
         let h = mix(mix(tag, base), g) & 16383
         let e = cx.v.fold_cache[h]
         if e.tag == tag && e.k0 == base && e.k1 == g && e.k2 == 0 && e.k3 == 0 { return e.val }
-        let imp0 = cx.impure
+        let deeds = cx.deeds
         let acc = base
         for i in 0..n { acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)? }
-        if acc & 7 < T_LAZY && cx.impure == imp0 {
+        if acc & 7 < T_LAZY && cx.deeds == deeds {
             cx.v.fold_cache[h] = Memo4 { tag, k0: base, k1: g, k2: 0, k3: 0, val: acc }
         }
         return acc
@@ -186,10 +186,10 @@ priv fn Cx.fold_set_fast(mut cx: Cx, op: u64, base: u64, s: u64) -> u64 fails { 
         let h = mix(mix(tag, base), s) & 16383
         let e = cx.v.fold_cache[h]
         if e.tag == tag && e.k0 == base && e.k1 == s && e.k2 == 0 && e.k3 == 0 { return e.val }
-        let imp0 = cx.impure
+        let deeds = cx.deeds
         let acc = base
         for i in 0..n { acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)? }
-        if acc & 7 < T_LAZY && cx.impure == imp0 {
+        if acc & 7 < T_LAZY && cx.deeds == deeds {
             cx.v.fold_cache[h] = Memo4 { tag, k0: base, k1: s, k2: 0, k3: 0, val: acc }
         }
         return acc
@@ -218,13 +218,20 @@ priv fn Cx.from_seq(mut cx: Cx, xs: [u64]) -> u64 fails { Stop } {
 /// xorshift64* PRNG matching ttla's stdlib.zig.
 @overflow(wrap)
 priv fn Cx.random_u64(mut cx: Cx) -> u64 {
-    cx.impure = true
+    cx.deed()
     let x = cx.seed
     x = x ^ (x >> 12)
     x = x ^ (x << 25)
     x = x ^ (x >> 27)
     cx.seed = x
     x * 0x2545_F491_4F6C_DD1D
+}
+
+/// Something happens that cannot be left out when the same is evaluated again.
+@overflow(wrap)
+pub fn Cx.deed(mut cx: Cx) {
+    cx.impure = true
+    cx.deeds += 1
 }
 
 priv fn Cx.random(mut cx: Cx, n: u64) -> u64 { cx.random_u64() % n }
@@ -415,12 +422,12 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .JavaTime => vint(0)
         .TLCGet => {
-            cx.impure = true
+            cx.deed()
             let k = cx.evalf(cx.xs[at], fp)?
             cx.tlc_get(k)?
         }
         .TLCSet => {
-            cx.impure = true
+            cx.deed()
             let k = cx.evalf(cx.xs[at], fp)?
             let r = cx.evalc(cx.xs[at + 1], fp)?
             if k & 7 == T_STR {
@@ -435,13 +442,13 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             TRUE
         }
         .TLCGetOrDefault => {
-            cx.impure = true
+            cx.deed()
             let k = cx.evalf(cx.xs[at], fp)?
             if cx.regs.get_cloned(k) is .Some(r) { return r }
             cx.evalc(cx.xs[at + 1], fp)?
         }
         .TLCGetAndSet => {
-            cx.impure = true
+            cx.deed()
             let k = cx.evalf(cx.xs[at], fp)?
             let op = cx.evalf(cx.xs[at + 1], fp)?
             let val = cx.evalf(cx.xs[at + 2], fp)?
@@ -509,7 +516,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
                     out.push("\n")
                 }
             } else { out = cx.to_json(val, 0)? }
-            cx.impure = true
+            cx.deed()
             for i in 0..cx.writes.len() {
                 if cx.writes[i].0 == path {
                     cx.writes[i].1 = out
@@ -523,6 +530,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let lines = f == .NdJsonDeserialize
             let name = if lines { "ndJsonDeserialize" } else { "JsonDeserialize" }
             let path = cx.path_arg(cx.xs[at], fp, name)?
+            if cx.saves { cx.deed() }
             let .Some(raw) = cx.contents(path)? else { return err("$name failed on $path: FileNotFound")? }
             if !lines { return cx.json_parse(raw)? }
             let vals: Vec<u64> = []
@@ -1068,7 +1076,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
 }
 
 pub fn Cx.print(mut cx: Cx, line: str) {
-    cx.impure = true
+    cx.deed()
     if cx.muted { return }
     cx.printed.push(line)
     cx.printed.push("\n")

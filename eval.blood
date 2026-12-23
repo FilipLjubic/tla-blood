@@ -67,13 +67,13 @@ pub fn Cx.slot(mut cx: Cx, i: u64) -> u64 fails { Stop } {
 
 @inline(never)
 priv fn Cx.slot_slow(mut cx: Cx, i: u64, x: u64) -> u64 {
-    if x == UNDEF { return cx.v.set_err(75, "A variable was used before it got a value") }
+    if x == UNDEF { return if cx.blind { cx.blind_r() } else { cx.v.set_err(75, "A variable was used before it got a value") } }
     let a = cx.aside()
     let r = cx.eval_r((x >> 35).to_u32(), (x >> 3) & LINK_BITS)
     if r == UNDEF { return UNDEF }
     if cx.peeked && cx.blind { return cx.v.set_err(BLIND, "") }
     cx.pin(a, cx.born[i])
-    if cx.init { cx.trail.push((i, x)) }
+    if cx.init || cx.ahead { cx.trail.push((i, x)) }
     cx.st[i] = r
     r
 }
@@ -926,7 +926,7 @@ priv fn Cx.eval_memo_node(mut cx: Cx, n: u32, x: Ir, fp: u64, is_filter: bool) -
         if e.tag == tag && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 && e.k3 == k3 {
             return e.val
         }
-        let imp0 = cx.impure
+        let deeds = cx.deeds
         let r = if is_filter {
             let ff = cx.filter_fast_r(n, x, fp)
             if ff != 0 { ff } else { cx.eval_rest_r(n, x, fp) }
@@ -934,7 +934,7 @@ priv fn Cx.eval_memo_node(mut cx: Cx, n: u32, x: Ir, fp: u64, is_filter: bool) -
             let b = cx.eval_exists_r(x, fp, x.op == .Any)
             if b == 2 { UNDEF } else { vbool((b == 1) == (x.op == .Any)) }
         }
-        if r != UNDEF && r & 7 < T_LAZY && cx.impure == imp0 {
+        if r != UNDEF && r & 7 < T_LAZY && cx.deeds == deeds {
             cx.v.nm_cache[h] = Memo4 { tag, k0, k1, k2, k3, val: r }
         }
         return r
@@ -2256,10 +2256,10 @@ priv fn Cx.call_memo_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
             cx.sp = old
             return e.val
         }
-        let imp0 = cx.impure
+        let deeds = cx.deeds
         let r = cx.evalf_r(op.body, f)
         cx.sp = old
-        if r != UNDEF && r & 7 < T_LAZY && cx.impure == imp0 {
+        if r != UNDEF && r & 7 < T_LAZY && cx.deeds == deeds {
             cx.v.cm_cache[h] = Memo4 { tag, k0, k1, k2, k3, val: r }
         }
         return r
@@ -2307,7 +2307,8 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
         let e = cx.v.rec_cache[h]
         let nested = cx.nested > 0
         if e.gen == gen && e.op == x.a && e.link_fp == link && e.a0 == a0 && e.a1 == a1 && (!nested || e.r_from != 0xffff_ffff) {
-            if nested {
+            if e.r_from != 0xffff_ffff {
+                // The alternative that read this may have been dropped since.
                 let rf = e.r_from.to_u64()
                 let rl = e.r_len.to_u64()
                 for j in 0..rl {
@@ -2318,7 +2319,7 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
             cx.sp = old
             return e.val
         }
-        let imp0 = cx.impure
+        let deeds = cx.deeds
         let r: u64 = 0
         let saved_epoch = cx.epoch
         let log_from = cx.log.len()
@@ -2332,7 +2333,7 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
         }
         let log_to = cx.log.len()
         cx.sp = old
-        if r != UNDEF && r & 7 < T_LAZY && !cx.blind && cx.impure == imp0 && cx.v.rec_gen == gen {
+        if r != UNDEF && r & 7 < T_LAZY && !cx.blind && cx.deeds == deeds && cx.v.rec_gen == gen {
             let r_from: u32 = 0xffff_ffff
             let r_len: u32 = 0
             if nested {
@@ -2623,10 +2624,10 @@ priv fn Cx.call_memo(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop 
         }
     }
     let at = cx.memo_keys.len()
-    let imp0 = cx.impure
+    let deeds = cx.deeds
     let r = cx.evalf(op.body, f)?
     cx.sp = old
-    if plain && cx.v.in_scratch == 0 && cx.impure == imp0 {
+    if plain && cx.v.in_scratch == 0 && cx.deeds == deeds {
         cx.memo_keys.push(x.a.to_u64())
         for i in 0..n { cx.memo_keys.push(cx.st[f + i]) }
         cx.memo.push((h, at.to_u32(), r))
@@ -2691,11 +2692,11 @@ pub fn Cx.apply_op2(mut cx: Cx, f: u64, a0: u64, a1: u64) -> u64 fails { Stop } 
         cx.born[at] = cx.tick
         cx.born[at + 1] = cx.tick
         cx.tick += 1
-        let imp0 = cx.impure
+        let deeds = cx.deeds
         let r = cx.evalf_r(op.body, at)
         cx.sp = old
         if r == UNDEF { fail cx.v.take_err() }
-        if r & 7 < T_LAZY && cx.impure == imp0 {
+        if r & 7 < T_LAZY && cx.deeds == deeds {
             cx.v.fold_cache[h] = Memo4 { tag, k0: a0, k1: a1, k2: 0, k3: 0, val: r }
         }
         return r
@@ -3544,6 +3545,7 @@ priv fn Cx.var_value_r(mut cx: Cx, v: u64, next: bool) -> u64 {
             let vname = if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }
             return cx.v.set_err(75, "In evaluation, the variable $vname${if cx.init { "" } else { "'" }} is undefined")
         }
+        if !cx.init { cx.ahead = true }
         if x & 7 == T_LAZY && lazy_kind(x) < 2 {
             // An unchanged variable that lives in one slot.
             if cx.shapes[lazy_id(x)].leaf { return cx.shape_value_r(lazy_id(x).to_u32(), false) }

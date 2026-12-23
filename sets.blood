@@ -510,38 +510,47 @@ pub fn Cx.same_set(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
 
 /// What formula `n` comes to when that shows without looking at the state: 0 false, 1 true, 2 open.
 pub fn Cx.quick(mut cx: Cx, n: u32, fp: u64) -> u8 {
+    let q = cx.glance(n, fp)
+    if q == 3 { 2 } else { q }
+}
+
+/// `quick`, with 3 when evaluating the formula fails.
+priv fn Cx.glance(mut cx: Cx, n: u32, fp: u64) -> u8 {
     let x = cx.ir[n.to_u64()]
     match x.op {
         .And | .Or => {
             let stop: u8 = if x.op == .And { 0 } else { 1 }
             let r: u8 = 1 - stop
             for i in 0..x.b.to_u64() {
-                let q = cx.quick(cx.xs[x.a.to_u64() + i], fp)
+                let q = cx.glance(cx.xs[x.a.to_u64() + i], fp)
                 if q == stop { return q }
-                if q == 2 { r = 2 }
+                if q == 3 && r != 2 { return 3 }
+                if q > 1 { r = 2 }
             }
             r
         }
         .Not => {
-            let q = cx.quick(x.a, fp)
-            if q == 2 { 2 } else { 1 - q }
+            let q = cx.glance(x.a, fp)
+            if q > 1 { q } else { 1 - q }
         }
         .Imp => {
-            let a = cx.quick(x.a, fp)
+            let a = cx.glance(x.a, fp)
             if a == 0 { return 1 }
-            let b = cx.quick(x.b, fp)
+            if a == 3 { return 3 }
+            let b = cx.glance(x.b, fp)
             if b == 1 || a == 1 { b } else { 2 }
         }
         .If => {
-            let c = cx.quick(x.a, fp)
-            if c == 1 { return cx.quick(x.b, fp) }
-            if c == 0 { return cx.quick(x.c, fp) }
-            let a = cx.quick(x.b, fp)
-            if a == cx.quick(x.c, fp) { a } else { 2 }
+            let c = cx.glance(x.a, fp)
+            if c == 1 { return cx.glance(x.b, fp) }
+            if c == 0 { return cx.glance(x.c, fp) }
+            if c == 3 { return 3 }
+            let a = cx.glance(x.b, fp)
+            if a == cx.glance(x.c, fp) { a } else { 2 }
         }
         .Let => {
             cx.bind_lets(x, fp)
-            cx.quick(x.c, fp)
+            cx.glance(x.c, fp)
         }
         .Loc => {
             let v = cx.st[fp + x.a.to_u64()]
@@ -557,7 +566,7 @@ pub fn Cx.quick(mut cx: Cx, n: u32, fp: u64) -> u8 {
             let r: u8 = 2
             let f = try cx.enter(x, op, fp)
             match move f {
-                .Ok(g) => { r = cx.quick(op.body, g) }
+                .Ok(g) => { r = cx.glance(op.body, g) }
                 .Err(_) => {}
             }
             cx.sp = old
@@ -587,7 +596,7 @@ priv fn Cx.quick_leaf(mut cx: Cx, n: u32, fp: u64) -> u8 {
         .Err(_) => {
             cx.sp = sp
             cx.v.tmp.truncate(tmp)
-            2
+            if bad { 2 } else { 3 }
         }
     }
 }

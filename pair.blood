@@ -534,21 +534,22 @@ pub struct Entry {
     key: u64
     val: u64
     epoch: u64
+    turn: u64
 }
 
-pub fn no_entries() -> Vec<Entry> { Vec.filled(256, Entry { slot: 0, born: 0, key: 0, val: 0, epoch: 0 }) }
+pub fn no_entries() -> Vec<Entry> { Vec.filled(256, Entry { slot: 0, born: 0, key: 0, val: 0, epoch: 0, turn: 0 }) }
 
 /// Entry `key` of the function that `n` defines in slot `i`, kept for the next time.
 priv fn Cx.entry(mut cx: Cx, i: u64, n: u32, fp: u64, key0: u64) -> u64 fails { Stop } {
     let key = cx.canon(key0)?
     let at = mix(mix(i, key), cx.born[i]) & 255
     let e = cx.entries[at]
-    if !cx.blind && e.slot == i && e.key == key && e.born == cx.born[i] && e.epoch == cx.epoch { return e.val }
+    if !cx.blind && e.slot == i && e.key == key && e.born == cx.born[i] && e.epoch == cx.epoch && e.turn == cx.turn { return e.val }
     let a = cx.aside()
     let r = cx.part(n, fp, key)?
     if cx.peeked { cx.sighted()? }
     cx.pin(a, cx.born[i])
-    cx.entries[at] = Entry { slot: i, born: cx.born[i], key, val: r, epoch: cx.epoch }
+    cx.entries[at] = Entry { slot: i, born: cx.born[i], key, val: r, epoch: cx.epoch, turn: cx.turn }
     r
 }
 

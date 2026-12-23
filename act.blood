@@ -588,12 +588,15 @@ priv fn Cx.midway(mut cx: Cx, a: u32, fp: u64) -> Vec<u64> fails { Stop } {
     let nxt = std.mem.replace(mut cx.nxt, Vec.filled(nv, UNDEF))
     let (left, sink, init, primed, given, within) = (cx.left, cx.sink, cx.init, cx.primed, cx.given, cx.within)
     let plain = cx.bound()
+    let kept = cx.trail.len()
+    cx.look_away()
     cx.left = nv
     cx.sink = SINK_INIT
     cx.init = false
     cx.primed = false
     cx.given = false
     let r = try cx.act(a, fp, NONE)
+    cx.take_back(kept)
     let found = std.mem.replace(mut cx.inits, move inits)
     cx.nxt = move nxt
     cx.left = left
@@ -640,7 +643,7 @@ priv fn Cx.step_out(mut cx: Cx, move old: Mid) -> Mid {
 /// `a \cdot b`: from each state that `a` leads to, everything that `b` leads to. What follows is about the
 /// state it all started from again.
 priv fn Cx.act_cdot(mut cx: Cx, a: u32, b: u32, fp: u64, k: u32) -> bool fails { Stop } {
-    cx.impure = true
+    cx.deed()
     let nv = cx.vars.len()
     let mids = cx.midway(a, fp)?
     let len = cx.conts.len()
@@ -671,7 +674,7 @@ priv fn Cx.back_in(mut cx: Cx, m: u64, k: u32, settled: bool) -> bool fails { St
 
 /// Whether the step to the given next state is `a \cdot b`.
 pub fn Cx.composed(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
-    cx.impure = true
+    cx.deed()
     let nv = cx.vars.len()
     let mids = cx.midway(a, fp)?
     if nv == 0 { return false }
@@ -878,24 +881,34 @@ priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
     }
     cx.nxt[v] = y
     cx.left -= 1
-    if !cx.init {
-        let r = cx.run_cont(k)?
-        cx.left += 1
-        cx.nxt[v] = UNDEF
-        return r
-    }
     let kept = cx.trail.len()
-    cx.moved_on()
+    if cx.init { cx.moved_on() }
     let r = cx.run_cont(k)?
     cx.left += 1
     cx.nxt[v] = UNDEF
-    cx.moved_on()
+    if cx.init { cx.moved_on() }
+    if cx.init || cx.ahead { cx.take_back(kept) }
+    r
+}
+
+/// Drops what was worked out from next values that no longer hold; slots get back the definitions that
+/// were evaluated since `kept`.
+priv fn Cx.take_back(mut cx: Cx, kept: u64) {
+    cx.look_away()
     while cx.trail.len() > kept {
         let (slot, definition) = cx.trail[cx.trail.len() - 1]
         cx.st[slot] = definition
         cx.trail.truncate(cx.trail.len() - 1)
     }
-    r
+    cx.ahead = kept > 0
+}
+
+/// Results of calls and entries of functions are not used again.
+@overflow(wrap)
+priv fn Cx.look_away(mut cx: Cx) {
+    cx.v.rec_max_link = 0
+    cx.v.rec_gen += 1
+    cx.turn += 1
 }
 
 /// Drops what was worked out under other values of the variables in Init.
@@ -1091,6 +1104,8 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
         cx.moved_on()
     }
     let plain = cx.bound()
+    let kept = cx.trail.len()
+    if cx.ahead { cx.look_away() }
     let total = cx.vars.len() + cx.vvars_n
     if cx.nxt.len() < total { cx.nxt = Vec.filled(total, UNDEF) }
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
@@ -1100,6 +1115,7 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.primed = false
     cx.init = false
     let r = try cx.act(a, fp, NONE)
+    if cx.ahead { cx.take_back(kept) }
     cx.nxt = move nxt
     cx.left = left
     cx.sink = sink
@@ -1322,6 +1338,10 @@ priv fn Cx.shape(mut cx: Cx, at: u32, x: u64, path: u64, fams: Vec<u32>, mut fam
 pub fn Cx.make_shapes(mut cx: Cx) {
     let n = cx.vars.len()
     cx.shapes = []
+    // Candidates are known by shapes, whose numbers change.
+    cx.cands = []
+    cx.cand_at = Map.new()
+    cx.v.cand1_cache = []
     cx.fam = []
     cx.dicts = []
     cx.var_shape = []

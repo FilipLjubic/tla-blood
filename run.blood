@@ -1875,7 +1875,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         .Err(e) => {
             if e.rc == RESHAPE || cx.out.len() == 0 { fail e }
             // The successors before the error count first.
-            cx.impure = true
+            cx.deed()
             let some = cx.keep_leaf(r.roots[i], false)
             cx.masks(mut r, true)
             let a = cx.compile(mut r, some, true, false, i)?

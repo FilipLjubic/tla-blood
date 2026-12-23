@@ -1817,6 +1817,7 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
             return cx.local(e)
         }
         if k == S_SUB {
+            if cx.given_up() { return cx.konst(TRUE) }
             let saved_en = std.mem.replace(mut cx.en_ctxs, [])
             let r = try cx.lower_at(sc.a, sc.b, sc.d)
             cx.en_ctxs = move saved_en
@@ -1919,13 +1920,21 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
     cx.native_node(t.0, nodes)
 }
 
+/// Whether the specification can write files, so that reading one twice can give two values.
+priv fn Cx.saves_files(mut cx: Cx) -> bool {
+    if cx.saves { return true }
+    let (a, b) = (cx.v.names.id("JsonSerialize"), cx.v.names.id("ndJsonSerialize"))
+    for n in cx.ast.nodes { if (n.k == .Call || n.k == .Name) && (n.a == a || n.a == b) { cx.saves = true } }
+    cx.saves
+}
+
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
     let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault || f == .TLCGetAndSet || f == .JsonSerialize || f == .NdJsonSerialize
     if f == .TLCSet {
         let k = cx.ir[nodes[0].to_u64()]
         if k.op != .Const || cx.consts[k.a.to_u64()] & 7 == T_STR { cx.can_halt = true }
     }
-    let rand = f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
+    let rand = (f == .JsonDeserialize || f == .NdJsonDeserialize) && cx.saves_files() || f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
     let risky = f == .Head || f == .Tail || f == .SubSeq || f == .Assert || f == .AssertError || f == .TLCGet || f == .BagPlus || f == .BagMinus || f == .BagUnion || f == .BagSubEq || f == .SubBag || f == .JsonDeserialize || f == .NdJsonDeserialize
     if f == .Nat { return cx.konst(cx.v.mk(O_NAT, cx.v.tmp.len())) }
     if f == .Int { return cx.konst(cx.v.mk(O_INT, cx.v.tmp.len())) }
@@ -2023,6 +2032,7 @@ priv fn Cx.apply_syntax(mut cx: Cx, f: u32, ctx: u32, s: u32, args: Vec<Arg>, n:
     cx.cur = ctx
     let r: u32 = 0
     if x.k == .Name { r = cx.apply_name(x.a, args, s, n)? } else if x.k == .Bang { r = cx.lower_bang(f, args, s)? } else if x.k == .Lambda {
+        if args.len().to_u32() != x.b { return stop(150, "The operator at ${cx.at(f)} takes ${x.b} arguments, not ${args.len()} (${cx.at(n)})")? }
         let inner = s
         let lets: Vec<(u32, u32)> = []
         for i in 0..x.b { inner = cx.bind_arg(inner, cx.ast.extra[(x.a + i).to_u64()], 0, args[i.to_u64()], mut lets)? }
@@ -2093,7 +2103,9 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
         let t = cx.natives[op.native.to_u64()]
         let nodes: Vec<u32> = []
         for i in 0..op.nparams { nodes.push(cx.node(.Loc, i, 0, 0, 0, 0, i + 1)) }
-        cx.ops[o.to_u64()].body = cx.native_node(t.0, nodes)
+        let body = cx.native_node(t.0, nodes)
+        cx.ops[o.to_u64()].body = body
+        cx.like_body(o, body)
         cx.ops[o.to_u64()].state = 2
         cx.restore(saved)
         return
@@ -2176,6 +2188,12 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
     if cx.prime_arg { cx.prime_args.insert(o, true) }
     cx.prime_arg = prime_arg
     cx.restore(saved)
+}
+
+/// Operator `o` is about what its body is about.
+priv fn Cx.like_body(mut cx: Cx, o: u32, body: u32) {
+    cx.ops[o.to_u64()].lvl = cx.ir[body.to_u64()].lvl
+    cx.ops[o.to_u64()].fl = cx.ir[body.to_u64()].fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD)
 }
 
 /// Whether evaluating the node loops over something.
@@ -2312,12 +2330,20 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     r
 }
 
+/// Whether an operator is being unrolled and that has gone on for so long that it is called instead.
+priv fn Cx.given_up(mut cx: Cx) -> bool {
+    if cx.unrolling == NONE { return false }
+    if cx.expanding > cx.unrolling + 200 || cx.ir.len() > cx.unrolled + 50_000 { cx.endless = true }
+    cx.endless
+}
+
 /// Unrolls a call of a recursive operator about the next state; NONE when constants do not end that.
 priv fn Cx.unroll(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     if cx.unrolling != NONE { return cx.expand(o, args)? }
     let saved = cx.save()
     let (base, going, back, expanding) = (cx.kids.len(), cx.ready_stack.len(), cx.ready_back, cx.expanding)
     cx.unrolling = expanding
+    cx.unrolled = cx.ir.len()
     let r = try cx.expand(o, args)
     cx.unrolling = NONE
     if !cx.endless { return r? }
@@ -2374,8 +2400,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
         let low = cx.low[body.to_u64()]
         cx.ops[o.to_u64()].body = body
         cx.ops[o.to_u64()].nslots = cx.nslots
-        cx.ops[o.to_u64()].lvl = cx.ir[body.to_u64()].lvl
-        cx.ops[o.to_u64()].fl = cx.ir[body.to_u64()].fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD)
+        cx.like_body(o, body)
         cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
         cx.restore(saved)
     } else if x.k == .Name {
@@ -2418,6 +2443,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
                     for i in 0..two { nodes.push(cx.node(.Loc, i, 0, 0, 0, 0, i + 1)) }
                     let body = cx.symbol(text, nodes, a.node)?
                     cx.ops[o.to_u64()].body = body
+                    cx.like_body(o, body)
                     cx.restore(saved)
                 }
             }
@@ -2460,10 +2486,9 @@ priv fn Cx.is_closed(cx: Cx, n: u32) -> bool {
 /// Replaces a call by the operator's body, so that primes inside see the arguments.
 priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     let op = cx.ops[o.to_u64()]
-    if cx.unrolling != NONE && (cx.endless || cx.expanding > cx.unrolling + 200) {
-        cx.endless = true
-        return cx.konst(vbool(true))
-    }
+    if cx.given_up() { return cx.konst(TRUE) }
+    // Only a circular definition in the configuration goes on like this.
+    if cx.expanding > 200 && op.fl & FL_REC != 0 && !(op.def != NONE && cx.ast.defs[op.def.to_u64()].recursive) { return stop(255, "Recursive action definitions are not supported")? }
     cx.expanding += 1
     let s = op.scope
     let lets: Vec<(u32, u32)> = []
@@ -2489,7 +2514,12 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
 priv fn Cx.tell_call(mut cx: Cx, op: OpDef, args: Vec<Arg>, r: u32) {
     if cx.telling && op.lam == NONE && !cx.calls.contains(r) {
         let vals: Vec<u32> = []
-        for a in args {
+        for i in 0..args.len() {
+            let a = args[i]
+            if op.def != NONE && i < cx.ast.defs[op.def.to_u64()].params.len() && cx.ast.defs[op.def.to_u64()].params[i].arity > 0 {
+                vals.push(NONE)
+                continue
+            }
             let v = try cx.lower_at(a.node, a.ctx, a.scope)
             vals.push(match move v {
                 .Ok(n) => n

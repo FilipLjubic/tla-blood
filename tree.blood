@@ -260,6 +260,8 @@ pub fn Cx.fresh_eval(mut cx: Cx) {
     cx.v.tmp.clear()
     cx.primed = false
     cx.impure = false
+    cx.ahead = false
+    cx.trail.clear()
     cx.nested = 0
     cx.pins.clear()
     cx.picks.clear()
