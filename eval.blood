@@ -2134,7 +2134,7 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     let link = cx.frame_up(cx.xs[at], fp)
     let n = x.c.to_u64()
     let flags: u8 = (if cx.init { 1u8 } else { 0u8 }) | (if cx.primed { 2u8 } else { 0u8 }) | (if cx.given { 4u8 } else { 0u8 })
-    if cx.v.rec_epoch != cx.epoch || cx.v.rec_flags != flags {
+    if cx.v.rec_flags != flags || (cx.nested == 0 && cx.v.rec_epoch != cx.epoch) {
         cx.v.rec_epoch = cx.epoch
         cx.v.rec_flags = flags
         cx.v.rec_gen += 1
@@ -2143,6 +2143,10 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
             cx.v.rec_gen = 1
             for i in 0..cx.v.rec_cache.len() { cx.v.rec_cache[i].gen = 0 }
         }
+    }
+    if cx.v.rec_reads_gen != cx.v.rec_gen {
+        cx.v.rec_reads.clear()
+        cx.v.rec_reads_gen = cx.v.rec_gen
     }
     let old = cx.sp
     let f = cx.frame(op.nslots, link)
@@ -2159,21 +2163,60 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     }
     if ok && cx.v.in_scratch == 0 {
         if cx.v.rec_cache.len() == 0 {
-            cx.v.rec_cache = Vec.filled(4096, RecMemo { op: 0, gen: 0, link_fp: 0, a0: 0, a1: 0, val: 0 })
+            cx.v.rec_cache = Vec.filled(4096, RecMemo { op: 0, gen: 0, link_fp: 0, a0: 0, a1: 0, val: 0, r_from: 0xffff_ffff, r_len: 0 })
         }
         let gen = cx.v.rec_gen
         let h = mix(mix(mix(mix(x.a.to_u64(), link), a0), a1), 997) & 4095
         let e = cx.v.rec_cache[h]
-        if e.gen == gen && e.op == x.a && e.link_fp == link && e.a0 == a0 && e.a1 == a1 {
+        let nested = cx.nested > 0
+        if e.gen == gen && e.op == x.a && e.link_fp == link && e.a0 == a0 && e.a1 == a1 && (!nested || e.r_from != 0xffff_ffff) {
+            if nested {
+                let rf = e.r_from.to_u64()
+                let rl = e.r_len.to_u64()
+                for j in 0..rl {
+                    let (rat, rm) = cx.v.rec_reads[rf + j]
+                    cx.touch_bits(rat.to_u64(), rm)
+                }
+            }
             cx.sp = old
             return e.val
         }
         let imp0 = cx.impure
-        let r = cx.eval_r(op.body, f)
+        let r: u64 = 0
+        let saved_epoch = cx.epoch
+        let log_from = cx.log.len()
+        if nested {
+            cx.epochs += 1
+            cx.epoch = cx.epochs
+            r = cx.eval_r(op.body, f)
+            cx.epoch = saved_epoch
+        } else {
+            r = cx.eval_r(op.body, f)
+        }
+        let log_to = cx.log.len()
         cx.sp = old
         if r != UNDEF && r & 7 < T_LAZY && !cx.blind && cx.impure == imp0 && cx.v.rec_gen == gen {
+            let r_from: u32 = 0xffff_ffff
+            let r_len: u32 = 0
+            if nested {
+                let rf = cx.v.rec_reads.len()
+                for j in log_from..log_to {
+                    let (rat, rm) = cx.log[j]
+                    let merged = false
+                    for k in rf..cx.v.rec_reads.len() {
+                        if cx.v.rec_reads[k].0 == rat {
+                            cx.v.rec_reads[k] = (rat, cx.v.rec_reads[k].1 | rm)
+                            merged = true
+                            break
+                        }
+                    }
+                    if !merged { cx.v.rec_reads.push((rat, rm)) }
+                }
+                r_from = rf.to_u32()
+                r_len = (cx.v.rec_reads.len() - rf).to_u32()
+            }
             if link > cx.v.rec_max_link { cx.v.rec_max_link = link }
-            cx.v.rec_cache[h] = RecMemo { op: x.a, gen, link_fp: link, a0, a1, val: r }
+            cx.v.rec_cache[h] = RecMemo { op: x.a, gen, link_fp: link, a0, a1, val: r, r_from, r_len }
         }
         if cx.v.rec_max_link != 0 && old < cx.v.rec_max_link {
             cx.v.rec_max_link = 0
@@ -2201,7 +2244,7 @@ priv fn Cx.call_r(mut cx: Cx, x: Ir, fp: u64) -> u64 {
     let op = cx.ops[x.a.to_u64()]
     if op.memo && !cx.piecemeal(x, fp) { return cx.call_memo_r(x, op, fp) }
     let at = x.b.to_u64()
-    if op.fl & FL_REC != 0 && !cx.blind && cx.nested == 0 && op.nparams >= 1 && op.nparams <= 2 && op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && cx.xs[at] != 0 && cx.is_dom_checked_rec(op) {
+    if op.fl & FL_REC != 0 && !cx.blind && op.nparams >= 1 && op.nparams <= 2 && op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && cx.xs[at] != 0 && cx.is_dom_checked_rec(op) {
         return cx.call_rec_r(x, op, fp)
     }
     let old = cx.sp

@@ -76,6 +76,8 @@ pub struct RecMemo {
     pub a0: u64
     pub a1: u64
     pub val: u64
+    pub r_from: u32
+    pub r_len: u32
 }
 
 pub struct Vals {
@@ -100,6 +102,8 @@ pub struct Vals {
     pub cm_cache: Vec<Memo4>
     pub fold_cache: Vec<Memo4>
     pub rec_cache: Vec<RecMemo>
+    pub rec_reads: Vec<(u32, u32)>
+    pub rec_reads_gen: u32
     pub rec_gen: u32
     pub rec_epoch: u64
     pub rec_flags: u8
@@ -133,7 +137,7 @@ pub fn Vals.new() -> Vals {
         names: Names.new(), tmp: Vec.with_capacity(1024), aux: [], empty_set: 0, empty_seq: 0, booleans: 0,
         err_rc: 0, err_msg: "",
         nm_meta: [], nm_from: [], nm_len: [], nm_free: [], nm_cache: [],
-        cm_cache: [], fold_cache: [], rec_cache: [], rec_gen: 1, rec_epoch: 0, rec_flags: 0, rec_max_link: 0, in_scratch: 0
+        cm_cache: [], fold_cache: [], rec_cache: [], rec_reads: [], rec_reads_gen: 1, rec_gen: 1, rec_epoch: 0, rec_flags: 0, rec_max_link: 0, in_scratch: 0
     }
     v.empty_set = v.mk(O_SET, 0)
     v.empty_seq = v.mk(O_SEQ, 0)
