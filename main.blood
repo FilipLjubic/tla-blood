@@ -133,6 +133,31 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     }
 }
 
+priv fn Cx.report(mut cx: Cx, a: Args) -> Report needs { std.sys.Fs } {
+    let rep = Report.new()
+    match move read_file(a.cfg) {
+        .Some(text) => {
+            let r = try cx.check(a, text)
+            match move r {
+                .Ok(x) => { rep = move x }
+                .Err(e) => {
+                    rep.rc = e.rc
+                    rep.depth = cx.reached
+                    rep.msg = e.msg.clone()
+                    rep.status = if e.rc == 10 { "assumption" } else if e.rc == 14 { "assertion" } else if e.rc == 77 { "tautology" } else if e.rc == 150 { "parse_error" } else if e.rc == 151 { "config_error" } else { "runtime_error" }
+                }
+            }
+        }
+        .None => {
+            let there = read_file(a.spec) is .Some(_)
+            rep.rc = if there { 151 } else { 150 }
+            rep.status = if there { "config_error" } else { "parse_error" }
+            rep.msg = "Cannot read ${if there { a.cfg } else { a.spec }}"
+        }
+    }
+    rep
+}
+
 /// The stack that this program was given; `build.sh` asks for a big one.
 extern service Stack {
     fn thread() -> u64 = "pthread_self";
@@ -154,32 +179,29 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
         std.os.exit(1)
     }
     if a.workers != "1" && !a.json { std.sys.Stdio.eprintln("Note: the search runs on one core.") }
-    let cx = Cx.new()
+    let deepest: u32 = 512
     provide { Stack } {
         let fit = Stack.size(Stack.thread()) / 32768
-        if fit > 512 { cx.deepest = fit.to_u32() }
+        if fit > 512 { deepest = fit.to_u32() }
     }
-    cx.env = std.sys.Env.vars()
-    cx.telling = !a.json
+    let cx = Cx.new()
     let rep = Report.new()
-    match move read_file(a.cfg) {
-        .Some(text) => {
-            let r = try cx.check(a, text)
-            match move r {
-                .Ok(x) => { rep = move x }
-                .Err(e) => {
-                    rep.rc = e.rc
-                    rep.depth = cx.reached
-                    rep.msg = e.msg.clone()
-                    rep.status = if e.rc == 10 { "assumption" } else if e.rc == 14 { "assertion" } else if e.rc == 77 { "tautology" } else if e.rc == 150 { "parse_error" } else if e.rc == 151 { "config_error" } else { "runtime_error" }
-                }
-            }
-        }
-        .None => {
-            let there = read_file(a.spec) is .Some(_)
-            rep.rc = if there { 151 } else { 150 }
-            rep.status = if there { "config_error" } else { "parse_error" }
-            rep.msg = "Cannot read ${if there { a.cfg } else { a.spec }}"
+    loop {
+        cx.deepest = deepest
+        cx.env = std.sys.Env.vars()
+        cx.telling = !a.json
+        rep = cx.report(a)
+        if cx.wanted == "" { break }
+        let again = Cx.new()
+        for f in cx.files { again.files.push(f.clone()) }
+        again.files.push((cx.wanted.clone(), read_file(cx.wanted)))
+        cx = move again
+    }
+    for w in cx.writes {
+        if !write_file(w.0, w.1) && rep.rc == 0 {
+            rep.rc = 75
+            rep.status = "runtime_error"
+            rep.msg = "Cannot write ${w.0}"
         }
     }
     let out: str = if a.json { cx.report_json(rep) } else { cx.report_text(rep) }

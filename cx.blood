@@ -322,6 +322,11 @@ pub struct Cx {
     pub reached: u64
     pub tale: str
     pub env: Vec<(str, str)>
+    /// The files read for the specification (`None`: not there), and what it wrote, which `main` puts on the disk.
+    pub files: Vec<(str, Option<std.bytes.Bytes>)>
+    pub writes: Vec<(str, str)>
+    /// A file that was asked for and is not in `files`: `main` reads it and starts again.
+    pub wanted: str
 }
 
 pub const TOO_DEEP: str = "Stack overflow while evaluating the specification (recursion too deep)."
@@ -346,7 +351,7 @@ pub fn Cx.new() -> Cx {
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, calls: Map.new(), called: [], titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, epochs: 0, let_node: Map.new(), forking: Map.new(), several: [], forked: [], w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
-        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", telling: false, muted: false, reached: 0, tale: "", env: []
+        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", telling: false, muted: false, reached: 0, tale: "", env: [], files: [], writes: [], wanted: ""
     }
 }
 
@@ -354,6 +359,15 @@ pub fn read_file(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
     let text = std.bytes.Bytes.new()
     try { std.sys.Fs.read_into(path, mut text)? } catch { std.sys.IoError { .. } => { return .None } }
     .Some(move text)
+}
+
+pub fn write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let slash = std.text.rfind(path, "/") ?? 0
+    if slash > 0 {
+        try { std.sys.Fs.make_dir_all(path[0..slash])? } catch { std.sys.IoError { .. } => { return false } }
+    }
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => { return false } }
+    true
 }
 
 priv fn Cx.add_module(mut cx: Cx, src: [u8], file: str, own: bool) -> u32 fails { Stop } {

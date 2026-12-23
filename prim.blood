@@ -486,8 +486,53 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             vstr(cx.v.names.id(cx.to_json(v, 1)?))
         }
         .ToJsonObject => {
-            let v = cx.evalc(cx.xs[at], fp)?
-            vstr(cx.v.names.id(cx.to_json(v, 2)?))
+            let arg = cx.xs[at]
+            let is_tup = cx.ir[arg.to_u64()].op != .Fcn
+            let v = cx.evalc(arg, fp)?
+            vstr(cx.v.names.id(cx.to_json(v, if is_tup { 2 } else { 3 })?))
+        }
+        .JsonSerialize | .NdJsonSerialize => {
+            let lines = f == .NdJsonSerialize
+            let name = if lines { "ndJsonSerialize" } else { "JsonSerialize" }
+            let path = cx.path_arg(cx.xs[at], fp, name)?
+            let val = cx.evalc(cx.xs[at + 1], fp)?
+            let k = cx.v.kind(val)
+            if k != O_SEQ && (lines || k != O_REC) { return err("The second argument of $name should be a sequence${if lines { "" } else { " or record" }}, but instead it is:\n${cx.v.show(val)}")? }
+            let out: str = ""
+            if lines {
+                let o = cx.v.obj(val)
+                for i in 0..o.n.to_u64() {
+                    out.push(cx.to_json(cx.v.data[o.at + i], 0)?)
+                    out.push("\n")
+                }
+            } else { out = cx.to_json(val, 0)? }
+            cx.impure = true
+            for i in 0..cx.writes.len() {
+                if cx.writes[i].0 == path {
+                    cx.writes[i].1 = out
+                    return TRUE
+                }
+            }
+            cx.writes.push((path, out))
+            TRUE
+        }
+        .JsonDeserialize | .NdJsonDeserialize => {
+            let lines = f == .NdJsonDeserialize
+            let name = if lines { "ndJsonDeserialize" } else { "JsonDeserialize" }
+            let path = cx.path_arg(cx.xs[at], fp, name)?
+            let .Some(raw) = cx.contents(path)? else { return err("$name failed on $path: FileNotFound")? }
+            if !lines { return cx.json_parse(raw)? }
+            let vals: Vec<u64> = []
+            let i: u64 = 0
+            while i < raw.len() {
+                let lo = i
+                while i < raw.len() && raw[i] != '\n' { i += 1 }
+                if j_skip(raw[lo..i], 0) < i - lo { vals.push(cx.json_parse(raw[lo..i])?) }
+                i += 1
+            }
+            let base = cx.v.tmp.len()
+            for v in vals { cx.v.tmp.push(v) }
+            cx.v.mk(O_SEQ, base)
         }
         .ToTrace => {
             let ce = cx.evalc(cx.xs[at], fp)?
@@ -1095,17 +1140,32 @@ priv fn Cx.is_seq_fcn(cx: Cx, v: u64) -> bool {
     true
 }
 
+priv fn Cx.path_arg(mut cx: Cx, x: u32, fp: u64, name: str) -> str fails { Stop } {
+    let v = cx.evalf(x, fp)?
+    if v & 7 != T_STR { return err("The first argument of $name should be a string, but instead it is:\n${cx.v.show(v)}")? }
+    cx.v.str_text(v).to_owned()
+}
+
+/// What a file holds, `None` when there is no such file.
+priv fn Cx.contents(mut cx: Cx, path: str) -> Option<Vec<u8>> fails { Stop } {
+    for w in cx.writes { if w.0 == path { return .Some(std.bytes.of_str(w.1)) } }
+    for f in cx.files { if f.0 == path { return if f.1 is .Some(text) { .Some(text.view_of().to_vec()) } else { .None } } }
+    cx.wanted = path.clone()
+    err("$path was not read yet")?
+}
+
 /// Converts a value to compact JSON; mode: 0 = ToJson, 1 = ToJsonArray, 2 = ToJsonObject.
 priv fn Cx.to_json(mut cx: Cx, root: u64, mode: u8) -> str fails { Stop } {
     let rt = root & 7
     let scalar = rt < T_OBJ
     if mode == 1 && scalar { return err("Cannot convert value: unsupported value type for ToJsonArray: ${cx.v.show(root)}")? }
-    if mode == 2 && !is_fcn_kind(cx.v.kind(root)) { return err("Cannot convert value: unsupported value type for ToJsonObject: ${cx.v.show(root)}")? }
+    if (mode == 2 || mode == 3) && !is_fcn_kind(cx.v.kind(root)) { return err("Cannot convert value: unsupported value type for ToJsonObject: ${cx.v.show(root)}")? }
     let out: str = ""
     // Job kind: 0 = value, 1 = literal close/comma, 2 = key, 3 = index key "k":
     let jk: Vec<u8> = []
     let jv: Vec<u64> = []
     let root_obj_seq = mode == 2 && cx.v.kind(root) == O_SEQ
+    if mode == 3 && cx.v.kind(root) == O_SEQ && cx.v.obj(root).n == 0 { return "{}" }
     if root_obj_seq {
         let o = cx.v.obj(root)
         let n = o.n.to_u64()
@@ -1185,4 +1245,241 @@ priv fn Cx.to_json(mut cx: Cx, root: u64, mode: u8) -> str fails { Stop } {
         }
     }
     out
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) } else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u32()) } else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u32()) } else { .None }
+}
+
+priv fn push_utf8(cp: u32, mut out: Vec<u8>) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xc0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xe0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn j_skip(text: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < text.len() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r') { i += 1 }
+    i
+}
+
+priv fn j_hex4(text: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > text.len() { return .None }
+    let a = hex_val(text[pos])?
+    let b = hex_val(text[pos + 1])?
+    let c = hex_val(text[pos + 2])?
+    let d = hex_val(text[pos + 3])?
+    .Some((a << 12) | (b << 8) | (c << 4) | d)
+}
+
+priv fn j_str(text: [u8], pos: u64, mut buf: Vec<u8>) -> u64 fails { Stop } {
+    if pos >= text.len() || text[pos] != '"' { return err("Cannot parse JSON: expected '\"' at offset $pos")? }
+    let i = pos + 1
+    buf.clear()
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if c == '"' { return i }
+        if c != '\\' {
+            buf.push(c)
+            continue
+        }
+        if i >= text.len() { break }
+        let e = text[i]
+        i += 1
+        if e == '"' { buf.push('"') } else if e == '\\' { buf.push('\\') } else if e == '/' { buf.push('/') } else if e == 'b' { buf.push(8) } else if e == 'f' { buf.push(12) } else if e == 'n' { buf.push('\n') } else if e == 'r' { buf.push('\r') } else if e == 't' { buf.push('\t') } else if e == 'u' {
+            let .Some(cp) = j_hex4(text, i) else { return err("Cannot parse JSON: bad \\u escape at offset $i")? }
+            i += 4
+            if cp >= 0xD800 && cp < 0xDC00 && i + 6 <= text.len() && text[i] == '\\' && text[i + 1] == 'u' {
+                let .Some(low) = j_hex4(text, i + 2) else { return err("Cannot parse JSON: bad surrogate pair at offset $i")? }
+                if low < 0xDC00 || low >= 0xE000 { return err("Cannot parse JSON: bad surrogate pair at offset $i")? }
+                i += 6
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+            }
+            if cp >= 0xD800 && cp < 0xE000 { cp = 0xFFFD }
+            push_utf8(cp, mut buf)
+        } else { return err("Cannot parse JSON: bad escape at offset $i")? }
+    }
+    err("Cannot parse JSON: unterminated string at offset $pos")?
+}
+
+priv fn j_num(text: [u8], pos: u64) -> (u64, u64) fails { Stop } {
+    let i = pos
+    while i < text.len() {
+        let c = text[i]
+        let ok = (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'
+        if !ok { break }
+        i += 1
+    }
+    if i == pos || text[pos] == '+' { return err("Cannot parse JSON: expected a value at offset $pos")? }
+    let has_frac = false
+    for j in pos..i {
+        if text[j] == '.' || text[j] == 'e' || text[j] == 'E' { has_frac = true }
+    }
+    if has_frac { return err("Cannot convert value: expected a 32-bit integer JSON number, but found ${std.text.from_utf8_lossy(text[pos..i])}")? }
+    let k = pos
+    let neg = false
+    if text[k] == '-' {
+        neg = true
+        k += 1
+    }
+    if k >= i { return err("Cannot parse JSON: bad number at offset $pos")? }
+    let acc: i64 = 0
+    while k < i {
+        let d = text[k]
+        if d < '0' || d > '9' { return err("Cannot parse JSON: bad number at offset $pos")? }
+        acc = acc * 10 + (d - '0').to_i64()
+        if acc > 0x8000_0000 { return err("Cannot convert value: expected a 32-bit integer JSON number")? }
+        k += 1
+    }
+    let val: i64 = if neg { -acc } else { acc }
+    if val < -2_147_483_648 || val > 2_147_483_647 { return err("Cannot convert value: expected a 32-bit integer JSON number")? }
+    (vint(val), i)
+}
+
+priv fn Cx.j_close(mut cx: Cx, is_obj: bool, fv: u64, fk: u64, mut vals: Vec<u64>, mut keys: Vec<u32>) fails { Stop } {
+    if !is_obj {
+        let base = cx.v.tmp.len()
+        for i in fv..vals.len() { cx.v.tmp.push(vals[i]) }
+        vals.truncate(fv)
+        vals.push(cx.v.mk(O_SEQ, base))
+        return
+    }
+    let dk: Vec<u32> = []
+    let dv: Vec<u64> = []
+    let n = vals.len() - fv
+    for i in 0..n {
+        let key = keys[fk + i]
+        let val = vals[fv + i]
+        let found = false
+        for j in 0..dk.len() {
+            if dk[j] == key {
+                dv[j] = val
+                found = true
+                break
+            }
+        }
+        if !found {
+            dk.push(key)
+            dv.push(val)
+        }
+    }
+    keys.truncate(fk)
+    vals.truncate(fv)
+    if dk.len() == 0 {
+        vals.push(cx.v.empty_seq)
+        return
+    }
+    let base = cx.v.tmp.len()
+    for k in dk { cx.v.tmp.push(vstr(k)) }
+    for v in dv { cx.v.tmp.push(v) }
+    vals.push(cx.v.mk_fcn_unsorted(base)?)
+}
+
+/// Parses a JSON document as Gson reads it for `tlc2.overrides.Json`.
+priv fn Cx.json_parse(mut cx: Cx, text: [u8]) -> u64 fails { Stop } {
+    let f_obj: Vec<bool> = []
+    let f_val: Vec<u64> = []
+    let f_key: Vec<u64> = []
+    let vals: Vec<u64> = []
+    let keys: Vec<u32> = []
+    let buf: Vec<u8> = []
+    let pos: u64 = 0
+    let need_val = true
+    loop {
+        if need_val {
+            pos = j_skip(text, pos)
+            if pos >= text.len() { return err("Cannot parse JSON: unexpected end")? }
+            let c = text[pos]
+            if c == '{' || c == '[' {
+                let is_obj = c == '{'
+                pos += 1
+                pos = j_skip(text, pos)
+                let closer: u8 = if is_obj { '}' } else { ']' }
+                if pos < text.len() && text[pos] == closer {
+                    pos += 1
+                    f_obj.push(is_obj)
+                    f_val.push(vals.len())
+                    f_key.push(keys.len())
+                    let top = f_obj.len() - 1
+                    let (o, fv, fk) = (f_obj[top], f_val[top], f_key[top])
+                    f_obj.truncate(top); f_val.truncate(top); f_key.truncate(top)
+                    cx.j_close(o, fv, fk, mut vals, mut keys)?
+                    need_val = false
+                } else {
+                    f_obj.push(is_obj)
+                    f_val.push(vals.len())
+                    f_key.push(keys.len())
+                    if is_obj {
+                        pos = j_str(text, pos, mut buf)?
+                        keys.push(cx.v.names.id(std.text.from_utf8_lossy(buf.view_of())))
+                        pos = j_skip(text, pos)
+                        if pos >= text.len() || text[pos] != ':' { return err("Cannot parse JSON: expected ':' at offset $pos")? }
+                        pos += 1
+                    }
+                    need_val = true
+                }
+                continue
+            }
+            if c == '"' {
+                pos = j_str(text, pos, mut buf)?
+                vals.push(vstr(cx.v.names.id(std.text.from_utf8_lossy(buf.view_of()))))
+            } else if c == 't' && pos + 4 <= text.len() && text[pos + 1] == 'r' && text[pos + 2] == 'u' && text[pos + 3] == 'e' {
+                pos += 4
+                vals.push(TRUE)
+            } else if c == 'f' && pos + 5 <= text.len() && text[pos + 1] == 'a' && text[pos + 2] == 'l' && text[pos + 3] == 's' && text[pos + 4] == 'e' {
+                pos += 5
+                vals.push(FALSE)
+            } else if c == 'n' && pos + 4 <= text.len() && text[pos + 1] == 'u' && text[pos + 2] == 'l' && text[pos + 3] == 'l' {
+                return err("Cannot convert value: unsupported JSON value null")?
+            } else {
+                let (nv, np) = j_num(text, pos)?
+                pos = np
+                vals.push(nv)
+            }
+            need_val = false
+        }
+        while f_obj.len() > 0 {
+            let top = f_obj.len() - 1
+            let is_obj = f_obj[top]
+            pos = j_skip(text, pos)
+            if pos >= text.len() { return err("Cannot parse JSON: unexpected end")? }
+            let c = text[pos]
+            pos += 1
+            if c == ',' {
+                if is_obj {
+                    pos = j_skip(text, pos)
+                    pos = j_str(text, pos, mut buf)?
+                    keys.push(cx.v.names.id(std.text.from_utf8_lossy(buf.view_of())))
+                    pos = j_skip(text, pos)
+                    if pos >= text.len() || text[pos] != ':' { return err("Cannot parse JSON: expected ':' at offset $pos")? }
+                    pos += 1
+                }
+                need_val = true
+                break
+            }
+            let closer: u8 = if is_obj { '}' } else { ']' }
+            if c != closer { return err("Cannot parse JSON: expected ',' or closing bracket at offset $pos")? }
+            let (fv, fk) = (f_val[top], f_key[top])
+            f_obj.truncate(top); f_val.truncate(top); f_key.truncate(top)
+            cx.j_close(is_obj, fv, fk, mut vals, mut keys)?
+        }
+        if !need_val {
+            pos = j_skip(text, pos)
+            if pos != text.len() { return err("Cannot parse JSON: trailing characters at offset $pos")? }
+            return vals[0]
+        }
+    }
 }

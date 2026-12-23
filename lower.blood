@@ -104,12 +104,16 @@ pub enum F {
     ToJson
     ToJsonArray
     ToJsonObject
+    JsonSerialize
+    JsonDeserialize
+    NdJsonSerialize
+    NdJsonDeserialize
 }
 
 /// (name, function, arity, parameters that are operators as bits)
 pub fn native(name: str) -> Option<(F, u32, u32)> {
     let first = name.byte(0)
-    if first >= 'a' && first <= 'z' { return .None }
+    if first >= 'a' && first <= 'z' && !name.starts_with("ndJson") { return .None }
     let r: (F, u32, u32) = match name {
         "Nat" => (.Nat, 0, 0)
         "Int" => (.Int, 0, 0)
@@ -166,6 +170,10 @@ pub fn native(name: str) -> Option<(F, u32, u32)> {
         "ToJson" => (.ToJson, 1, 0)
         "ToJsonArray" => (.ToJsonArray, 1, 0)
         "ToJsonObject" => (.ToJsonObject, 1, 0)
+        "JsonSerialize" => (.JsonSerialize, 2, 0)
+        "JsonDeserialize" => (.JsonDeserialize, 1, 0)
+        "ndJsonSerialize" => (.NdJsonSerialize, 2, 0)
+        "ndJsonDeserialize" => (.NdJsonDeserialize, 1, 0)
         "TLCGetOrDefault" => (.TLCGetOrDefault, 2, 0)
         "TLCGetAndSet" => (.TLCGetAndSet, 4, 2)
         "TLCCache" => (.TLCCache, 2, 0)
@@ -1812,7 +1820,7 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
 }
 
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
-    let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault || f == .TLCGetAndSet
+    let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault || f == .TLCGetAndSet || f == .JsonSerialize || f == .NdJsonSerialize
     if f == .TLCSet {
         let k = cx.ir[nodes[0].to_u64()]
         if k.op != .Const || cx.consts[k.a.to_u64()] & 7 == T_STR { cx.can_halt = true }
