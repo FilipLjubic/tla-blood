@@ -45,6 +45,8 @@ pub struct Tok {
     pub at: u32
     pub line: u32
     pub col: u32
+    /// Column of the last character.
+    pub end: u32
 }
 
 pub struct SyntaxErr {
@@ -112,7 +114,12 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
     let col: u32 = 1
     let started = whole
     let depth_mod: u64 = 0
+    let ended: u64 = 0
     while i < n {
+        if out.len() > ended {
+            ended = out.len()
+            out[ended - 1].end = col - 1
+        }
         let c = src[i]
         if c == '\n' {
             i += 1
@@ -141,11 +148,11 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
             if k + 6 <= n && src[k..k + 6].eq(b"MODULE") {
                 started = true
                 depth_mod += 1
-                out.push(Tok { kind: .ModuleStart, name: 0, at: i.to_u32(), line, col: tok_col })
+                out.push(Tok { kind: .ModuleStart, name: 0, at: i.to_u32(), line, col: tok_col, end: 0 })
                 col = kcol + 6
                 i = k + 6
             } else {
-                if started { out.push(Tok { kind: .Dashes, name: 0, at: i.to_u32(), line, col: tok_col }) }
+                if started { out.push(Tok { kind: .Dashes, name: 0, at: i.to_u32(), line, col: tok_col, end: 0 }) }
                 i = j
             }
             continue
@@ -160,7 +167,7 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
                 col = step_col(col, src[i])
                 i += 1
             }
-            out.push(Tok { kind: .ModuleEnd, name: 0, at: i.to_u32(), line, col: tok_col })
+            out.push(Tok { kind: .ModuleEnd, name: 0, at: i.to_u32(), line, col: tok_col, end: 0 })
             if depth_mod <= 1 { break }
             depth_mod -= 1
             continue
@@ -215,7 +222,7 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
             }
             if j < n { col += 1 }
             let text = b.to_str() catch { std.Malformed { .. } => "" }
-            out.push(Tok { kind: .Str, name: names.id(text), at: i.to_u32(), line, col: tok_col })
+            out.push(Tok { kind: .Str, name: names.id(text), at: i.to_u32(), line, col: tok_col, end: 0 })
             i = j + 1
             continue
         }
@@ -229,21 +236,21 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
             if !alpha && c != '_' {
                 // Digits, maybe with a fraction. `1..3` must stay a range.
                 let text = std.text.from_utf8_slice(src[i..j]) catch { std.Malformed { .. } => "" }
-                out.push(Tok { kind: .Num, name: names.id(text), at: i.to_u32(), line, col: tok_col })
+                out.push(Tok { kind: .Num, name: names.id(text), at: i.to_u32(), line, col: tok_col, end: 0 })
                 col += (j - i).to_u32()
                 i = j
                 continue
             }
             if j - i >= 3 && src[i + 1] == 'F' && src[i + 2] == '_' && (c == 'W' || c == 'S') {
                 let sym: str = if c == 'W' { "WF_" } else { "SF_" }
-                out.push(Tok { kind: .Fair, name: names.id(sym), at: i.to_u32(), line, col: tok_col })
+                out.push(Tok { kind: .Fair, name: names.id(sym), at: i.to_u32(), line, col: tok_col, end: 0 })
                 col += 3
                 i += 3
                 continue
             }
             let word = std.text.from_utf8_slice(src[i..j]) catch { std.Malformed { .. } => "" }
             let kind: T = if is_keyword(word) { .Sym } else { .Ident }
-            out.push(Tok { kind, name: names.id(word), at: i.to_u32(), line, col: tok_col })
+            out.push(Tok { kind, name: names.id(word), at: i.to_u32(), line, col: tok_col, end: 0 })
             col += (j - i).to_u32()
             i = j
             continue
@@ -261,7 +268,7 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
                 if ok {
                     let v: u64 = 0
                     for k in i + 2..end { v = v * base + hex_digit(src[k]) }
-                    out.push(Tok { kind: .Num, name: names.id("$v"), at: i.to_u32(), line, col: tok_col })
+                    out.push(Tok { kind: .Num, name: names.id("$v"), at: i.to_u32(), line, col: tok_col, end: 0 })
                     col += (end - i).to_u32()
                     i = end
                     continue
@@ -270,7 +277,7 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
             let j = i + 1
             while j < n && is_alpha(src[j]) { j += 1 }
             let word = std.text.from_utf8_slice(src[i..j]) catch { std.Malformed { .. } => "" }
-            out.push(Tok { kind: .Sym, name: names.id(canonical(word)), at: i.to_u32(), line, col: tok_col })
+            out.push(Tok { kind: .Sym, name: names.id(canonical(word)), at: i.to_u32(), line, col: tok_col, end: 0 })
             col += (j - i).to_u32()
             i = j
             continue
@@ -279,7 +286,7 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
         for s in SYMBOLS {
             let m = s.len()
             if i + m <= n && src[i..i + m].eq(s) {
-                out.push(Tok { kind: .Sym, name: names.id(canonical(s)), at: i.to_u32(), line, col: tok_col })
+                out.push(Tok { kind: .Sym, name: names.id(canonical(s)), at: i.to_u32(), line, col: tok_col, end: 0 })
                 for k in i..i + m { col = step_col(col, src[k]) }
                 i += m
                 found = true
@@ -288,7 +295,8 @@ pub fn lex_text(src: [u8], mut names: Names, whole: bool) -> Vec<Tok> fails { Sy
         }
         if !found { fail SyntaxErr { line, col: tok_col, msg: "unexpected character" } }
     }
-    out.push(Tok { kind: .Eof, name: 0, at: n.to_u32(), line, col: 0 })
+    if out.len() > ended { out[out.len() - 1].end = col - 1 }
+    out.push(Tok { kind: .Eof, name: 0, at: n.to_u32(), line, col: 0, end: 0 })
     out
 }
 

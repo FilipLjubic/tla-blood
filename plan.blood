@@ -248,6 +248,39 @@ priv fn Cx.unless(mut cx: Cx, tests: Vec<u32>, body: u32) -> u32 {
     out
 }
 
+/// Marks the variables that action `n` gives a next value in every way to take it.
+priv fn Cx.gives(cx: Cx, n: u32, mut to: Vec<bool>) {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Eq | .In => { if cx.ir[x.a.to_u64()].op == .VarP { to[cx.ir[x.a.to_u64()].a.to_u64()] = true } }
+        .Unch | .Tuple | .Var => {
+            if x.op == .Var { to[x.a.to_u64()] = true } else if x.op == .Unch { cx.gives(x.a, mut to) } else { for i in 0..x.b.to_u64() { cx.gives(cx.xs[x.a.to_u64() + i], mut to) } }
+        }
+        .And => { for i in 0..x.b.to_u64() { cx.gives(cx.xs[x.a.to_u64() + i], mut to) } }
+        .Or | .If => {
+            let ways: Vec<u32> = if x.op == .If { [x.b, x.c] } else { Vec.from_fn(x.b.to_u64(), { i => cx.xs[x.a.to_u64() + i] }) }
+            let all: Vec<bool> = Vec.filled(to.len(), true)
+            for w in ways {
+                let one: Vec<bool> = Vec.filled(to.len(), false)
+                cx.gives(w, mut one)
+                for i in 0..all.len() { if !one[i] { all[i] = false } }
+            }
+            for i in 0..all.len() { if all[i] { to[i] = true } }
+        }
+        .Any | .Let => cx.gives(x.c, mut to)
+        .Call => { if cx.ops[x.a.to_u64()].fl & FL_REC == 0 { cx.gives(cx.ops[x.a.to_u64()].body, mut to) } }
+        _ => {}
+    }
+}
+
+/// Whether `parts` give every variable a next value, so that what follows only tests.
+priv fn Cx.given_all(cx: Cx, parts: Vec<Part>) -> bool {
+    let to: Vec<bool> = Vec.filled(cx.vars.len(), false)
+    for p in parts { if p.item == NONE { cx.gives(p.node, mut to) } }
+    for g in to { if !g { return false } }
+    true
+}
+
 /// The action `pre` /\ `todo`, where `todo` is in reverse order, split into `out`. `of` tells which
 /// element, if any, it is for.
 priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, of: Act, mut out: Vec<Act>) fails { Stop } {
@@ -293,6 +326,10 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
                 left.push(Part { node: op.body, size: op.nslots, fp: f, item: NONE })
                 continue
             }
+        }
+        if (x.op == .Or || x.op == .Any) && x.lvl > 1 && cx.given_all(done) {
+            done.push(p)
+            continue
         }
         if x.op == .Or && x.lvl > 1 && out.len() + x.b.to_u64() <= most {
             for i in 0..x.b.to_u64() {
@@ -668,6 +705,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         if a.op == .SqAct && !cx.plan.has_next {
             cx.plan.has_next = true
             let out: Vec<Act> = []
+            cx.plan.step = act_of(a.a, size, cx.copy_frame(fp, size))
             cx.split_or(a.a, fp, size, mut out)?
             cx.plan.next = move out
             return
@@ -694,10 +732,23 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
     stop<()>(150, "The specification has a part of a form that is not supported")?
 }
 
+/// Whether the formula `n` that the configuration names is a constant and TRUE. One that is FALSE is refused.
+priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fails { Stop } {
+    if cx.ir[n.to_u64()].lvl != 0 { return false }
+    let sp = cx.sp
+    cx.impure = false
+    let r = try cx.evalb(n, fp)
+    cx.sp = sp
+    if cx.impure || !(r is .Ok(_)) { return false }
+    if r is .Ok(ok) { if ok { return true } }
+    stop(151, "The $what of ${cx.name(name)} is equal to FALSE")?
+}
+
 /// One conjunct of a property.
 priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails { Stop } {
     let x = cx.ir[n.to_u64()]
     let name = cx.titles.get_cloned(n) ?? outer
+    if cx.titles.contains(n) && cx.granted(n, fp, "property", name)? { return }
     if x.op == .And {
         for i in 0..x.b.to_u64() { cx.prop_part(cx.xs[x.a.to_u64() + i], fp, size, name)? }
         return
@@ -743,6 +794,7 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         cx.plan.init.push(i)
         let (n, size) = cx.root(cx.cfg.next)?
         let out: Vec<Act> = []
+        cx.plan.step = act_of(n.node, size, cx.copy_frame(n.fp, size))
         cx.split_or(n.node, n.fp, size, mut out)?
         cx.plan.next = move out
         cx.plan.has_next = true
@@ -751,13 +803,14 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     for i in names {
         let (a, _) = cx.root(i)?
         if cx.ir[a.node.to_u64()].lvl > 1 { return stop(76, "The invariant ${cx.name(i)} is not a state predicate")? }
+        let _ = cx.granted(a.node, a.fp, "invariant", i)?
         cx.plan.invs.push(a)
         cx.plan.inv_names.push(i)
     }
     let props = cx.cfg.props.clone()
     for i in props {
         let (a, size) = cx.root(i)?
-        cx.prop_part(a.node, a.fp, size, i)?
+        if !cx.granted(a.node, a.fp, "property", i)? { cx.prop_part(a.node, a.fp, size, i)? }
     }
     let cons = cx.cfg.constraints.clone()
     for i in cons { cx.plan.constraints.push(cx.root(i)?.0) }
@@ -768,6 +821,7 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let vars: Vec<u32> = []
         if cx.just_vars(cx.plan.view.node, mut vars) { cx.plan.view_vars = move vars }
     }
+    if cx.cfg.alias != NONE && cx.telling { cx.plan.alias = cx.root(cx.cfg.alias)?.0 }
     if cx.cfg.symmetry != NONE {
         let (a, _) = cx.root(cx.cfg.symmetry)?
         let v = cx.evalf(a.node, a.fp)?

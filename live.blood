@@ -1009,6 +1009,27 @@ struct LiveRt {
     tmp_low: Vec<u32>
     tmp_comp: Vec<u32>
     tmp_on_stk: Vec<u8>
+    /// How many promises a loop has to keep, and for each node a row of bits with those it keeps.
+    promises: u64
+    kept: Vec<u64>
+    /// The nodes of the loop found last and what holds on all its steps.
+    won: Vec<u32>
+    won_ea: Vec<u32>
+    /// The states of a behavior that shows the violation, and the number of the one it goes back to.
+    path: Vec<u32>
+    back: u64
+}
+
+/// Whether the loop through `members` keeps every promise.
+fn LiveRt.keeps_all(rt: LiveRt, members: [u32]) -> bool {
+    let w = (rt.promises + 63) / 64
+    for j in 0..w {
+        let all: u64 = 0
+        for m in members { all = all | rt.kept[m.to_u64() * w + j] }
+        let left = rt.promises - 64 * j
+        if ~all & if left < 64 { (1u64 << left.to_u32()) - 1 } else { INFINITE } != 0 { return false }
+    }
+    true
 }
 
 fn ir_env_match(env_a: [u64], env_b: [u64], ka: u64, kb: u64) -> Option<bool> {
@@ -2316,7 +2337,13 @@ fn Cx.live_check_scc_pem(mut cx: Cx, r: Run, mut rt: LiveRt, members: [u32], com
         }
         if ae_a_left > 0 { return false }
     }
-    if pem.streett.len == 0 { return true }
+    if pem.streett.len == 0 {
+        if cx.telling {
+            rt.won = members.to_vec()
+            rt.won_ea = ea_a.to_vec()
+        }
+        return true
+    }
     let _ = ea_s
     cx.live_refine_streett(r, mut rt, members, pem, ea_a, use_prod, prod_to, prod_start, prod_state)?
 }
@@ -2395,8 +2422,9 @@ fn Cx.live_refine_streett(mut cx: Cx, r: Run, mut rt: LiveRt, outer: [u32], pem:
                     j += 1
                     if mem_gen[wu] != gen { continue }
                     let ws = if use_prod { prod_state[wu].to_u64() } else { wu }
-                    if !rt.alt.has_view && !rt.alt.has_sym && ws == us { continue }
-                    if cur_ea.len() > 0 && !(cx.live_eval_all(r, mut rt, cur_ea, us, ws, true, false)?) { continue }
+                    let is_stut = ws == us && !rt.alt.has_view && !rt.alt.has_sym
+                    if is_stut && wu == u { continue }
+                    if cur_ea.len() > 0 && !(cx.live_eval_all(r, mut rt, cur_ea, us, ws, true, is_stut)?) { continue }
                     if idx[wu] == L_NONE {
                         call_j[ft] = j
                         idx[wu] = next_idx
@@ -2444,13 +2472,14 @@ fn Cx.live_refine_streett(mut cx: Cx, r: Run, mut rt: LiveRt, outer: [u32], pem:
             let cid = scc_c[si]
             let sm: Vec<u32> = []
             for k in sr.start.to_u64()..(sr.start + sr.len).to_u64() { sm.push(scc_nodes[k]) }
+            if !rt.keeps_all(sm) { continue }
             let empty_ea_s: Vec<u32> = []
             if !(cx.live_check_scc_pem(r, mut rt, sm, comp, cid, Pem { group: pem.group, ae_state: pem.ae_state, ae_action: pem.ae_action, ea: pem.ea, streett: LRange { start: 0, len: 0 } }, empty_ea_s, cur_ea, use_prod, prod_to, prod_start, prod_state)?) {
                 continue
             }
             let has_real = false
-            if sm.len() == 1 {
-                let m = sm[0].to_u64()
+            for m0 in sm {
+                let m = m0.to_u64()
                 let ms = if use_prod { prod_state[m].to_u64() } else { m }
                 let e0 = if use_prod { prod_start[m].to_u64() } else { r.first[ms].to_u64() }
                 let e1 = if use_prod { prod_start[m + 1].to_u64() } else { r.first[ms + 1].to_u64() }
@@ -2464,6 +2493,7 @@ fn Cx.live_refine_streett(mut cx: Cx, r: Run, mut rt: LiveRt, outer: [u32], pem:
                         break
                     }
                 }
+                if has_real { break }
             }
             let viol_s: Vec<u32> = []
             let viol_a: Vec<u32> = []
@@ -2493,7 +2523,7 @@ fn Cx.live_refine_streett(mut cx: Cx, r: Run, mut rt: LiveRt, outer: [u32], pem:
                     if ae_holds { continue }
                 }
                 if !ea_is_s {
-                    if sm.len() == 1 && !has_real {
+                    if !has_real {
                         let ms = if use_prod { prod_state[sm[0].to_u64()].to_u64() } else { sm[0].to_u64() }
                         ea_holds = cx.live_eval_t(r, mut rt, sp.ea, ms, ms, true, true)?
                     } else {
@@ -2741,6 +2771,7 @@ fn Cx.live_tarjan_state(mut cx: Cx, r: Run, mut rt: LiveRt, allowed: [u8], ea_s:
 /// Checks a fast pattern group (Shapes 1, 2, 3) sharing `(tf, ea)`.
 fn Cx.live_check_fast(mut cx: Cx, r: Run, mut rt: LiveRt, kind: u8, init_p: [u32], always_r: [u32], ev_p: u32, ev_r: [u32], ea_s: [u32], ea_a: [u32], class: [u32]) -> bool fails { Stop } {
     let n = rt.n_states
+    rt.promises = 0
     if kind == 2 {
         let vis: Vec<u8> = Vec.filled(n, 0)
         let q: Vec<u32> = []
@@ -2946,6 +2977,7 @@ fn Cx.live_check_tableau(mut cx: Cx, r: Run, mut rt: LiveRt, gid: u32, class: [u
         }
     }
     if p_state.len() == 0 { return false }
+    let inits = p_state.len()
     let u: u64 = 0
     while u < p_state.len() {
         p_start.push(p_to.len().to_u32())
@@ -2999,6 +3031,14 @@ fn Cx.live_check_tableau(mut cx: Cx, r: Run, mut rt: LiveRt, gid: u32, class: [u
         for i in 0..pn {
             let s = p_state[i].to_u64()
             if !(cx.live_eval_all(r, mut rt, ea_s, s, s, false, false)?) { p_allow[i] = 0 }
+        }
+    }
+    rt.promises = tab.prom_f.len()
+    let pw = (rt.promises + 63) / 64
+    rt.kept = Vec.filled(pn * pw, 0)
+    for i in 0..pn {
+        for k in 0..rt.promises {
+            if !tab.has_form(p_part[i], tab.prom_f[k]) || tab.has_form(p_part[i], tab.prom_b[k]) { rt.kept[i * pw + k / 64] = rt.kept[i * pw + k / 64] | (1u64 << (k % 64).to_u32()) }
         }
     }
     let idx: Vec<u32> = Vec.filled(pn, L_NONE)
@@ -3086,27 +3126,11 @@ fn Cx.live_check_tableau(mut cx: Cx, r: Run, mut rt: LiveRt, gid: u32, class: [u
                     }
                     if !can_loop { continue }
                 }
-                let prom_ok = true
-                for pk in 0..tab.prom_f.len() {
-                    let pf = tab.prom_f[pk]
-                    let pb = tab.prom_b[pk]
-                    let hit = false
-                    for m in members {
-                        let pt = p_part[m.to_u64()]
-                        if !tab.has_form(pt, pf) || tab.has_form(pt, pb) {
-                            hit = true
-                            break
-                        }
-                    }
-                    if !hit {
-                        prom_ok = false
-                        break
-                    }
-                }
-                if !prom_ok { continue }
+                if !rt.keeps_all(members) { continue }
                 for pi in class {
                     let pem = rt.norm.pems[pi.to_u64()]
                     if cx.live_check_scc_pem(r, mut rt, members, comp, cid, pem, ea_s, ea_a, true, p_to, p_start, p_state)? {
+                        if cx.telling { cx.lasso(r, mut rt, pem, inits, p_to, p_start, p_state)? }
                         return true
                     }
                 }
@@ -3116,11 +3140,149 @@ fn Cx.live_check_tableau(mut cx: Cx, r: Run, mut rt: LiveRt, gid: u32, class: [u
     false
 }
 
+/// Way through the nodes from the ones in `from` to `goal`, or to any node of the loop when that is NONE.
+/// Inside the loop only its own steps count. The way starts with the node it leaves from and has at least
+/// one step when `moved`.
+fn Cx.way(mut cx: Cx, r: Run, mut rt: LiveRt, from: [u32], goal: u32, moved: bool, inside: [bool], p_to: [u32], p_start: [u32], p_state: [u32]) -> Vec<u32> fails { Stop } {
+    let prev: Vec<u32> = Vec.filled(p_state.len(), L_NONE)
+    let queue: Vec<u32> = []
+    let first: u64 = 0
+    if !moved {
+        for f in from {
+            prev[f.to_u64()] = f
+            queue.push(f)
+        }
+    }
+    let head: u64 = 0
+    loop {
+        let u: u32 = 0
+        if moved && first < from.len() {
+            u = from[first]
+            first += 1
+        } else if head < queue.len() {
+            u = queue[head]
+            head += 1
+            if if goal == L_NONE { inside[u.to_u64()] } else { u == goal } {
+                let back: Vec<u32> = [u]
+                loop {
+                    let p = prev[u.to_u64()]
+                    if p == u && !moved { break }
+                    back.push(p)
+                    if moved && p == from[0] { break }
+                    u = p
+                }
+                return Vec.from_fn(back.len(), { i => back[back.len() - 1 - i] })
+            }
+        } else { return [] }
+        let us = p_state[u.to_u64()].to_u64()
+        for e in p_start[u.to_u64()].to_u64()..p_start[u.to_u64() + 1].to_u64() {
+            let v = p_to[e]
+            if prev[v.to_u64()] != L_NONE { continue }
+            if goal != L_NONE {
+                if !inside[v.to_u64()] { continue }
+                let vs = p_state[v.to_u64()].to_u64()
+                if !(cx.live_eval_all(r, mut rt, rt.won_ea, us, vs, true, us == vs && !rt.alt.has_view && !rt.alt.has_sym)?) { continue }
+            }
+            prev[v.to_u64()] = u
+            queue.push(v)
+        }
+    }
+}
+
+/// Builds the behavior that enters the loop found last and goes round in it the way the violation needs.
+/// The first `inits` nodes are the initial ones.
+fn Cx.lasso(mut cx: Cx, r: Run, mut rt: LiveRt, pem: Pem, inits: u64, p_to: [u32], p_start: [u32], p_state: [u32]) fails { Stop } {
+    let inside: Vec<bool> = Vec.filled(p_state.len(), false)
+    let won = rt.won.clone()
+    for m in won { inside[m.to_u64()] = true }
+    // Nodes to pass, each with the one to go to from there, if that matters.
+    let stops: Vec<(u32, u32)> = []
+    for k in 0..rt.promises {
+        for m in won {
+            if (rt.kept[m.to_u64() * ((rt.promises + 63) / 64) + k / 64] >> (k % 64).to_u32()) & 1 != 0 {
+                stops.push((m, L_NONE))
+                break
+            }
+        }
+    }
+    let always: Vec<u32> = []
+    for i in pem.ae_state.start.to_u64()..(pem.ae_state.start + pem.ae_state.len).to_u64() { always.push(rt.norm.lits[i]) }
+    for i in pem.ae_action.start.to_u64()..(pem.ae_action.start + pem.ae_action.len).to_u64() { always.push(rt.norm.lits[i]) }
+    for i in pem.streett.start.to_u64()..(pem.streett.start + pem.streett.len).to_u64() {
+        let sp = rt.norm.streett[i]
+        // What holds on the whole loop needs no visit.
+        let whole = rt.won_ea.contains(sp.ea)
+        if !whole && rt.pool.nodes[sp.ea.to_u64()].lvl <= 1 {
+            whole = true
+            for m in won {
+                let s = p_state[m.to_u64()].to_u64()
+                if !(cx.live_eval_t(r, mut rt, sp.ea, s, s, false, false)?) {
+                    whole = false
+                    break
+                }
+            }
+        }
+        if !whole { always.push(sp.ae) }
+    }
+    for f in always {
+        let action = rt.pool.nodes[f.to_u64()].lvl > 1
+        for m in won {
+            let s = p_state[m.to_u64()].to_u64()
+            let found = false
+            if action {
+                for e in p_start[m.to_u64()].to_u64()..p_start[m.to_u64() + 1].to_u64() {
+                    let v = p_to[e]
+                    if !inside[v.to_u64()] { continue }
+                    let t = p_state[v.to_u64()].to_u64()
+                    let still = s == t && !rt.alt.has_view && !rt.alt.has_sym
+                    if cx.live_eval_all(r, mut rt, rt.won_ea, s, t, true, still)? && cx.live_eval_t(r, mut rt, f, s, t, true, still)? {
+                        stops.push((m, v))
+                        found = true
+                        break
+                    }
+                }
+            } else if cx.live_eval_t(r, mut rt, f, s, s, false, false)? {
+                stops.push((m, L_NONE))
+                found = true
+            }
+            if found { break }
+        }
+    }
+    let start: Vec<u32> = Vec.from_fn(inits, { i => i.to_u32() })
+    let pre = cx.way(r, mut rt, start, L_NONE, false, inside, p_to, p_start, p_state)?
+    if pre.len() == 0 { return }
+    let entry = pre[pre.len() - 1]
+    let round: Vec<u32> = [entry]
+    let at = entry
+    for (m, v) in stops {
+        if at != m {
+            let more = cx.way(r, mut rt, [at], m, false, inside, p_to, p_start, p_state)?
+            for i in 1..more.len() { round.push(more[i]) }
+            at = m
+        }
+        if v != L_NONE {
+            round.push(v)
+            at = v
+        }
+    }
+    if at != entry || round.len() == 1 {
+        let more = cx.way(r, mut rt, [at], entry, at == entry, inside, p_to, p_start, p_state)?
+        for i in 1..more.len() { round.push(more[i]) }
+    }
+    // Steps between nodes of one state are no steps of the behavior.
+    rt.path = []
+    for n in pre { if rt.path.len() == 0 || rt.path[rt.path.len() - 1] != p_state[n.to_u64()] { rt.path.push(p_state[n.to_u64()]) } }
+    rt.back = rt.path.len() - 1
+    for i in 1..round.len() { if rt.path[rt.path.len() - 1] != p_state[round[i].to_u64()] { rt.path.push(p_state[round[i].to_u64()]) } }
+    if rt.path.len() - 1 > rt.back { rt.path.truncate(rt.path.len() - 1) }
+}
+
 /// On-the-fly pure-safety temporal monitor.
 struct SafetyTracker {
     name: u32
     tab: Tableau
-    seen: Map<u64, bool>
+    /// The pair, state and particle, that each pair was reached from.
+    seen: Map<u64, u64>
     parts: Map<u64, Vec<u32>>
 }
 
@@ -3134,16 +3296,26 @@ pub struct SafetyMon {
     /// Name of the property found violated. It counts once state `hit_at` has all its successors.
     hit: u32
     pub hit_at: u64
+    /// The states that lead to it.
+    pub trail: Vec<u32>
 }
 
 pub fn SafetyMon.new() -> SafetyMon {
-    SafetyMon { active: false, pool: TPool.new(), trackers: [], cur_s: INFINITE, watched: [], hit: NONE, hit_at: INFINITE }
+    SafetyMon { active: false, pool: TPool.new(), trackers: [], cur_s: INFINITE, watched: [], hit: NONE, hit_at: INFINITE, trail: [] }
 }
 
-fn SafetyMon.found(mut sm: SafetyMon, name: u32, at: u64) {
+/// Tracker `ti` found its property violated at state `s`, reached from pair `from`.
+fn SafetyMon.found(mut sm: SafetyMon, ti: u64, s: u64, from: u64, at: u64) {
     if at >= sm.hit_at { return }
-    sm.hit = name
+    sm.hit = sm.trackers[ti].name
     sm.hit_at = at
+    let back: Vec<u32> = [s.to_u32()]
+    let k = from
+    while k != INFINITE {
+        back.push((k >> 32).to_u32())
+        k = sm.trackers[ti].seen.get_cloned(k) ?? INFINITE
+    }
+    sm.trail = Vec.from_fn(back.len(), { i => back[back.len() - 1 - i] })
 }
 
 /// Whether the temporal formula `n` promises that something happens, as it is written.
@@ -3311,6 +3483,7 @@ pub fn Cx.safety_fail(cx: Cx, mut r: Run) -> bool {
     r.rep.name = cx.name(r.safety.hit)
     r.rep.msg = "Temporal property ${r.rep.name} was violated."
     r.rep.rc = 12
+    r.trail = r.safety.trail.clone()
     false
 }
 
@@ -3319,22 +3492,22 @@ pub fn Cx.safety_init(mut cx: Cx, mut r: Run, s: u64) fails { Stop } {
     let sm = std.mem.replace(mut r.safety, SafetyMon.new())
     sm.cur_s = INFINITE
     for ti in 0..sm.trackers.len() {
-        for part in sm.trackers[ti].tab.init.clone() { let _ = cx.safety_enter(r, mut sm, ti, part, s, s)? }
+        for part in sm.trackers[ti].tab.init.clone() { let _ = cx.safety_enter(r, mut sm, ti, part, s, s, INFINITE)? }
     }
     r.safety = move sm
     r.cur = INFINITE
 }
 
-/// Whether particle `q` of tracker `ti` is new at state `s`, holds there and has something to follow.
-fn Cx.safety_enter(mut cx: Cx, r: Run, mut sm: SafetyMon, ti: u64, q: u32, s: u64, at: u64) -> bool fails { Stop } {
+/// Whether particle `q` of tracker `ti`, reached from pair `from`, is new at state `s`, holds there and has
+/// something to follow.
+fn Cx.safety_enter(mut cx: Cx, r: Run, mut sm: SafetyMon, ti: u64, q: u32, s: u64, at: u64, from: u64) -> bool fails { Stop } {
     let key = (s << 32) | q.to_u64()
     if sm.trackers[ti].seen.contains(key) || !(cx.safety_preds_ok(r, mut sm, ti, q, s)?) { return false }
     if sm.trackers[ti].tab.particles[q.to_u64()].next.len == 0 {
-        let name = sm.trackers[ti].name
-        sm.found(name, at)
+        sm.found(ti, s, from, at)
         return false
     }
-    sm.trackers[ti].seen.insert(key, true)
+    sm.trackers[ti].seen.insert(key, from)
     let list = sm.trackers[ti].parts.get_cloned(s) ?? []
     list.push(q)
     sm.trackers[ti].parts.insert(s, list)
@@ -3356,7 +3529,7 @@ pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) fails { Stop } {
                 let sr = sm.trackers[ti].tab.particles[p.to_u64()].succ
                 for j in sr.start.to_u64()..(sr.start + sr.len).to_u64() {
                     let q = sm.trackers[ti].tab.succ_ids[j]
-                    if cx.safety_enter(r, mut sm, ti, q, to, at)? { work.push((to, q)) }
+                    if cx.safety_enter(r, mut sm, ti, q, to, at, (par << 32) | p.to_u64())? { work.push((to, q)) }
                 }
             }
             // States that were followed before get what is new at them handed on along their known edges.
@@ -3372,7 +3545,7 @@ pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) fails { Stop } {
                     let at2 = if to2 > par { to2 } else { par }
                     for j in sr.start.to_u64()..(sr.start + sr.len).to_u64() {
                         let q = sm.trackers[ti].tab.succ_ids[j]
-                        if cx.safety_enter(r, mut sm, ti, q, to2, at2)? { work.push((to2, q)) }
+                        if cx.safety_enter(r, mut sm, ti, q, to2, at2, (s << 32) | p.to_u64())? { work.push((to2, q)) }
                     }
                 }
             }
@@ -3552,7 +3725,13 @@ pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
         tmp_idx: [],
         tmp_low: [],
         tmp_comp: [],
-        tmp_on_stk: []
+        tmp_on_stk: [],
+        promises: 0,
+        kept: [],
+        won: [],
+        won_ea: [],
+        path: [],
+        back: INFINITE
     }
     for g in 0..rt.norm.groups.len() {
         let gid = g.to_u32()
@@ -3610,6 +3789,11 @@ pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
                 cx.live_check_tableau(r, mut rt, gid, class, ea_s, ea_a)?
             }
             if violated {
+                if cx.telling {
+                    // Only the general check knows the way to the loop.
+                    if pkind < 4 { let _ = cx.live_check_tableau(r, mut rt, gid, class, ea_s, ea_a)? }
+                    cx.tell_loop(mut r, rt.path, rt.back)
+                }
                 r.rep.status = "property"
                 let one = cx.plan.live_names[0]
                 for x in cx.plan.live_names { if x != one { one = NONE } }

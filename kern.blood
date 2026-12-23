@@ -381,6 +381,7 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
+                        bp[cap] = id.to_u32()
                         bv[cap] = (s & rec[q + 1]) | rec[q + 2]
                         q += 4
                     }
@@ -563,6 +564,7 @@ priv fn gen_n1_as(
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
+                        bp[cap] = id.to_u32()
                         let nw = rec[q + 2]
                         q += 4
                         let n0 = s0
@@ -778,6 +780,7 @@ priv fn gen_n2_as(
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
+                        bp[cap] = id.to_u32()
                         let nw = rec[q + 2]
                         q += 4
                         let n0 = s0
@@ -949,6 +952,7 @@ priv fn gen_n_as(
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
+                        bp[cap] = id.to_u32()
                         let nw = rec[q + 2]
                         q += 4
                         for i in 0..w { bv[cap * w + i] = s[i] }
@@ -1126,6 +1130,7 @@ priv fn gen_sym_as(
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
+                        bp[cap] = id.to_u32()
                         let nw = rec[q + 2]
                         q += 4
                         for wx in 0..w { bv[cap * w + wx] = s[wx] }

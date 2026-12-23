@@ -94,6 +94,9 @@ pub struct Fair {
 pub struct Plan {
     pub init: Vec<Act>
     pub next: Vec<Act>
+    /// The next-state relation as a whole.
+    pub step: Act
+    pub alias: Act
     pub has_next: bool
     pub fair: Vec<Fair>
     pub fair_raw: Vec<Act>
@@ -119,6 +122,12 @@ pub struct Plan {
     pub possible_is_action: Vec<bool>
 }
 
+/// A call that its operator's body took the place of.
+pub struct Called {
+    pub def: u32
+    pub args: Vec<u32>
+}
+
 /// A current state that was put aside.
 pub struct Mid {
     pub cs: Vec<u32>
@@ -139,6 +148,8 @@ pub struct Cx {
 
     pub ir: Vec<Ir>
     pub low: Vec<u32>
+    /// By node: the syntax it was made from.
+    pub src: Vec<u32>
     pub xs: Vec<u32>
     pub consts: Vec<u64>
     pub fns: Vec<F>
@@ -219,6 +230,9 @@ pub struct Cx {
     pub whole: Map<u64, bool>
     pub misfit: u32
     /// The innermost definition whose body became a node, for actions and temporal formulas.
+    /// By the node a call was replaced by: the definition and its arguments, for telling.
+    pub calls: Map<u32, u32>
+    pub called: Vec<Called>
     pub titles: Map<u32, u32>
     pub dicts: Vec<Dict>
     /// Dictionary of each slot, or NONE for a chunk of a set; then which chunk, and of which place.
@@ -281,6 +295,13 @@ pub struct Cx {
     pub queue: u64
     pub seed: u64
     pub printed: str
+    /// Whether to tell how a violation came about, and what was told.
+    pub telling: bool
+    /// Whether it is being told, so that nothing is printed again.
+    pub muted: bool
+    /// The depth the search had reached.
+    pub reached: u64
+    pub tale: str
     pub env: Vec<(str, str)>
 }
 
@@ -293,18 +314,18 @@ pub fn Cx.new() -> Cx {
     Cx {
         plan: Plan {
             init: [], next: [], has_next: false, fair: [], fair_raw: [], invs: [], inv_names: [], constraints: [], act_constraints: [], implied: [],
-            implied_init: [], implied_names: [], implied_init_names: [], live: [], live_names: [], view: none, view_vars: [], symmetry: UNDEF,
+            implied_init: [], implied_names: [], implied_init_names: [], live: [], live_names: [], view: none, step: none, alias: none, view_vars: [], symmetry: UNDEF,
             posts: [], post_names: [], possible: [], possible_names: [], possible_is_action: []
         },
         sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
-        ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
+        ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], src: [], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
         insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, ready_stack: [], ready_back: NONE,
         st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], entries: no_entries(), primed: false, given: false, init: false, nxt: [], prior: [], mids: [], within: false, over: false, ghosts: 0, trail: [], tests: Tests.new(), left: 0, impure: false, conts: [], parts: [], sets: [], patches: [], grows: [], within_any: 0,
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
-        shapes: [], var_shape: [], whole: Map.new(), misfit: 0, titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
+        shapes: [], var_shape: [], whole: Map.new(), misfit: 0, calls: Map.new(), called: [], titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, epochs: 0, let_node: Map.new(), forking: Map.new(), forked: [], w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
-        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", env: []
+        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", telling: false, muted: false, reached: 0, tale: "", env: []
     }
 }
 

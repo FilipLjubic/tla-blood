@@ -151,7 +151,8 @@ pub fn read_cfg(src: [u8], mut v: Vals) -> Cfg fails { Stop } {
                 c.posts.push(t.name)
             }
             15 => c.possible.push(t.name)
-            12 | 14 => {}
+            12 => c.alias = t.name
+            14 => {}
             _ => return cfg_err(t, "unexpected $word")?
         }
     }

@@ -1099,6 +1099,10 @@ pub fn Cx.lower(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
     cx.depth = cx.depth_of(s)
     let r = cx.lower_in(n, s)?
     cx.depth = old
+    if cx.telling {
+        while cx.src.len() < cx.ir.len() { cx.src.push(NONE) }
+        if cx.src[r.to_u64()] == NONE { cx.src[r.to_u64()] = n }
+    }
     r
 }
 
@@ -2031,6 +2035,18 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     }
     cx.expanding -= 1
     let r = cx.close_lets(lets, body)
+    if cx.telling && op.lam == NONE && !cx.calls.contains(r) {
+        let vals: Vec<u32> = []
+        for a in args {
+            let v = try cx.lower_at(a.node, a.ctx, a.scope)
+            vals.push(match move v {
+                .Ok(n) => n
+                .Err(_) => NONE
+            })
+        }
+        cx.calls.insert(r, cx.called.len().to_u32())
+        cx.called.push(Called { def: op.def, args: move vals })
+    }
     r
 }
 

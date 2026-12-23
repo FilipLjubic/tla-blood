@@ -76,9 +76,11 @@ pub fn Trees.branch(f: Trees, at: u64) -> Option<(u32, u32)> {
     .None
 }
 
-/// Whether the tree at link `at` ends without successors right after reading `c` at its root.
+/// Whether the tree at link `at` ends without successors right after reading `c` at its root, if it reads
+/// anything there.
 pub fn Trees.dead(f: Trees, at: u64, c: u32) -> bool {
-    let n = f.step(f.t[at].to_u64(), c)
+    let n = f.t[at]
+    if n & LEAF == 0 { n = f.step(n.to_u64(), c) }
     n & LEAF != 0 && f.lv[(n ^ LEAF).to_u64()] == 0
 }
 

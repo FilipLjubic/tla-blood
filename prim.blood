@@ -877,6 +877,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
 
 pub fn Cx.print(mut cx: Cx, line: str) {
     cx.impure = true
+    if cx.muted { return }
     cx.printed.push(line)
     cx.printed.push("\n")
 }

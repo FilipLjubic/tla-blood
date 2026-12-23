@@ -246,6 +246,7 @@ pub struct Cfg {
     pub act_constraints: Vec<u32>
     pub symmetry: u32
     pub view: u32
+    pub alias: u32
     pub post: u32
     pub posts: Vec<u32>
     pub possible: Vec<u32>
@@ -257,6 +258,6 @@ pub struct Cfg {
 pub fn Cfg.new() -> Cfg {
     Cfg {
         spec: NONE, init: NONE, next: NONE, invs: [], props: [], constraints: [], act_constraints: [], symmetry: NONE,
-        view: NONE, post: NONE, posts: [], possible: [], deadlock: true, consts: [], op_tables: []
+        view: NONE, alias: NONE, post: NONE, posts: [], possible: [], deadlock: true, consts: [], op_tables: []
     }
 }

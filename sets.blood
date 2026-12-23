@@ -612,7 +612,8 @@ priv fn Cx.cands_at(mut cx: Cx, move key: Vec<u64>, u: u64) -> u64 {
     cx.cands.len() - 1
 }
 
-/// Enters what was found about the elements from number `seen` on: 0 left out, 1 open, 2 decided.
+/// Enters what was found about the elements from number `seen` on: 0 left out, 1 open, 2 decided. The
+/// universe may have grown since.
 priv fn Cx.sort_out(mut cx: Cx, c: u64, how: Vec<u8>) {
     let u = cx.cands[c].uni.to_u64()
     let first = cx.cands[c].seen.to_u32()
@@ -626,9 +627,9 @@ priv fn Cx.sort_out(mut cx: Cx, c: u64, how: Vec<u8>) {
         let e = cx.unis[u].order[i]
         let sure = false
         if e >= first {
-            let h = how[(e - first).to_u64()]
-            if h == 0 { continue }
-            sure = h == 2
+            let j = (e - first).to_u64()
+            if j >= how.len() || how[j] == 0 { continue }
+            sure = how[j] == 2
         } else {
             let o = old.get_cloned(e)
             if o is .Some(s) { sure = s } else { continue }
@@ -638,7 +639,7 @@ priv fn Cx.sort_out(mut cx: Cx, c: u64, how: Vec<u8>) {
         if !sure { cx.cands[c].all_sure = false }
         cx.cands[c].mask[e.to_u64() / CHUNK] = cx.cands[c].mask[e.to_u64() / CHUNK] | 1u32 << (e % 31)
     }
-    cx.cands[c].seen = cx.unis[u].dict.vals.len()
+    cx.cands[c].seen = first.to_u64() + how.len()
 }
 
 /// Elements of universe `u` that are not in the set `b`; not sure when asking is an error.

@@ -65,6 +65,12 @@ pub struct Run {
     croots: Vec<u64>
     cfrom: Map<u32, u32>
     ckeep: Vec<u64>
+    twins: Twins
+    pub end: Ending
+    /// The states that lead to a violation when a monitor found it.
+    pub trail: Vec<u32>
+    /// The state that the one in `next` is reached from, while that is checked.
+    under: u64
     cput: Vec<u64>
     /// Slot of each group, and where its lists of instances begin in `gi`: one, or one per bit.
     gslot: Vec<u32>
@@ -130,7 +136,7 @@ priv fn Run.new(memo: bool) -> Run {
             w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), end: Ending { under: INFINITE, fell: false }, trail: [], under: INFINITE, ckeep: [], twins: Twins { words: [], count: 0, table: [], used: [] }, cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
@@ -879,12 +885,14 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     for i in r.members[c].clone() {
         let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
             Stop { rc, msg } => {
+                r.end = Ending { under: r.under, fell: true }
                 fail Stop { rc: if rc == 75 && kind == INVARIANT && !r.outside && r.rep.depth > 0 { 76 } else { rc }, msg: msg.clone() }
             }
         }
         if !beside { cx.note(mut r, i.to_u64()) }
         if cx.impure { keep = false }
         if !good {
+            if kind == INVARIANT || kind == IMPLIED { r.end = Ending { under: r.under, fell: true } }
             if kind == INVARIANT {
                 let name = cx.name(r.checks[i.to_u64()].name)
                 r.rep.msg = "Invariant $name is violated."
@@ -941,6 +949,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if i >= r.b.fresh.len() { break }
         cx.visit(mut r, first + i)
         for x in 0..w { r.next[x] = r.s.data[(first + i) * w + x] }
+        r.under = r.s.parent[first + i].to_u64()
         if !cx.judge(mut r, r.k.needs[(r.b.fresh[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
         j += 1
     }
@@ -959,6 +968,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if i >= left.len() { break }
         for x in 0..w { r.next[x] = r.b.v[(from + i) * w + x] }
         cx.unpack(mut r)
+        r.under = r.b.par[from + i].to_u64()
         if !cx.judge(mut r, r.k.needs[(left[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
         j += 1
     }
@@ -998,6 +1008,9 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     let p = at + LEAD
     let kw: Vec<u64> = Vec.filled(r.s.w, 0)
     let sw: Vec<u64> = Vec.filled(r.s.w, 0)
+    // Successors that are the same are taken once, but all count as generated.
+    let once_each = count > 1 && !r.pair && !r.has_possible && !cx.can_halt
+    if once_each { r.twins.reset() }
     for _ in 0..count {
         let n = cx.trees.lv[p].to_u64()
         p += 1
@@ -1019,7 +1032,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
             sw[w] = sw[w] | set.to_u64() << r.s.off[s]
         }
         // A step to the state itself is found already.
-        if !same || r.pair {
+        if (!same || r.pair) && !(once_each && r.twins.has(kw, sw)) {
             let need = if once && r.memo || cells != NONE { cx.needs_all(mut r, p, n, cells) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
             let outside = need & OUT != 0 && need & STEP == 0
@@ -1068,6 +1081,63 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     cx.trees.lv[at + 1] = start.to_u32()
     cx.trees.lv[at + 2] = r.epoch
     start
+}
+
+/// The different successors in one leaf, as the words kept and set.
+pub struct Twins {
+    words: Vec<u64>
+    count: u64
+    /// Numbers of successors plus one, by hash.
+    table: Vec<u32>
+    used: Vec<u64>
+}
+
+priv fn Twins.reset(mut t: Twins) {
+    for at in t.used { t.table[at] = 0 }
+    t.used.clear()
+    t.words.clear()
+    t.count = 0
+}
+
+/// Whether there was one with the same words before; adds it if not.
+@overflow(wrap)
+priv fn Twins.has(mut t: Twins, kw: Vec<u64>, sw: Vec<u64>) -> bool {
+    if t.table.len() == 0 { t.table = Vec.filled(1024, 0) }
+    let mask = t.table.len() - 1
+    let w = kw.len()
+    let h: u64 = 0
+    for i in 0..w { h = mix(mix(h, kw[i]), sw[i]) }
+    let at = h & mask
+    while t.table[at] != 0 {
+        let from = (t.table[at].to_u64() - 1) * 2 * w
+        let same = true
+        for i in 0..w {
+            if t.words[from + i] != kw[i] || t.words[from + w + i] != sw[i] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+        at = (at + 1) & mask
+    }
+    for x in kw { t.words.push(x) }
+    for x in sw { t.words.push(x) }
+    t.count += 1
+    t.table[at] = t.count.to_u32()
+    t.used.push(at)
+    if 2 * t.count > mask {
+        t.table = Vec.filled(4 * t.table.len(), 0)
+        t.used.clear()
+        for j in 0..t.count {
+            let g: u64 = 0
+            for i in 0..w { g = mix(mix(g, t.words[2 * w * j + i]), t.words[2 * w * j + w + i]) }
+            let to = g & (t.table.len() - 1)
+            while t.table[to] != 0 { to = (to + 1) & (t.table.len() - 1) }
+            t.table[to] = j.to_u32() + 1
+            t.used.push(to)
+        }
+    }
+    false
 }
 
 /// Adds to the compiled successor how the hash of each permuted form changes: the slots whose old part
@@ -1257,12 +1327,25 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             if r.has_possible { cx.note_possible_step(mut r, place)? }
         } else {
             r.outside = true
-            for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return false } }
+            for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return cx.sooner(mut r)? } }
             r.outside = false
         }
-        for c in list { if r.kinds[c.to_u64()] == IMPLIED && !cx.passes(mut r, c.to_u64(), place)? { return false } }
+        for c in list { if r.kinds[c.to_u64()] == IMPLIED && !cx.passes(mut r, c.to_u64(), place)? { return cx.sooner(mut r)? } }
     }
     true
+}
+
+/// After a violation in the middle of a batch: one that a state in the batch has comes before it.
+priv fn Cx.sooner(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
+    let rep = r.rep.clone()
+    let end = r.end
+    let next = r.next.clone()
+    if cx.flush(mut r)? {
+        r.rep = move rep
+        r.end = end
+        r.next = move next
+    }
+    false
 }
 
 /// Evaluates state-level `_POSSIBLE` predicates on the initial state in `cs`.
@@ -1319,6 +1402,7 @@ priv fn Cx.passes(mut cx: Cx, mut r: Run, c: u64, place: u64) -> bool fails { St
     let beside = r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == IMPLIED
     if !beside && r.memo && r.k.ok.find(c, r.next) != 0 { return true }
     cx.visit(mut r, r.p.id)
+    r.under = r.p.id
     if place == INFINITE {
         cx.enter_next(mut r, beside)
         return cx.judge(mut r, c, beside)?
@@ -1507,6 +1591,7 @@ priv fn Run.spot(r: Run) -> u64 {
 pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     let r = Run.new(memo)
     let nv = cx.vars.len()
+    cx.init_safety(mut r)?
     // Initial states.
     cx.init = true
     cx.sink = SINK_INIT
@@ -1560,7 +1645,6 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0 || r.has_possible
     r.record = cx.plan.live.len() > 0
     r.s.record = r.record
-    cx.init_safety(mut r)?
     cx.layout(mut r)
     r.s.clear_table(total)
     cx.grows = []
@@ -1578,7 +1662,21 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.level = 1
     for i in 0..total {
         for j in 0..cx.ns { cx.cs[3 * j] = codes[i * cx.ns + j] }
-        if !cx.start(mut r)? { return r }
+        let went = try cx.start(mut r)
+        let fine = match move went {
+            .Ok(x) => x
+            .Err(e) => {
+                if e.rc != RESHAPE { cx.stopped(mut r) }
+                fail e
+            }
+        }
+        if !fine {
+            cx.stopped(mut r)
+            cx.queue = r.s.n
+            r.rep.init_generated = cx.generated
+            r.rep.init_distinct = r.s.n
+            return r
+        }
     }
     r.rep.init_generated = total
     r.rep.init_distinct = r.s.n
@@ -1588,7 +1686,20 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     r.fresh = cx.fresh
     r.known = cx.population()
     if cx.fits(r) && !cx.short() { cx.regroup(mut r) } else { cx.refit(mut r)? }
-    let done = cx.levels(mut r)?
+    let ran = try cx.levels(mut r)
+    let done = match move ran {
+        .Ok(all) => {
+            if !all { cx.stopped(mut r) }
+            all
+        }
+        .Err(e) => {
+            if e.rc != RESHAPE {
+                cx.stopped(mut r)
+                cx.tally(r, 0)
+            }
+            fail e
+        }
+    }
     cx.generated = r.p.gen
     cx.distinct = r.s.n
     if done { cx.queue = 0 }
@@ -1618,18 +1729,8 @@ priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
 /// Takes the initial state whose codes are in `cs`. False: a violation was found.
 priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     r.p.gen += 1
+    r.under = INFINITE
     cx.generated = r.p.gen
-    for i in 0..cx.plan.implied_init.len() {
-        let a = cx.plan.implied_init[i]
-        cx.fresh_eval()
-        if !(cx.evalb(a.node, a.fp)?) {
-            r.rep.status = "property"
-            r.rep.name = cx.name(cx.plan.implied_init_names[i])
-            r.rep.msg = "Property ${r.rep.name} is violated by an initial state."
-            r.rep.rc = 13
-            return false
-        }
-    }
     cx.pack(mut r)
     let ok = true
     for c in 0..r.members.len() { if ok && r.kinds[c] == CONSTRAINT { ok = r.k.ok.find(c, r.next) != 0 || cx.judge(mut r, c, false)? } }
@@ -1649,12 +1750,23 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     for c in 0..r.members.len() {
         if r.kinds[c] == INVARIANT && r.k.ok.find(c, r.next) == 0 && !cx.judge(mut r, c, false)? {
             r.rep.msg = "Invariant ${r.rep.name} is violated by the initial state"
-            r.rep.init_generated = cx.generated
             cx.distinct = r.s.n
             return false
         }
     }
-    if r.safety.active { cx.safety_init(mut r, r.s.n - 1)? }
+    for i in 0..cx.plan.implied_init.len() {
+        let a = cx.plan.implied_init[i]
+        r.end = Ending { under: INFINITE, fell: true }
+        cx.fresh_eval()
+        if !(cx.evalb(a.node, a.fp)?) {
+            r.rep.status = "property"
+            r.rep.name = cx.name(cx.plan.implied_init_names[i])
+            r.rep.msg = "Property ${r.rep.name} is violated by an initial state."
+            r.rep.rc = 13
+            return false
+        }
+    }
+    if ok && r.safety.active { cx.safety_init(mut r, r.s.n - 1)? }
     true
 }
 
@@ -1689,7 +1801,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 gen_n(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b)
             }
             if code == GO_DONE {
-                if !cx.flush(mut r)? { return cx.stopped(mut r) }
+                if !cx.flush(mut r)? { return false }
                 if r.p.id == mark {
                     let changed = false
                     if mark == plan {
@@ -1719,7 +1831,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 continue
             }
             if code == GO_DEAD {
-                if !cx.flush(mut r)? { return cx.stopped(mut r) }
+                if !cx.flush(mut r)? { return false }
                 r.rep.status = "deadlock"
                 r.rep.msg = "Deadlock reached."
                 r.rep.rc = 11
@@ -1731,12 +1843,12 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 if r.k.rec[a + 1] + r.k.rec[a + 2] > r.b.need.len() {
                     let fine = try cx.advance(mut r, a, r.k.go.of[spot].to_u64())
                     let how = cx.outcome(mut r, fine)?
-                    if how == 2 { return cx.stopped(mut r) }
+                    if how == 2 { return false }
                     if how == 1 {
-                        if !cx.flush(mut r)? { return cx.stopped(mut r) }
+                        if !cx.flush(mut r)? { return false }
                         cx.refit(mut r)?
                     } else { r.p.j += 1 }
-                } else if !cx.flush(mut r)? { return cx.stopped(mut r) }
+                } else if !cx.flush(mut r)? { return false }
                 if r.stale { r.renew() }
                 continue
             }
@@ -1745,13 +1857,13 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 .Ok(x) => x
                 .Err(e) => {
                     // What was found before the error counts first.
-                    if e.rc != RESHAPE && !cx.flush(mut r)? { return cx.stopped(mut r) }
+                    if e.rc != RESHAPE && !cx.flush(mut r)? { return false }
                     fail e
                 }
             }
-            if how == 2 { return cx.stopped(mut r) }
+            if how == 2 { return false }
             if how == 1 {
-                if !cx.flush(mut r)? { return cx.stopped(mut r) }
+                if !cx.flush(mut r)? { return false }
                 cx.refit(mut r)?
             }
             if r.stale { r.renew() }
@@ -1786,9 +1898,17 @@ priv fn Cx.outcome(mut cx: Cx, mut r: Run, move x: Result<u8, Stop>) -> u8 fails
     }
 }
 
-priv fn Cx.stopped(mut cx: Cx, mut r: Run) -> bool {
-    r.rep.depth += 1
-    false
+/// Takes stock when the search ends early.
+priv fn Cx.stopped(mut cx: Cx, mut r: Run) {
+    if cx.telling { cx.tell(mut r) }
+    // States come in the order of their distance.
+    r.rep.depth = 1
+    let at = if r.s.n > 0 { r.s.parent[r.s.n - 1] } else { NONE }
+    while at != NONE {
+        r.rep.depth += 1
+        at = r.s.parent[at.to_u64()]
+    }
+    cx.reached = r.rep.depth
 }
 
 /// Counters for tuning.

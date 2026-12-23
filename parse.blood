@@ -69,6 +69,15 @@ pub struct Node {
     pub c: u32
 }
 
+/// Where a piece of a specification is.
+@derive(Copy)
+pub struct Span {
+    pub line: u32
+    pub col: u32
+    pub end_line: u32
+    pub end_col: u32
+}
+
 @derive(Copy)
 pub struct Param {
     pub name: u32
@@ -115,10 +124,14 @@ pub struct Module {
     pub constants: Vec<Param>
     pub variables: Vec<u32>
     pub units: Vec<Unit>
+    /// Its nodes are `from..to`.
+    pub from: u32
+    pub to: u32
 }
 
 pub struct Ast {
     pub nodes: Vec<Node>
+    pub spans: Vec<Span>
     pub extra: Vec<u32>
     pub defs: Vec<Def>
     pub insts: Vec<Inst>
@@ -173,7 +186,7 @@ priv const OPS: [OpRow; 88] = [
     OpRow { name: "^^", lo: 14, hi: 14 }, OpRow { name: "\\ast", lo: 13, hi: 13 }
 ]
 
-pub fn Ast.new() -> Ast { Ast { nodes: [], extra: [], defs: [], insts: [], modules: [] } }
+pub fn Ast.new() -> Ast { Ast { nodes: [], spans: [], extra: [], defs: [], insts: [], modules: [] } }
 
 /// Gives every infix operator the fixed id the parser looks its precedence up with.
 pub fn intern_ops(mut names: Names) {
@@ -192,11 +205,11 @@ pub struct Parser {
     limit: u32
 }
 
-priv const END_TOK: Tok = Tok { kind: .Eof, name: 0, at: 0, line: 0, col: 0 }
+priv const END_TOK: Tok = Tok { kind: .Eof, name: 0, at: 0, line: 0, col: 0, end: 0 }
 
 priv fn Parser.peek(p: Parser) -> Tok {
     let t = p.toks[p.pos]
-    if t.col <= p.limit { return Tok { kind: .Eof, name: 0, at: t.at, line: t.line, col: t.col } }
+    if t.col <= p.limit { return Tok { kind: .Eof, name: 0, at: t.at, line: t.line, col: t.col, end: t.end } }
     t
 }
 
@@ -253,7 +266,15 @@ priv fn Parser.loc(p: Parser) -> u32 {
 priv fn Parser.add(mut p: Parser, k: K, loc: u32, a: u32, b: u32, c: u32) -> u32 {
     let at = p.ast.nodes.len().to_u32()
     p.ast.nodes.push(Node { k, loc, a, b, c })
+    let last = if p.pos > 0 { p.toks[p.pos - 1] } else { p.toks[p.pos] }
+    p.ast.spans.push(Span { line: loc / 256, col: loc % 256, end_line: last.line, end_col: last.end })
     at
+}
+
+/// Node `n` starts where token number `first` does.
+priv fn Parser.since(mut p: Parser, n: u32, first: u64) {
+    p.ast.spans[n.to_u64()].line = p.toks[first].line
+    p.ast.spans[n.to_u64()].col = p.toks[first].col
 }
 
 /// Stores a list in `extra` and returns where it starts.
@@ -279,6 +300,7 @@ priv fn is_unary_op_sym(s: str) -> bool {
 }
 
 pub fn Parser.expr(mut p: Parser, min: u8) -> u32 fails { SyntaxErr } {
+    let first = p.pos
     let lhs = p.unary()?
     loop {
         let t = p.peek()
@@ -310,6 +332,7 @@ pub fn Parser.expr(mut p: Parser, min: u8) -> u32 fails { SyntaxErr } {
         } else {
             lhs = p.call(loc, t.name, [lhs, rhs])
         }
+        p.since(lhs, first)
     }
     lhs
 }
@@ -345,11 +368,12 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxErr } {
             return p.call(loc, op, [arg])
         }
     }
+    let first = p.pos
     let base = p.primary()?
-    p.postfix(base)?
+    p.postfix(base, first)?
 }
 
-priv fn Parser.postfix(mut p: Parser, base: u32) -> u32 fails { SyntaxErr } {
+priv fn Parser.postfix(mut p: Parser, base: u32, first: u64) -> u32 fails { SyntaxErr } {
     let e = base
     loop {
         let t = p.peek()
@@ -381,6 +405,7 @@ priv fn Parser.postfix(mut p: Parser, base: u32) -> u32 fails { SyntaxErr } {
         } else {
             break
         }
+        p.since(e, first)
     }
     e
 }
@@ -1000,7 +1025,7 @@ priv fn Parser.skip_theorem(mut p: Parser, col: u32) {
 priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
     if p.toks[p.pos].kind != .ModuleStart { fail p.error("---- MODULE") }
     p.pos += 1
-    let m = Module { name: p.ident()?, extends: [], constants: [], variables: [], units: [] }
+    let m = Module { name: p.ident()?, extends: [], constants: [], variables: [], units: [], from: p.ast.nodes.len().to_u32(), to: 0 }
     if p.toks[p.pos].kind == .Dashes { p.pos += 1 }
     if p.eat("EXTENDS") {
         loop {
@@ -1085,6 +1110,7 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
             fail p.error("a definition or declaration")
         }
     }
+    m.to = p.ast.nodes.len().to_u32()
     let at = p.ast.modules.len().to_u32()
     p.ast.modules.push(move m)
     at

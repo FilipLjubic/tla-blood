@@ -9,6 +9,28 @@ priv fn json_str(s: str) -> str {
     out
 }
 
+priv fn Cx.report_json(cx: Cx, rep: Report) -> str {
+    let out: str = "{\"status\":${json_str(rep.status)}"
+    if rep.name.len() > 0 { out.push(",\"name\":${json_str(rep.name)}") }
+    if rep.msg.len() > 0 { out.push(",\"message\":${json_str(rep.msg)}") }
+    out.push(",\"generated\":${cx.generated},\"distinct\":${cx.distinct},\"queue\":${cx.queue},\"depth\":${rep.depth},\"init_generated\":${rep.init_generated},\"init_distinct\":${rep.init_distinct}}\n")
+    out
+}
+
+/// What TLC prints, for people and for tools that read its output.
+priv fn Cx.report_text(cx: Cx, rep: Report) -> str {
+    let out: str = cx.printed.clone()
+    if rep.rc == 0 { out.push("Model checking completed. No error has been found.\n") } else {
+        out.push("Error: ${rep.msg}${if rep.msg.ends_with("by the initial state") { ":" } else if rep.msg.ends_with(".") || rep.rc != 12 { "" } else { "." }}\n")
+    }
+    out.push(cx.tale)
+    if cx.generated > 0 {
+        out.push("${cx.generated} states generated, ${cx.distinct} distinct states found, ${cx.queue} states left on queue.\n")
+        out.push("The depth of the complete state graph search is ${rep.depth}.\n")
+    }
+    out
+}
+
 priv struct Args {
     cfg: str
     spec: str
@@ -60,7 +82,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
             .Ok(x) => {
                 if x.rep.rc == 0 && cx.plan.live.len() > 0 { cx.check_live(mut x)? }
                 if x.rep.rc == 0 { cx.finish_checks(mut x)? }
-                cx.printed = cx.stats(x)
+                if a.stats { cx.tale = cx.stats(x) }
                 return x.rep.clone()
             }
             .Err(e) => {
@@ -76,6 +98,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     if a.cfg == "" { a.cfg = "${a.spec[0..a.spec.len() - 4]}.cfg" }
     let cx = Cx.new()
     cx.env = std.sys.Env.vars()
+    cx.telling = !a.json
     let rep = Report.new()
     match move read_file(a.cfg) {
         .Some(text) => {
@@ -84,6 +107,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
                 .Ok(x) => { rep = move x }
                 .Err(e) => {
                     rep.rc = e.rc
+                    rep.depth = cx.reached
                     rep.msg = e.msg.clone()
                     rep.status = if e.rc == 10 { "assumption" } else if e.rc == 14 { "assertion" } else if e.rc == 77 { "tautology" } else if e.rc == 150 { "parse_error" } else if e.rc == 151 { "config_error" } else { "runtime_error" }
                 }
@@ -95,11 +119,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
             rep.msg = "Cannot read ${a.cfg}"
         }
     }
-    let out: str = "{\"status\":${json_str(rep.status)}"
-    if rep.name.len() > 0 { out.push(",\"name\":${json_str(rep.name)}") }
-    if rep.msg.len() > 0 { out.push(",\"message\":${json_str(rep.msg)}") }
-    out.push(",\"generated\":${cx.generated},\"distinct\":${cx.distinct},\"queue\":${cx.queue},\"depth\":${rep.depth},\"init_generated\":${rep.init_generated},\"init_distinct\":${rep.init_distinct}}\n")
-    if a.stats { out.push(cx.printed) }
+    let out: str = if a.json { cx.report_json(rep) } else { cx.report_text(rep) }
+    if a.json && a.stats { out.push(cx.tale) }
     std.sys.Stdio.write_out(out)?
     std.os.exit(rep.rc.to_u8())
 }
