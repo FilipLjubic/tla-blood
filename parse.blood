@@ -136,6 +136,8 @@ pub struct Ast {
     pub defs: Vec<Def>
     pub insts: Vec<Inst>
     pub modules: Vec<Module>
+    /// Names declared RECURSIVE.
+    pub recursive: Vec<u32>
 }
 
 @derive(Copy)
@@ -186,7 +188,7 @@ priv const OPS: [OpRow; 88] = [
     OpRow { name: "^^", lo: 14, hi: 14 }, OpRow { name: "\\ast", lo: 13, hi: 13 }
 ]
 
-pub fn Ast.new() -> Ast { Ast { nodes: [], spans: [], extra: [], defs: [], insts: [], modules: [] } }
+pub fn Ast.new() -> Ast { Ast { nodes: [], spans: [], extra: [], defs: [], insts: [], modules: [], recursive: [] } }
 
 /// Gives every infix operator the fixed id the parser looks its precedence up with.
 pub fn intern_ops(mut names: Names) {
@@ -849,7 +851,8 @@ priv fn Parser.brackets(mut p: Parser, loc: u32) -> u32 fails { SyntaxErr } {
 
 priv fn Parser.skip_recursive(mut p: Parser) fails { SyntaxErr } {
     loop {
-        let _ = p.declared()?
+        let d = p.declared()?
+        p.ast.recursive.push(d.name)
         if p.eat(",") { continue }
         break
     }

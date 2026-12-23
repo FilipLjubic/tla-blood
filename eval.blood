@@ -3122,6 +3122,14 @@ priv fn Cx.is_in_node(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop 
         return b == 1
     }
     if y.op == .Cup {
+        if y.lvl == 0 {
+            let (sp, base) = (cx.sp, cx.v.tmp.len())
+            let l = try cx.eval(y.a, fp)
+            let r = try cx.eval(y.b, fp)
+            cx.sp = sp
+            cx.v.tmp.truncate(base)
+            if l is .Ok(s) { if r is .Ok(t) { if cx.v.listed(s) && cx.v.listed(t) { return cx.is_among(e, cx.union2(s, t)?)? } } }
+        }
         let a = cx.alts()
         let r = cx.is_in_node(e, y.a, fp)?
         if !r {
@@ -3233,6 +3241,14 @@ priv fn Cx.is_in_parts(mut cx: Cx, e: u64, y: Ir, fp: u64, x: Stop) -> bool fail
             if cx.v.kind(c) != O_SEQ { return false }
             for i in 0..cx.v.obj(c).n.to_u64() { if !cx.is_in_node(cx.v.data[cx.v.obj(c).at + i], cx.xs[y.b.to_u64()], fp)? { return false } }
             true
+        }
+        .SetOf => {
+            // Elements that cannot be ordered: one after the other.
+            let c = cx.canon(e)?
+            let all: Vec<u64> = []
+            for i in 0..y.b.to_u64() { all.push(cx.evalc(cx.xs[y.a.to_u64() + i], fp)?) }
+            for s in all { if cx.v.eq(s, c)? { return true } }
+            false
         }
         .Diff => cx.is_in_node(e, y.a, fp)? && !cx.is_in_node(e, y.b, fp)?
         .Cap => cx.is_in_node(e, y.a, fp)? && cx.is_in_node(e, y.b, fp)?

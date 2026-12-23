@@ -424,6 +424,7 @@ priv fn Cx.step_in(mut cx: Cx, vals: [u64]) -> Mid fails { Stop } {
             let (slot, keep, set) = cx.w[i]
             let c = 3 * slot.to_u64()
             cx.cs[c] = cx.cs[c] & keep | set
+            cx.cs[c + 2] = if cx.chunk[slot.to_u64()] != NONE { cx.cs[c] ^ cx.cs[c + 1] } else if cx.cs[c] == cx.cs[c + 1] { 0 } else { 1 }
         }
         cx.w.truncate(w)
         cx.wstart = start

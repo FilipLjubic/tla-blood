@@ -1843,6 +1843,21 @@ priv fn Cx.heavy(cx: Cx, n: u32) -> bool {
     }
 }
 
+/// Whether one of the definitions being looked at since operator `o` may be used before its end.
+priv fn Cx.declared_cycle(cx: Cx, o: u32) -> bool {
+    let k = cx.ready_stack.len()
+    while k > 0 {
+        k -= 1
+        let d = cx.ops[cx.ready_stack[k].to_u64()].def
+        if d != NONE {
+            if cx.ast.defs[d.to_u64()].fcn { return true }
+            for x in cx.ast.recursive { if x == cx.ast.defs[d.to_u64()].name { return true } }
+        }
+        if cx.ready_stack[k] == o { return d == NONE }
+    }
+    true
+}
+
 priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
     let op0 = cx.ops[o.to_u64()]
     let selfref = op0.def != NONE && cx.ast.defs[op0.def.to_u64()].fcn && cx.ast.defs[op0.def.to_u64()].selfref
@@ -1869,6 +1884,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     if !forced || selfref { cx.ready(o)? }
     let op = cx.ops[o.to_u64()]
     if op.state == 1 && !forced {
+        if !cx.declared_cycle(o) { return stop(150, "Unknown operator: `${cx.name(cx.ast.defs[op.def.to_u64()].name)}' (${cx.at(n)})")? }
         cx.ops[o.to_u64()].fl = cx.ops[o.to_u64()].fl | FL_REC
         for idx in 0..cx.ready_stack.len() {
             if cx.ready_stack[idx] == o && idx + 1 < cx.ready_stack.len() {

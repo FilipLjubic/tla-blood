@@ -915,35 +915,55 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for x in 0..r.members[c].len() {
         let i = r.members[c][x]
-        let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
-            Stop { rc, msg } => {
-                r.end = Ending { under: r.under, fell: true }
-                fail Stop { rc: if rc == 75 && kind == INVARIANT && !r.outside && r.rep.depth > 0 { 76 } else { rc }, msg: msg.clone() }
-            }
-        }
-        if !beside { cx.note(mut r, i.to_u64()) }
-        if cx.impure { keep = false }
-        if !good {
-            if kind == INVARIANT || kind == IMPLIED { r.end = Ending { under: r.under, fell: true } }
-            if kind == INVARIANT {
-                let name = cx.name(r.checks[i.to_u64()].name)
-                r.rep.msg = "Invariant $name is violated."
-                r.rep.name = name
-                r.rep.status = "invariant"
-                r.rep.rc = 12
-            } else if kind == IMPLIED {
-                let name = cx.name(r.checks[i.to_u64()].name)
-                r.rep.status = "action_property"
-                r.rep.msg = "Action property $name is violated."
-                r.rep.name = name
-                r.rep.rc = 13
-            }
-            return false
-        }
+        let got = try cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo)
+        if got is .Ok(true) {
+            if !beside { cx.note(mut r, i.to_u64()) }
+            if cx.impure { keep = false }
+        } else { return cx.at_fault(mut r, i.to_u64(), beside, move got)? }
         if keep { cx.masks(mut r, false) }
     }
     if keep { r.k.ok.put(c, r.next, r.rm, 1) }
     true
+}
+
+/// Check `i` came out as `got`, which is not true. Checks are taken in an order of their own, so that what
+/// counts is the first formula of the same kind that fails as they are written; it is left in `rep`.
+priv fn Cx.at_fault(mut cx: Cx, mut r: Run, i: u64, beside: bool, move got: Result<bool, Stop>) -> bool fails { Stop } {
+    let kind = r.checks[i].kind
+    let model = kind == CONSTRAINT || kind == ACT_CONSTRAINT
+    if model && got is .Ok(_) { return false }
+    let name = r.checks[i].name
+    let all = if kind == INVARIANT { cx.plan.invs.clone() } else if kind == IMPLIED { cx.plan.implied.clone() } else if kind == CONSTRAINT { cx.plan.constraints.clone() } else { cx.plan.act_constraints.clone() }
+    let names: Vec<u32> = if kind == INVARIANT { cx.plan.inv_names.clone() } else if kind == IMPLIED { cx.plan.implied_names.clone() } else { [] }
+    let once = false
+    for a in all { if cx.ir[a.node.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { once = true } }
+    if !once {
+        for j in 0..all.len() {
+            let again = try cx.holds(all[j], 0, beside, false)
+            if again is .Ok(true) { continue }
+            got = move again
+            if !model { name = names[j] }
+            break
+        }
+    }
+    if !model || got is .Err(_) { r.end = Ending { under: r.under, fell: true } }
+    match move got {
+        .Err(e) => { fail Stop { rc: if e.rc == 75 && kind == INVARIANT && !r.outside && r.rep.depth > 0 { 76 } else { e.rc }, msg: e.msg.clone() } }
+        .Ok(_) => {}
+    }
+    if model { return false }
+    let title = cx.name(name)
+    r.rep.name = title.clone()
+    if kind == INVARIANT {
+        r.rep.msg = "Invariant $title is violated."
+        r.rep.status = "invariant"
+        r.rep.rc = 12
+    } else {
+        r.rep.status = "action_property"
+        r.rep.msg = "Action property $title is violated."
+        r.rep.rc = 13
+    }
+    false
 }
 
 /// Keeps where the first `n` steps of the batch lead.
@@ -1371,10 +1391,11 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
         // Its first cache would be the one of the first check that is no invariant.
         let step = if steps == 0 { INFINITE } else { steps - 1 }
         let plain = if asks > 0 { r.k.needs[at].to_u64() } else { 0 }
-        for j in 0..asks {
+        for j in 0..2 * asks {
             if !ok { break }
-            let c = r.k.needs[at + 2 + j].to_u64()
-            if r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == CONSTRAINT { ok = cx.passes(mut r, c, place, if step == INFINITE { step } else { step + j - plain })? }
+            let (i, kind) = if j < asks { (j, CONSTRAINT) } else { (j - asks, ACT_CONSTRAINT) }
+            let c = r.k.needs[at + 2 + i].to_u64()
+            if r.kinds[c] == kind { ok = cx.passes(mut r, c, place, if step == INFINITE { step } else { step + i - plain })? }
         }
         if ok {
             let (lo, hi) = if turn != 0 && !cells {
@@ -1569,8 +1590,8 @@ priv fn Cx.key_here(mut cx: Cx, mut r: Run) -> (u64, u64) fails { Stop } {
 /// The view of the smallest permuted form of the state in `cs`, given the view of the state itself.
 priv fn Cx.least_view(mut cx: Cx, r: Run, view: u64) -> u64 fails { Stop } {
     let own: Vec<u64> = []
-    for v in 0..cx.vars.len() {
-        let x = cx.var_value(v, false)?
+    for v in r.sym.order {
+        let x = cx.var_value(v.to_u64(), false)?
         own.push(if x & 7 < T_OBJ { x } else { cx.canon(x)? })
     }
     let best = own.clone()
@@ -1727,7 +1748,10 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
         cx.misfit = NONE
         return stop(RESHAPE, "room")?
     }
-    if cx.plan.view.node != NONE && cx.plan.symmetry != UNDEF { r.sym.perms = cx.group(cx.plan.symmetry)? }
+    if cx.plan.view.node != NONE && cx.plan.symmetry != UNDEF {
+        r.sym.perms = cx.group(cx.plan.symmetry)?
+        r.sym.order = cx.hash_order()
+    }
     r.k.viewed = cx.plan.view_vars.len() > 0 && r.sym.perms.len() == 0
     r.keyed = cx.plan.view.node != NONE && !r.k.viewed || cx.plan.view.node == NONE && cx.plan.symmetry != UNDEF
     if cx.plan.view.node != NONE {

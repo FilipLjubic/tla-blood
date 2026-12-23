@@ -376,7 +376,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
                     return TRUE
                 }
                 if !n.starts_with("s:") { return TRUE }
-            } else if k & 7 != T_INT { return err("The first argument of TLCSet should be a nonnegative integer or a string, but instead it is ${cx.show(k)}")? }
+            } else if k & 7 != T_INT || k.to_i64() < 0 { return err("The first argument of TLCSet should be a nonnegative integer or a string, but instead it is ${cx.show(k)}")? }
             cx.set_register(k, r)
             TRUE
         }

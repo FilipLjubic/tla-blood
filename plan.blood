@@ -352,7 +352,7 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
             continue
         }
         // With a view the instances cannot be grouped, so that many small ones are not worth it.
-        if x.op == .Any && x.lvl > 1 && (cx.plan.view.node == NONE) {
+        if x.op == .Any && x.lvl > 1 && (cx.plan.view.node == NONE || x.b == 1) {
             if cx.fixed_binder(x, p.fp)? {
                 let frames = cx.spread_first(x, p.fp, p.size)?
                 if out.len() + frames.len() <= most {
@@ -361,14 +361,14 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
                     for f in frames {
                         let more = left.clone()
                         more.push(Part { node: n, size: p.size, fp: f, item: NONE })
-                        cx.split_parts(rebound(done, p.fp, f), more, most, of, mut out)?
+                        cx.split_parts(rebound(done, p.fp, f), more, if cx.plan.view.node != NONE { 0 } else { most }, of, mut out)?
                     }
                     cx.within_any -= 1
                     return
                 }
             }
             let sifts: Vec<u32> = []
-            let from = cx.sifts_fixed(x, p.fp, p.size, mut sifts)?
+            let from = if cx.plan.view.node != NONE { UNDEF } else { cx.sifts_fixed(x, p.fp, p.size, mut sifts)? }
             if from != UNDEF && out.len() + cx.v.card(from)? <= most {
                 let n = cx.fewer(p.node)
                 for j in 0..cx.v.card(from)? {

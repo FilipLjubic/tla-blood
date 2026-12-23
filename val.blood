@@ -1231,6 +1231,9 @@ pub fn Vals.nth(mut v: Vals, s: u64, i: u64) -> u64 fails { Stop } {
     v.set_at(e, i)
 }
 
+/// Whether `s` is a set that is kept as a list or a range.
+pub fn Vals.listed(v: Vals, s: u64) -> bool { s & 7 == T_OBJ && (v.objs[s >> 3].kind == O_SET || v.objs[s >> 3].kind == O_RANGE) }
+
 pub fn Vals.member(mut v: Vals, e0: u64, s: u64) -> bool fails { Stop } {
     let k = v.kind(s)
     if !is_set_kind(k) { return stop(75, "Attempted to check if ${v.show(e0)} is an element of ${v.show(s)}, which is not a set")? }
