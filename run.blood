@@ -262,14 +262,20 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     if short { cx.stretch() }
     if short && r.symmetric { cx.map_slots(mut r.sym)? }
     cx.layout(mut r)
+    // Neighbouring fields that move by the same distance move together.
+    let moves: Vec<(u64, u64, u64, u64)> = []
+    for i in 0..word.len() {
+        if width[i] == 0 { continue }
+        let (from, to) = (word[i].to_u64(), r.s.word[i].to_u64())
+        let by = (r.s.off[i] + 64 - off[i]).to_u64() & 63
+        let bits = ((1u64 << width[i]) - 1) << off[i]
+        let last = moves.len()
+        if last > 0 && moves[last - 1].0 == from && moves[last - 1].1 == to && moves[last - 1].2 == by { moves[last - 1].3 = moves[last - 1].3 | bits } else { moves.push((from, to, by, bits)) }
+    }
     r.s.data = Vec.with_capacity((r.s.n + 1024) * r.s.w)
     for id in 0..r.s.n {
         for i in 0..r.s.w { r.next[i] = 0 }
-        for i in 0..word.len() {
-            let c = (old[id * w + word[i].to_u64()] >> off[i]) & ((1u64 << width[i]) - 1)
-            let to = r.s.word[i].to_u64()
-            r.next[to] = r.next[to] | c << r.s.off[i]
-        }
+        for (from, to, by, bits) in moves { r.next[to] = r.next[to] | (old[id * w + from] & bits).rotate_left(by) }
         for i in 0..r.s.w { r.s.data.push(r.next[i]) }
     }
     if !r.keyed { cx.reindex(mut r) }
