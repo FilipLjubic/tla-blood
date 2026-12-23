@@ -3521,14 +3521,10 @@ priv fn Cx.var_value_r(mut cx: Cx, v: u64, next: bool) -> u64 {
         }
         return x
     }
-    if v >= cx.var_shape.len() {
-        // ENABLED in Init, before there are any shapes.
-        if v >= cx.prior.len() {
-            let vname = if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }
-            return cx.v.set_err(75, "In evaluation, the variable $vname is undefined")
-        }
-        let x = cx.prior[v]
-        return if x == UNDEF { cx.v.set_err(75, "In evaluation, the variable ${cx.name(cx.vars[v])} is undefined") } else { x }
+    if cx.prior_all || v >= cx.var_shape.len() {
+        // ENABLED under a prime, or in Init, before there are any shapes.
+        let x = if v < cx.prior.len() { cx.prior[v] } else { UNDEF }
+        return if x == UNDEF { cx.v.set_err(75, "In evaluation, the variable ${if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }} is undefined") } else { x }
     }
     cx.shape_value_r(cx.var_shape[v], next)
 }

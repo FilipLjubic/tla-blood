@@ -1061,10 +1061,36 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     let nxt = cx.nxt.clone()
     let (sink, given, primed, init, tests) = (cx.sink, cx.given, cx.primed, cx.init, cx.tests.on)
     let left = cx.left
+    let prior = cx.prior.clone()
+    let prior_all = cx.prior_all
+    let epoch = cx.epoch
+    let saved_max_link = cx.v.rec_max_link
+    let saved_gen = cx.v.rec_gen
     if init {
         if tests { for v in 0..nxt.len() { if nxt[v] != UNDEF { cx.tests.look(v) } } }
         cx.tests.on = false
         cx.prior = nxt.clone()
+    } else if primed {
+        let nv = cx.vars.len()
+        let p: Vec<u64> = []
+        for v in 0..nv {
+            let val = if given {
+                cx.shape_value(cx.var_shape[v], true)?
+            } else if v < nxt.len() {
+                let x = nxt[v]
+                if x != UNDEF && x & 7 == T_LAZY {
+                    if lazy_kind(x) < 2 && cx.shapes[lazy_id(x)].leaf {
+                        cx.shape_value(lazy_id(x).to_u32(), false)?
+                    } else {
+                        cx.force(x)?
+                    }
+                } else { x }
+            } else { UNDEF }
+            p.push(val)
+        }
+        cx.prior = move p
+        cx.prior_all = true
+        cx.moved_on()
     }
     let plain = cx.bound()
     let total = cx.vars.len() + cx.vvars_n
@@ -1082,6 +1108,13 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.given = given
     cx.primed = primed
     cx.init = init
+    cx.prior = move prior
+    cx.prior_all = prior_all
+    if primed {
+        cx.epoch = epoch
+        cx.v.rec_max_link = saved_max_link
+        cx.v.rec_gen = saved_gen
+    }
     cx.tests.on = tests
     cx.tests.plain = plain
     match move r {

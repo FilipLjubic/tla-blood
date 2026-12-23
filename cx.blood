@@ -209,6 +209,8 @@ pub struct Cx {
     /// Slots whose definition got its value since a variable was assigned in Init, with the definition.
     /// What Init has assigned so far, while it evaluates ENABLED.
     pub prior: Vec<u64>
+    /// Unprimed variables are read from `prior` (for primed ENABLED).
+    pub prior_all: bool
     /// The states that the action compositions which are on started from.
     pub mids: Vec<Mid>
     /// Whether the current state is a halfway one, which values must not refer to.
@@ -347,7 +349,7 @@ pub fn Cx.new() -> Cx {
         },
         sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], cut: false, src: [], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
-        insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0, root_mod: 0,
+        insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0, root_mod: 0, prior_all: false,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, deep: 0, deepest: 512, ready_stack: [], ready_back: NONE,
         st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], marks: [], picks: [], want: [], entries: no_entries(), primed: false, given: false, init: false, nxt: [], prior: [], mids: [], within: false, over: false, ghosts: 0, times: 1, extra: 0, veiled: false, trail: [], tests: Tests.new(), left: 0, impure: false, conts: [], parts: [], sets: [], patches: [], grows: [], within_any: 0,
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
