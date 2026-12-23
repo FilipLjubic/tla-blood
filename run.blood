@@ -59,6 +59,10 @@ pub struct Run {
     puts: Vec<Vec<u32>>
     looks0: Vec<Vec<u32>>
     puts0: Vec<Vec<u32>>
+    /// For each slot the instances with a mask for it in `looks0` and `puts0`, and all that have masks.
+    look_by: Vec<u64>
+    put_by: Vec<u64>
+    watched: u64
     /// The cells that instances leave parts of their successors to: which, their roots, and where those of
     /// each set in `Cx.sets` begin. What they all write for the current state.
     cells: Vec<(u32, u32)>
@@ -147,7 +151,7 @@ priv fn Run.new(memo: bool) -> Run {
             w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), step: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), end: Ending { under: INFINITE, fell: false }, trail: [], under: INFINITE, ckeep: [], twins: Twins { words: [], count: 0, table: [], used: [] }, cput: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], look_by: [], put_by: [], watched: 0, cells: [], croots: [], cfrom: Map.new(), end: Ending { under: INFINITE, fell: false }, trail: [], under: INFINITE, ckeep: [], twins: Twins { words: [], count: 0, table: [], used: [] }, cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], path: [], places: [], outer: [], kw: [], sw: [], reads: [], asks: [], ids: [], seats: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
@@ -502,6 +506,13 @@ priv fn Run.ask(mut r: Run, i: u32) {
     r.k.bit.push(if r.k.nap && i < 64 { 1u64 << i } else { 0 })
 }
 
+/// For each of `ns` slots the lines of `by` that have something there.
+priv fn by_slot(by: Vec<Vec<u32>>, ns: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(ns, 0)
+    for i in 0..by.len() { for s in 0..by[i].len() { if s < ns && by[i][s] != 0 { out[s] = out[s] | 1u64 << i.to_u32() } } }
+    out
+}
+
 /// Decides whether steps to known states are worth leaving out, and takes what the instances have looked at
 /// and changed so far as all they do. `moved` tells that they have new numbers.
 priv fn Cx.nap(mut cx: Cx, mut r: Run, lo: u64, hi: u64, moved: bool) {
@@ -515,22 +526,50 @@ priv fn Cx.nap(mut cx: Cx, mut r: Run, lo: u64, hi: u64, moved: bool) {
         r.looks0.push(r.looks[i].clone())
         r.puts0.push(r.puts[i].clone())
     }
+    r.look_by = by_slot(r.looks0, cx.ns)
+    r.put_by = by_slot(r.puts0, cx.ns)
+    r.watched = if r.looks0.len() == 64 { INFINITE } else { (1u64 << r.looks0.len().to_u32()) - 1 }
     if !r.k.nap || old && !moved { return }
     r.k.from = lo
     r.k.mask = Vec.filled(2 * (hi - lo), 0)
     r.s.rest = Vec.filled(2 * (r.s.n - hi), 0)
 }
 
-/// The instances that do not notice when the slots in `fix` are looked at and those in `wr` are changed.
-priv fn Cx.unaware(cx: Cx, r: Run) -> u64 {
+/// The instances among `some` that have any of `bits` of slot `s` in their masks `by`.
+@inline
+priv fn those(by: Vec<Vec<u32>>, some: u64, s: u64, bits: u32) -> u64 {
     let out: u64 = 0
-    for i in 0..r.looks0.len() {
-        let free = true
-        for s in 0..r.puts0[i].len() { if r.puts0[i][s] & (r.fix[s] | r.wr[s]) != 0 { free = false } }
-        for s in 0..r.looks0[i].len() { if r.looks0[i][s] & r.wr[s] != 0 { free = false } }
-        if free { out = out | 1u64 << i.to_u32() }
+    let left = some
+    while left != 0 {
+        let i = left.trailing_zeros()
+        if s < by[i].len() && by[i][s] & bits != 0 { out = out | left & (~left + 1) }
+        left = left & (left - 1)
     }
     out
+}
+
+/// The instances that change what `path` looks at.
+@overflow(wrap)
+priv fn Run.disturbing(r: Run, path: Vec<(u32, u32)>) -> u64 {
+    let out: u64 = 0
+    for (e, _) in path {
+        let s = e.to_u64() / 3
+        if e % 3 == 0 && s < r.put_by.len() { out = out | those(r.puts0, r.put_by[s] & ~out, s, r.fix[s]) }
+    }
+    out
+}
+
+/// The instances that do not notice the change written at `lv[p..]`, besides those in `bad`.
+@overflow(wrap)
+priv fn Cx.unaware(cx: Cx, r: Run, bad: u64, p: u64, n: u64) -> u64 {
+    let out = bad
+    for j in 0..n {
+        let s = cx.trees.lv[p + 3 * j].to_u64()
+        if s >= r.put_by.len() { continue }
+        out = out | those(r.puts0, r.put_by[s] & ~out, s, r.wr[s])
+        out = out | those(r.looks0, r.look_by[s] & ~out, s, r.wr[s])
+    }
+    r.watched & ~out
 }
 
 /// Adds `m` to entry `s` of `v`.
@@ -1069,6 +1108,8 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     let sw = std.mem.replace(mut r.sw, [])
     // Successors that are the same are taken once, but all count as generated.
     let once_each = count > 1 && !r.pair && !r.has_possible && !cx.can_halt
+    let skips = r.k.nap && pure && cells == NONE
+    let bad = if skips && count > 0 { r.disturbing(path) } else { 0u64 }
     if once_each { r.twins.reset() }
     for _ in 0..count {
         let n = cx.trees.lv[p].to_u64()
@@ -1095,7 +1136,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
             let need = if once && r.memo || cells != NONE { cx.needs_all(mut r, p, n, cells) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
             let outside = need & OUT != 0 && need & STEP == 0
-            let others = if r.k.nap && pure && cells == NONE && !r.at_risk(need) { cx.unaware(r) } else { 0u64 }
+            let others = if skips && !r.at_risk(need) { cx.unaware(r, bad, p, n) } else { 0u64 }
             if need & OUT != 0 { inside = false }
             if outside { need = need & 0xffff_ffff } else if need & (OUT | EDGE) != 0 { care = true }
             // With each successor goes the first of its caches in `Kern.step`, plus one.
