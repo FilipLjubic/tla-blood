@@ -302,7 +302,7 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
 
 @inline(always)
 @overflow(wrap)
-priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32], mut bs: [u64], nap: bool) -> u32 {
+priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32], mut bs: [u64], nap: bool) -> u32 requires bn.len <= bv.len && bn.len <= bp.len && (!nap || 2 * bn.len <= bs.len) {
     let bit = k.bit.view_of()
     let mask = k.mask.view_of()
     let done = p.done
@@ -463,7 +463,7 @@ priv fn gen_n1_as(
     k: Kern, data: [u64], dead: bool, mut p: Pos,
     mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64],
     nap: bool, view: bool,
-) -> u32 {
+) -> u32 requires bn.len <= bv.len && bn.len <= bp.len && bn.len <= blo.len && bn.len <= bhi.len && (!nap || 2 * bn.len <= bs.len) {
     let bit = k.bit.view_of()
     let mask = k.mask.view_of()
     let vm0 = k.vm[0]
@@ -614,7 +614,7 @@ priv fn gen_n2_as(
     k: Kern, data: [u64], dead: bool, mut p: Pos,
     mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64],
     nap: bool, view: bool,
-) -> u32 {
+) -> u32 requires 2 * bn.len <= bv.len && bn.len <= bp.len && bn.len <= blo.len && bn.len <= bhi.len && (!nap || 2 * bn.len <= bs.len) {
     let bit = k.bit.view_of()
     let mask = k.mask.view_of()
     let vm0 = k.vm[0]
@@ -1341,8 +1341,8 @@ priv fn add_n(
             let k = table[2 * h]
             let e = table[2 * h + 1]
             let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
-            let hit = if e == 0 { false } else { diff == 0 }
-            bat[i] = if hit { std.u64.MAX } else { h }
+            let empty: u64 = if e == 0 { 1 } else { 0 }
+            bat[i] = if (diff | empty) == 0 { std.u64.MAX } else { h }
         }
     } else {
         for i in 0..n {
@@ -1352,9 +1352,9 @@ priv fn add_n(
             let k = table[2 * h]
             let e = table[2 * h + 1]
             let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
-            let hit = if e == 0 { false } else { diff == 0 }
+            let empty: u64 = if e == 0 { 1 } else { 0 }
             bids[i] = (e & 0xffff_ffff).to_u32() - 1
-            bat[i] = if hit { std.u64.MAX } else { h }
+            bat[i] = if (diff | empty) == 0 { std.u64.MAX } else { h }
         }
     }
     let have = old
