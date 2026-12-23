@@ -55,6 +55,8 @@ pub enum K {
     Bind
     /// Same, for a `<<x, y>>` pattern.
     BindTup
+    /// `a` = label name, `b` = body node, `c` = head node (.Name or .Call).
+    Label
 }
 
 @derive(Copy)
@@ -504,14 +506,42 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxErr } {
         }
         .Ident => {
             let e = p.name_or_call()?
-            if p.eat("::") { return p.expr(0)? }
+            if p.eat("::") {
+                let lname = p.ast.nodes[e.to_u64()].a
+                let body = p.expr(0)?
+                return p.add(.Label, loc, lname, body, e)
+            }
             if !p.is_sym("!") { return e }
             let parts: Vec<u32> = [e]
             while p.is_sym("!") {
                 let n = p.ahead(1)
-                if n.kind == .Num || (n.kind == .Sym && (p.ahead_is(1, ":") || p.ahead_is(1, "@"))) {
+                if n.kind == .Num || (n.kind == .Sym && (p.ahead_is(1, ":") || p.ahead_is(1, "@") || p.ahead_is(1, "<<") || p.ahead_is(1, ">>"))) {
                     p.pos += 2
                     parts.push(p.add(if n.kind == .Num { .Num } else { .Name }, loc, n.name, 0, 0))
+                    continue
+                }
+                if p.ahead_is(1, "(") {
+                    p.pos += 2
+                    let outer = p.limit
+                    p.limit = 0
+                    let args = p.exprs_until(")")?
+                    p.limit = outer
+                    parts.push(p.call(loc, p.names.id("("), args))
+                    continue
+                }
+                if p.ahead_is(1, "-") && p.ahead_is(2, ".") {
+                    p.pos += 3
+                    let op = p.names.id("-.")
+                    if p.is_sym("(") {
+                        p.pos += 1
+                        let outer = p.limit
+                        p.limit = 0
+                        let args = p.exprs_until(")")?
+                        p.limit = outer
+                        parts.push(p.call(loc, op, args))
+                    } else {
+                        parts.push(p.add(.Name, loc, op, 0, 0))
+                    }
                     continue
                 }
                 p.pos += 1
