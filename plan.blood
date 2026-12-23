@@ -700,7 +700,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         for i in 0..x.b.to_u64() { cx.spec_part(cx.xs[x.a.to_u64() + i], fp, size)? }
         return
     }
-    if cx.preset(n) && cx.granted(n, fp, "value", cx.cfg.spec)? { return }
+    if x.lvl == 0 && cx.granted(n, fp, "value", cx.cfg.spec)? { return }
     if x.lvl <= 1 {
         cx.plan.init.push(act_of(n, size, fp))
         return
@@ -742,7 +742,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
         cx.plan.fair_raw.push(act_of(n, size, fp))
         return
     }
-    stop<()>(150, "The specification has a part of a form that is not supported")?
+    stop<()>(151, "TLC cannot handle this conjunct of the spec:")?
 }
 
 /// Whether the formula `n` that the configuration names is a constant and TRUE. Any other constant is refused.
@@ -756,6 +756,7 @@ priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fa
     match move r {
         .Ok(v) => {
             if v == vbool(true) { return true }
+            if v != vbool(false) { return stop(75, "TLC expected a boolean value, but did not find one. ${cx.show(v)}")? }
             stop(151, "The $what of ${cx.name(name)} is equal to ${cx.show(v)}")?
         }
         .Err(_) => false
@@ -802,6 +803,9 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails {
             cx.plan.inv_names.push(name)
             return
         }
+    }
+    if x.lvl == 2 {
+        return stop(151, "The formula ${cx.name(name)} is an action-level formula; only temporal-level or state-level formulas are allowed under PROPERTY.")?
     }
     cx.plan.live.push(act_of(n, size, fp))
     cx.plan.live_names.push(name)
