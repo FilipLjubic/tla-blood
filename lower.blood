@@ -559,7 +559,7 @@ priv fn Cx.config_bind(mut cx: Cx, name: u32, module: str, allow_unqual: bool) -
     .None
 }
 
-priv fn Cx.is_root_constant(cx: Cx, ctx: u32, name: u32) -> bool {
+pub fn Cx.is_root_constant(cx: Cx, ctx: u32, name: u32) -> bool {
     let c = cx.ctxs[ctx.to_u64()]
     for k in cx.ast.modules[c.module.to_u64()].constants {
         if k.name == name && k.arity == 0 { return true }

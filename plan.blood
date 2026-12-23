@@ -842,7 +842,18 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     for i in names {
         let (a, _) = cx.root(i)?
         if cx.ir[a.node.to_u64()].lvl > 1 { return stop(76, "The invariant ${cx.name(i)} is not a state predicate")? }
-        let _ = cx.granted(a.node, a.fp, "invariant", i)?
+        let const_aliased = false
+        if cx.is_root_constant(cx.root_ctx, i) {
+            let k = cx.cfg.consts.len()
+            while k > 0 {
+                k -= 1
+                if cx.cfg.consts[k].name == i && cx.cfg.consts[k].module == NONE {
+                    const_aliased = cx.cfg.consts[k].alias != NONE
+                    break
+                }
+            }
+        }
+        if !const_aliased { let _ = cx.granted(a.node, a.fp, "invariant", i)? }
         cx.plan.invs.push(a)
         cx.plan.inv_names.push(i)
     }
