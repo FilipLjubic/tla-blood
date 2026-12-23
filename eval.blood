@@ -909,7 +909,8 @@ priv fn Cx.shape_value(mut cx: Cx, s: u32, next: bool) -> u64 fails { Stop } {
 pub fn Cx.touch(mut cx: Cx, at: u64) {
     if cx.seen[at] != cx.epoch {
         cx.seen[at] = cx.epoch
-        cx.log.push(at.to_u32())
+        cx.got[at] = ALL
+        cx.log.push((at.to_u32(), ALL))
     }
 }
 

@@ -136,12 +136,14 @@ pub struct Cx {
     /// Codes of the state being evaluated, then those of its successor, then whether they differ.
     pub cs: Vec<u32>
     pub ns: u64
-    /// Slots read by the current evaluation, in order.
-    pub log: Vec<u32>
+    /// Entries of `cs` read by the current evaluation, with the bits asked for, in order.
+    pub log: Vec<(u32, u32)>
+    /// Epoch in which an entry was last read, and which bits of it were.
     pub seen: Vec<u32>
+    pub got: Vec<u32>
     pub epoch: u32
-    /// (slot, code) pairs of the successor being built.
-    pub w: Vec<(u32, u32)>
+    /// (slot, bits kept, bits set) of the successor being built.
+    pub w: Vec<(u32, u32, u32)>
     /// Where the current successor starts in `w`, and the last entry of each slot.
     pub wstart: u64
     pub wpos: Vec<u32>
@@ -176,7 +178,7 @@ pub fn Cx.new() -> Cx {
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0,
         st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], patches: [],
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
-        shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], cs: [], ns: 0, log: [], seen: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
+        shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
         regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0, printed: ""
     }
 }

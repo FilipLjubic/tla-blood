@@ -1,0 +1,609 @@
+/// The hot loops of the search: packed states, transitions cached by the bits they depend on, and
+/// lookups done in batches.
+namespace ttlab
+
+/// Set in every stored key; states leave this bit free.
+pub const TOP: u64 = 0x8000_0000_0000_0000
+
+/// Marks a compiled leaf with a successor that needs more than a lookup.
+pub const CARE: u64 = 0x4000_0000_0000_0000
+
+const K1: u64 = 0x9E37_79B9_7F4A_7C15
+const K2: u64 = 0xD6E8_FEB8_6659_FD93
+
+pub const GO_DONE: u32 = 0
+pub const GO_FULL: u32 = 1
+pub const GO_GROUP: u32 = 2
+pub const GO_SPOT: u32 = 3
+pub const GO_DEAD: u32 = 4
+
+@inline(always)
+@overflow(wrap)
+priv fn spread(x: u64) -> u64 { (x ^ (x >> 32)) * K1 }
+
+@inline(always)
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * K2
+    y ^ (y >> 32)
+}
+
+// ---------------------------------------------------------------- caches
+
+/// Small direct-mapped caches, each keyed by some bits of a state.
+pub struct Spots {
+    /// Per cache: first key part (for one-word states the key mask itself), first cell, shift of the
+    /// hash, number of parts.
+    pub hot: Vec<u64>
+    /// Instance or check that the cache is for.
+    pub of: Vec<u32>
+    lost: Vec<u32>
+    pub pw: Vec<u32>
+    pub pm: Vec<u64>
+    /// Key parts, then the value.
+    pub cells: Vec<u64>
+    pub one: bool
+}
+
+pub fn Spots.new(one: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one } }
+
+pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
+    s.of.push(of)
+    s.lost.push(0)
+    if s.one { s.hot.push(0) } else {
+        s.hot.push(s.pw.len())
+        s.pw.push(0)
+        s.pm.push(0)
+    }
+    s.hot.push(s.cells.len())
+    s.hot.push(61)
+    s.hot.push(1)
+    for _ in 0..16 { s.cells.push(0) }
+    s.of.len().to_u32() - 1
+}
+
+/// First cell for the state `x` in cache `i`.
+@overflow(wrap)
+priv fn Spots.cell(s: Spots, i: u64, x: [u64]) -> u64 {
+    let np = s.hot[4 * i + 3]
+    if s.one { return s.hot[4 * i + 1] + 2 * (spread(x[0] & s.hot[4 * i] | TOP) >> s.hot[4 * i + 2]) }
+    let at = s.hot[4 * i]
+    let h = TOP
+    for j in 0..np { h = stir(h, x[s.pw[at + j].to_u64()] & s.pm[at + j]) }
+    s.hot[4 * i + 1] + (np + 1) * (spread(h) >> s.hot[4 * i + 2])
+}
+
+/// The value kept for `x` in cache `i`, or 0.
+pub fn Spots.find(s: Spots, i: u64, x: [u64]) -> u64 {
+    let c = s.cell(i, x)
+    if s.one { return if s.cells[c] == x[0] & s.hot[4 * i] | TOP { s.cells[c + 1] } else { 0 } }
+    let at = s.hot[4 * i]
+    let np = s.hot[4 * i + 3]
+    for j in 0..np {
+        let y = x[s.pw[at + j].to_u64()] & s.pm[at + j]
+        if s.cells[c + j] != if j == 0 { y | TOP } else { y } { return 0 }
+    }
+    s.cells[c + np]
+}
+
+/// Forgets the cells of cache `i`.
+priv fn Spots.wipe(mut s: Spots, i: u64) {
+    let from = s.hot[4 * i + 1]
+    let n = (s.hot[4 * i + 3] + 1) << (64 - s.hot[4 * i + 2])
+    for j in from..from + n { s.cells[j] = 0 }
+    s.lost[i] = 0
+}
+
+pub fn Spots.wipe_all(mut s: Spots) { for j in 0..s.cells.len() { s.cells[j] = 0 } }
+
+/// Keeps `val` for states that agree with `x` on the bits `rm`.
+pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
+    if s.one {
+        if rm[0] & ~s.hot[4 * i] != 0 {
+            s.hot[4 * i] = s.hot[4 * i] | rm[0]
+            s.wipe(i)
+        }
+    } else {
+        let at = s.hot[4 * i]
+        let np = s.hot[4 * i + 3]
+        let more: u64 = 0
+        let grown = false
+        for w in 0..rm.len() {
+            if rm[w] == 0 { continue }
+            let known = false
+            for j in 0..np {
+                if s.pw[at + j].to_u64() == w {
+                    known = true
+                    if rm[w] & ~s.pm[at + j] != 0 {
+                        s.pm[at + j] = s.pm[at + j] | rm[w]
+                        grown = true
+                    }
+                }
+            }
+            if !known { more += 1 }
+        }
+        if more > 0 {
+            let to = s.pw.len()
+            for j in 0..np {
+                s.pw.push(s.pw[at + j])
+                s.pm.push(s.pm[at + j])
+            }
+            for w in 0..rm.len() {
+                if rm[w] == 0 { continue }
+                let known = false
+                for j in 0..np { if s.pw[at + j].to_u64() == w { known = true } }
+                if !known {
+                    s.pw.push(w.to_u32())
+                    s.pm.push(rm[w])
+                }
+            }
+            s.hot[4 * i] = to
+            s.hot[4 * i + 1] = s.cells.len()
+            s.hot[4 * i + 3] = np + more
+            for _ in 0..(np + more + 1) << (64 - s.hot[4 * i + 2]) { s.cells.push(0) }
+            s.lost[i] = 0
+        } else if grown { s.wipe(i) }
+    }
+    let c = s.cell(i, x)
+    if s.cells[c] != 0 {
+        s.lost[i] += 1
+        let size = 1u64 << (64 - s.hot[4 * i + 2])
+        if s.lost[i].to_u64() * 4 > size && size < 1 << 16 {
+            s.enlarge(i)
+            c = s.cell(i, x)
+        }
+    }
+    let np = s.hot[4 * i + 3]
+    if s.one { s.cells[c] = x[0] & s.hot[4 * i] | TOP } else {
+        let at = s.hot[4 * i]
+        for j in 0..np {
+            let y = x[s.pw[at + j].to_u64()] & s.pm[at + j]
+            s.cells[c + j] = if j == 0 { y | TOP } else { y }
+        }
+    }
+    s.cells[c + np] = val
+}
+
+@overflow(wrap)
+priv fn Spots.enlarge(mut s: Spots, i: u64) {
+    let from = s.hot[4 * i + 1]
+    let np = s.hot[4 * i + 3]
+    let old = 1u64 << (64 - s.hot[4 * i + 2])
+    let to = s.cells.len()
+    s.hot[4 * i + 1] = to
+    s.hot[4 * i + 2] -= 2
+    s.lost[i] = 0
+    for _ in 0..(np + 1) * old * 4 { s.cells.push(0) }
+    for e in 0..old {
+        let c = from + (np + 1) * e
+        if s.cells[c] == 0 { continue }
+        let h = if s.one { spread(s.cells[c]) } else {
+            let g = TOP
+            for j in 0..np { g = stir(g, if j == 0 { s.cells[c] & ~TOP } else { s.cells[c + j] }) }
+            spread(g)
+        }
+        let d = to + (np + 1) * (h >> s.hot[4 * i + 2])
+        for j in 0..np + 1 { s.cells[d + j] = s.cells[c + j] }
+    }
+}
+
+// ---------------------------------------------------------------- dispatch
+
+/// What the loops need to know, in flat tables.
+pub struct Kern {
+    pub w: u64
+    pub go: Spots
+    pub ok: Spots
+    /// Instances grouped by the slot they look at first: `disp[gbase + code]` is a list of caches to
+    /// ask, or 0 when it has not been made yet.
+    pub gword: Vec<u64>
+    pub gshift: Vec<u64>
+    pub gmask: Vec<u64>
+    pub gbase: Vec<u64>
+    pub disp: Vec<u32>
+    pub lists: Vec<u32>
+    /// Compiled leaves: successors generated, different ones | CARE, and for each of those
+    /// (checks, keep, set) with one-word states, otherwise (checks, leaf place, words, (word, keep, set)..).
+    pub rec: Vec<u64>
+    /// Factors of the state hash, two per word.
+    pub f1: Vec<u64>
+    pub f2: Vec<u64>
+}
+
+/// Where the search is within a level.
+pub struct Pos {
+    pub id: u64
+    pub end: u64
+    pub g: u64
+    pub j: u64
+    pub any: u64
+    pub gen: u64
+    /// `gen` when the current state was started.
+    pub gen0: u64
+    /// States in the batch.
+    pub n: u64
+}
+
+/// Successors waiting to be looked up.
+pub struct Batch {
+    pub v: Vec<u64>
+    pub need: Vec<u64>
+    pub par: Vec<u32>
+    pub lo: Vec<u64>
+    pub hi: Vec<u64>
+    pub at: Vec<u64>
+    pub ids: Vec<u32>
+    /// Checks for the states that turned out to be new.
+    pub fresh: Vec<u64>
+}
+
+pub fn Batch.new(cap: u64, w: u64) -> Batch {
+    Batch {
+        v: Vec.filled(cap * w, 0), need: Vec.filled(cap, 0), par: Vec.filled(cap, 0), lo: Vec.filled(cap, 0), hi: Vec.filled(cap, 0),
+        at: Vec.filled(cap, 0), ids: Vec.filled(cap, 0), fresh: []
+    }
+}
+
+/// Expands one-word states until something needs attention.
+@inline(never)
+@overflow(wrap)
+pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32]) -> u32 {
+    let gs = k.gshift.view_of()
+    let gm = k.gmask.view_of()
+    let gb = k.gbase.view_of()
+    let disp = k.disp.view_of()
+    let lists = k.lists.view_of()
+    let hot = k.go.hot.view_of()
+    let cells = k.go.cells.view_of()
+    let rec = k.rec.view_of()
+    let ng = gs.len()
+    let cap = bn.len()
+    let n = p.n
+    let gen = p.gen
+    let any = p.any
+    let g = p.g
+    let j = p.j
+    let id = p.id
+    let end = p.end
+    let code = GO_DONE
+    while id < end {
+        let s = data[id]
+        while g < ng {
+            let l = disp[gb[g] + ((s >> gs[g]) & gm[g])].to_u64()
+            if l == 0 {
+                code = GO_GROUP
+                break
+            }
+            let ln = lists[l].to_u64()
+            while j < ln {
+                let sp = lists[l + 1 + j].to_u64() * 4
+                let key = (s & hot[sp]) | TOP
+                let at = hot[sp + 1] + 2 * (spread(key) >> hot[sp + 2])
+                if cells[at] != key {
+                    code = GO_SPOT
+                    break
+                }
+                let r = cells[at + 1]
+                let m = rec[r + 1]
+                if n + m > cap {
+                    code = GO_FULL
+                    break
+                }
+                gen += rec[r]
+                any = any | rec[r]
+                let q = r + 2
+                for _ in 0..m {
+                    bn[n] = rec[q]
+                    bv[n] = (s & rec[q + 1]) | rec[q + 2]
+                    bp[n] = id.to_u32()
+                    n += 1
+                    q += 3
+                }
+                j += 1
+            }
+            if code != GO_DONE { break }
+            j = 0
+            g += 1
+        }
+        if code != GO_DONE { break }
+        if any == 0 && dead {
+            code = GO_DEAD
+            break
+        }
+        any = 0
+        g = 0
+        id += 1
+        p.gen0 = gen
+    }
+    p.n = n
+    p.gen = gen
+    p.any = any
+    p.g = g
+    p.j = j
+    p.id = id
+    code
+}
+
+/// Expands states of several words until something needs attention.
+@inline(never)
+@overflow(wrap)
+pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
+    let w = k.w
+    let gw = k.gword.view_of()
+    let gs = k.gshift.view_of()
+    let gm = k.gmask.view_of()
+    let gb = k.gbase.view_of()
+    let disp = k.disp.view_of()
+    let lists = k.lists.view_of()
+    let hot = k.go.hot.view_of()
+    let pw = k.go.pw.view_of()
+    let pm = k.go.pm.view_of()
+    let cells = k.go.cells.view_of()
+    let rec = k.rec.view_of()
+    let f1 = k.f1.view_of()
+    let f2 = k.f2.view_of()
+    let ng = gs.len()
+    let cap = b.need.len()
+    while p.id < p.end {
+        let base = p.id * w
+        let s = data[base..base + w]
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for i in 0..w {
+            lo += s[i] * f1[i]
+            hi += s[i].rotate_left(32) * f2[i]
+        }
+        while p.g < ng {
+            let g = p.g
+            let l = disp[gb[g] + ((s[gw[g]] >> gs[g]) & gm[g])].to_u64()
+            if l == 0 { return GO_GROUP }
+            let ln = lists[l].to_u64()
+            while p.j < ln {
+                let sp = lists[l + 1 + p.j].to_u64() * 4
+                let np = hot[sp + 3]
+                let at = hot[sp]
+                let h = TOP
+                for i in 0..np { h = stir(h, s[pw[at + i].to_u64()] & pm[at + i]) }
+                let c = hot[sp + 1] + (np + 1) * (spread(h) >> hot[sp + 2])
+                let same = cells[c] == s[pw[at].to_u64()] & pm[at] | TOP
+                for i in 1..np { if cells[c + i] != s[pw[at + i].to_u64()] & pm[at + i] { same = false } }
+                if !same { return GO_SPOT }
+                let r = cells[c + np]
+                let m = rec[r + 1]
+                if p.n + m > cap { return GO_FULL }
+                p.gen += rec[r]
+                p.any = p.any | rec[r]
+                let q = r + 2
+                for _ in 0..m {
+                    let n = p.n
+                    b.need[n] = rec[q]
+                    b.par[n] = p.id.to_u32()
+                    let nw = rec[q + 2]
+                    q += 3
+                    for i in 0..w { b.v[n * w + i] = s[i] }
+                    let lo2 = lo
+                    let hi2 = hi
+                    for _ in 0..nw {
+                        let x = rec[q]
+                        let old = s[x]
+                        let new = (old & rec[q + 1]) | rec[q + 2]
+                        b.v[n * w + x] = new
+                        lo2 += (new - old) * f1[x]
+                        hi2 += (new.rotate_left(32) - old.rotate_left(32)) * f2[x]
+                        q += 3
+                    }
+                    b.lo[n] = lo2
+                    b.hi[n] = hi2
+                    p.n += 1
+                }
+                p.j += 1
+            }
+            p.j = 0
+            p.g += 1
+        }
+        if p.any == 0 && dead { return GO_DEAD }
+        p.any = 0
+        p.g = 0
+        p.id += 1
+        p.gen0 = p.gen
+    }
+    GO_DONE
+}
+
+// ---------------------------------------------------------------- the table of reached states
+
+pub struct Space {
+    pub w: u64
+    pub data: Vec<u64>
+    pub n: u64
+    pub parent: Vec<u32>
+    /// States are their own keys: one word each, compared as they are.
+    pub exact: bool
+    /// Exact: state | TOP. Otherwise two words: hash, more hash above the state number + 1.
+    pub table: Vec<u64>
+    pub shift: u64
+    pub word: Vec<u32>
+    pub off: Vec<u32>
+    pub width: Vec<u32>
+}
+
+pub fn Space.new() -> Space {
+    Space { w: 0, data: [], n: 0, parent: [], exact: false, table: [], shift: 0, word: [], off: [], width: [] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn place(lo: u64, hi: u64) -> u64 { (lo ^ (hi >> 32)) * K1 }
+
+/// Adds the first `n` states of the batch that are new.
+@inline(never)
+@overflow(wrap)
+priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>) -> u64 {
+    let mask = table.len() - 1
+    let sum: u64 = 0
+    for i in 0..n {
+        let h = spread(b.v[i]) >> shift
+        b.at[i] = h
+        sum = sum ^ table[h]
+    }
+    let more: u64 = 0
+    for i in 0..n {
+        let key = b.v[i] | TOP
+        let h = b.at[i]
+        loop {
+            let e = table[h]
+            if e == key { break }
+            if e == 0 {
+                table[h] = key
+                data.push(b.v[i])
+                parent.push(b.par[i])
+                b.fresh.push(b.need[i])
+                more += 1
+                break
+            }
+            h = (h + 1) & mask
+        }
+    }
+    if sum == 1 { more } else { more | 0 }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn add_n(mut table: [u64], shift: u64, w: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, old: u64) -> u64 {
+    let mask = table.len() / 2 - 1
+    let sum: u64 = 0
+    for i in 0..n {
+        let h = place(b.lo[i], b.hi[i]) >> shift
+        b.at[i] = h
+        sum = sum ^ table[2 * h]
+    }
+    let have = old
+    for i in 0..n {
+        let lo = b.lo[i]
+        let hi = b.hi[i] & 0xffff_ffff_0000_0000
+        let h = b.at[i]
+        loop {
+            let e = table[2 * h + 1]
+            if e == 0 {
+                have += 1
+                table[2 * h] = lo
+                table[2 * h + 1] = hi | have
+                for j in 0..w { data.push(b.v[i * w + j]) }
+                parent.push(b.par[i])
+                b.fresh.push(b.need[i])
+                b.ids[i] = have.to_u32() - 1
+                break
+            }
+            if table[2 * h] == lo && (e ^ hi) >> 32 == 0 {
+                b.ids[i] = (e & 0xffff_ffff).to_u32() - 1
+                break
+            }
+            h = (h + 1) & mask
+        }
+    }
+    if sum == 1 { have - old } else { have - old | 0 }
+}
+
+/// Moves the batch into the space; the checks its new states need are in `b.fresh`.
+pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
+    b.fresh.clear()
+    let unit: u64 = if s.exact { 1 } else { 2 }
+    while (s.n + n) * 2 * unit > s.table.len() { s.grow() }
+    let more = if s.exact { add1(mut s.table, s.shift, mut b, n, mut s.data, mut s.parent) } else {
+        add_n(mut s.table, s.shift, s.w, mut b, n, mut s.data, mut s.parent, s.n)
+    }
+    s.n += more
+}
+
+/// Four times the table.
+@overflow(wrap)
+priv fn Space.grow(mut s: Space) {
+    let old = std.mem.replace(mut s.table, [])
+    s.table = Vec.filled(old.len() * 4, 0)
+    s.shift -= 2
+    if s.exact {
+        refill1(mut s.table, s.shift, old, false)
+        return
+    }
+    refill_n(mut s.table, s.shift, old)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn refill1(mut table: [u64], shift: u64, old: [u64], all: bool) {
+    let mask = table.len() - 1
+    for i in 0..old.len() {
+        let e = old[i]
+        if e == 0 && !all { continue }
+        let h = spread(e & ~TOP) >> shift
+        while table[h] != 0 { h = (h + 1) & mask }
+        table[h] = e | TOP
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn refill_n(mut table: [u64], shift: u64, old: [u64]) {
+    let mask = table.len() / 2 - 1
+    for i in 0..old.len() / 2 {
+        let e = old[2 * i + 1]
+        if e == 0 { continue }
+        let h = place(old[2 * i], e) >> shift
+        while table[2 * h + 1] != 0 { h = (h + 1) & mask }
+        table[2 * h] = old[2 * i]
+        table[2 * h + 1] = e
+    }
+}
+
+/// An empty table for about `n` states.
+pub fn Space.clear_table(mut s: Space, n: u64) {
+    let size: u64 = 1024
+    s.shift = 54
+    while size < 3 * n {
+        size *= 4
+        s.shift -= 2
+    }
+    s.table = Vec.filled(if s.exact { size } else { 2 * size }, 0)
+}
+
+/// Looks up the checks of new states from number `from` of `fresh` on. Stops at the first one whose
+/// cache has no answer: (index, check).
+@inline(never)
+@overflow(wrap)
+pub fn settle(k: Kern, data: [u64], first: u64, mut fresh: [u64], from: u64) -> (u64, u64) {
+    let w = k.w
+    let hot = k.ok.hot.view_of()
+    let cells = k.ok.cells.view_of()
+    for i in from..fresh.len() {
+        let need = fresh[i]
+        while need != 0 {
+            let c = need.trailing_zeros()
+            if k.ok.one {
+                let key = data[first + i] & hot[4 * c] | TOP
+                if cells[hot[4 * c + 1] + 2 * (spread(key) >> hot[4 * c + 2])] != key {
+                    fresh[i] = need
+                    return (i, c)
+                }
+            } else if k.ok.find(c, data[(first + i) * w..(first + i + 1) * w]) == 0 {
+                fresh[i] = need
+                return (i, c)
+            }
+            need = need & (need - 1)
+        }
+        fresh[i] = 0
+    }
+    (fresh.len(), 0)
+}
+
+/// Enters every one-word state in an empty table.
+pub fn Space.refill_exact(mut s: Space) { refill1(mut s.table, s.shift, s.data, true) }
+
+/// Enters state `id` under its hash.
+@overflow(wrap)
+pub fn Space.link(mut s: Space, lo: u64, hi: u64, id: u64) {
+    let mask = s.table.len() / 2 - 1
+    let h = place(lo, hi) >> s.shift
+    while s.table[2 * h + 1] != 0 { h = (h + 1) & mask }
+    s.table[2 * h] = lo
+    s.table[2 * h + 1] = (hi & 0xffff_ffff_0000_0000) | (id + 1)
+}

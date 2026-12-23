@@ -361,7 +361,7 @@ priv fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
         let y = if x & 7 == T_OBJ { cx.v.canon(x)? } else { x }
         if y & 7 > T_OBJ { return err("A variable is assigned something that is not a value")? }
         let c = cx.code(sh.slot, y)
-        cx.put(sh.slot, c)
+        cx.put(sh.slot, 0, c)
         return
     }
     if !is_fcn_kind(cx.v.kind(x)) { return cx.reshape(s)? }
@@ -372,14 +372,15 @@ priv fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
     for i in 0..o.n.to_u64() { cx.write(sh.first + i.to_u32(), cx.v.val_at(o, i))? }
 }
 
-priv fn Cx.put(mut cx: Cx, slot: u32, c: u32) {
+/// The bits of `slot` outside `keep` become `set`.
+priv fn Cx.put(mut cx: Cx, slot: u32, keep: u32, set: u32) {
     let p = cx.wpos[slot.to_u64()].to_u64()
     if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == slot {
-        cx.w[p] = (slot, c)
+        cx.w[p] = (slot, cx.w[p].1 & keep, cx.w[p].2 & keep | set)
         return
     }
     cx.wpos[slot.to_u64()] = cx.w.len().to_u32()
-    cx.w.push((slot, c))
+    cx.w.push((slot, keep, set))
 }
 
 /// Undoes earlier writes below shape `s`.
@@ -391,10 +392,7 @@ priv fn Cx.unwrite(mut cx: Cx, s: u32) {
         return
     }
     let p = cx.wpos[sh.slot.to_u64()].to_u64()
-    if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == sh.slot {
-        cx.touch(sh.slot.to_u64())
-        cx.w[p] = (sh.slot, cx.cs[sh.slot.to_u64()])
-    }
+    if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == sh.slot { cx.w[p] = (sh.slot, ALL, 0) }
 }
 
 /// The value at `s` no longer has the shape it started with: keep it whole from now on.
@@ -499,6 +497,7 @@ pub fn Cx.make_shapes(mut cx: Cx) {
     cx.ns = slots
     cx.cs = Vec.filled(3 * slots, 0)
     cx.seen = Vec.filled(3 * slots, 0)
+    cx.got = Vec.filled(3 * slots, 0)
     cx.wpos = Vec.filled(slots, 0)
     cx.epoch = 0
     cx.w = []
@@ -511,7 +510,7 @@ pub fn Cx.encode(mut cx: Cx, at: u64) fails { Stop } {
     cx.w.clear()
     cx.wstart = 0
     for i in 0..cx.vars.len() { cx.write(cx.var_shape[i], cx.inits[at + i])? }
-    for p in cx.w { cx.cs[p.0.to_u64()] = p.1 }
+    for p in cx.w { cx.cs[p.0.to_u64()] = p.2 }
     cx.w.clear()
 }
 

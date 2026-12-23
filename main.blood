@@ -45,7 +45,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     cx.root_ctx = cx.ctx_of(inst, root, NONE)?
     cx.check_assumes()?
     if cx.cfg.spec == NONE && cx.cfg.next == NONE {
-        return Report { status: "ok", name: "", msg: "", rc: 0, depth: 0, init_generated: 0, init_distinct: 0 }
+        return Report.new()
     }
     cx.make_plan()?
     loop {
@@ -54,7 +54,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
         cx.trees = Trees.new()
         let r = try cx.explore(a.memo)
         match move r {
-            .Ok(x) => { return x }
+            .Ok(x) => { return x.rep.clone() }
             .Err(e) => {
                 if e.rc != RESHAPE { fail e }
                 cx.whole.insert(cx.shapes[cx.misfit.to_u64()].path, true)
@@ -67,7 +67,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     let a = read_args()
     if a.cfg == "" { a.cfg = "${a.spec[0..a.spec.len() - 4]}.cfg" }
     let cx = Cx.new()
-    let rep = Report { status: "ok", name: "", msg: "", rc: 0, depth: 0, init_generated: 0, init_distinct: 0 }
+    let rep = Report.new()
     match move read_file(a.cfg) {
         .Some(text) => {
             let r = try cx.check(a, text)
