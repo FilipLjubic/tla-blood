@@ -1279,7 +1279,8 @@ priv fn member_explicit_raw(objs: [Obj], data: [u64], e: u64, o: Obj) -> i32 {
     if n <= 32 {
         for i in 0..n { if s[i] == e { return 1 } }
         let last = s[n - 1]
-        if (e | last) & 7 == 0 { return 0 }
+        let te = e & 7
+        if te == (last & 7) && te < T_MV { return 0 }
         if is_int_pair(objs, data, e) && is_int_pair(objs, data, last) { return 0 }
         // Model values come first and go with anything.
         let r = eq_canon_raw(objs, data, e, last)

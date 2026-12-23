@@ -132,17 +132,20 @@ pub fn Cx.new_place(mut cx: Cx, shape: u32, path: u64) -> u32 {
 
 // ---------------------------------------------------------------- reading
 
+@inline(always)
 priv fn Cx.bit_at(cx: Cx, p: u64, e: u32, part: u64) -> u64 {
     if e < 31 { 3 * cx.places[p].slots[0].to_u64() + part } else { 3 * cx.places[p].slots[e.to_u64() / CHUNK].to_u64() + part }
 }
 
 /// Whether element `e` is there, without noting it.
+@inline(always)
 priv fn Cx.peek(cx: Cx, p: u64, e: u32, part: u64) -> bool {
     let sh = if e < 31 { e } else { e % 31 }
     cx.cs[cx.bit_at(p, e, part)] >> sh & 1 != 0
 }
 
 /// Whether element `e` is there.
+@inline(always)
 pub fn Cx.has_elem(mut cx: Cx, p: u64, e: u32, part: u64) -> bool {
     let at = cx.bit_at(p, e, part)
     let sh = if e < 31 { e } else { e % 31 }

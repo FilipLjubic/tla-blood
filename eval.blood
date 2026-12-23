@@ -1495,7 +1495,7 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
         .Var => cx.var_value_r(x.a.to_u64(), cx.primed)
         .VarP => cx.var_value_r(x.a.to_u64(), true)
         .And => {
-            if x.lvl > 0 { return cx.junction(x, fp, 0) }
+            if x.lvl > 0 && !cx.init { return cx.junction(x, fp, 0) }
             let from = x.a.to_u64()
             let to = from + x.b.to_u64()
             for i in from..to {
@@ -1506,7 +1506,7 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             TRUE
         }
         .Or => {
-            if x.lvl > 0 { return cx.junction(x, fp, 1) }
+            if x.lvl > 0 && !cx.init { return cx.junction(x, fp, 1) }
             let from = x.a.to_u64()
             let to = from + x.b.to_u64()
             for i in from..to {
@@ -1521,7 +1521,7 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
             if r == 2 { UNDEF } else if r == 1 { FALSE } else { TRUE }
         }
         .Imp => {
-            if x.lvl > 0 { return cx.implies(x, fp) }
+            if x.lvl > 0 && !cx.init { return cx.implies(x, fp) }
             let a = cx.evalb_r(x.a, fp)
             if a == 2 { return UNDEF }
             if a == 0 { return TRUE }
@@ -1719,6 +1719,10 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
         .All | .Any => {
             if x.lvl == 0 {
                 cx.eval_memo_node(n, x, fp, false)
+            } else if cx.init {
+                let want = x.op == .Any
+                let r = cx.eval_exists_r(x, fp, want)
+                if r == 2 { UNDEF } else { vbool((r == 1) == want) }
             } else {
                 let want = x.op == .Any
                 let r = cx.exists_alts_fast_r(x, fp, want)
