@@ -185,6 +185,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
 priv fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
     let l = cx.ir[n.to_u64()]
     if l.op == .VarP || cx.init && l.op == .Var { return l.a }
+    if l.op == .Prime && l.b != 0 && cx.sink == SINK_ANY { return cx.vars.len().to_u32() + l.b - 1 }
     if l.op == .Loc {
         let v = cx.st[fp + l.a.to_u64()]
         if v & 7 == T_NONE && v != UNDEF { return cx.target((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff) }
@@ -198,7 +199,10 @@ priv fn Cx.guard(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
 
 priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
     let y = if cx.init && x & 7 >= T_OBJ { cx.canon(x)? } else { x }
-    if y & 7 >= T_OP { return err("The value of ${cx.name(cx.vars[v])} is not a value")? }
+    if y & 7 >= T_OP {
+        let vname = if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }
+        return err("The value of $vname is not a value")?
+    }
     cx.nxt[v] = y
     cx.left -= 1
     let r = cx.run_cont(k)?
@@ -275,6 +279,13 @@ priv fn Cx.act_all(mut cx: Cx, n: u32, fp: u64, item: u32, k: u32) -> bool fails
 }
 
 priv fn Cx.act_unchanged(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    if cx.sink == SINK_ANY && cx.vvars_n > 0 {
+        if cx.vvar_of.get_cloned(n) is .Some(vid) {
+            let slot = cx.vars.len() + vid.to_u64()
+            if cx.nxt[slot] == UNDEF { return cx.assign(slot, cx.evalf(n, fp)?, k)? }
+            return if cx.unchanged(n, fp)? { cx.run_cont(k)? } else { false }
+        }
+    }
     let x = cx.ir[n.to_u64()]
     if x.op == .Var && !cx.init && !cx.given {
         let v = x.a.to_u64()
@@ -342,6 +353,8 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     let nxt = cx.nxt.clone()
     let (sink, given, primed, init) = (cx.sink, cx.given, cx.primed, cx.init)
     let left = cx.left
+    let total = cx.vars.len() + cx.vvars_n
+    if cx.nxt.len() < total { cx.nxt = Vec.filled(total, UNDEF) }
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
     cx.left = cx.nxt.len()
     cx.sink = SINK_ANY

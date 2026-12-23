@@ -159,6 +159,9 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.slot(f + x.b.to_u64())?
         }
         .Prime => {
+            if x.b != 0 && cx.sink == SINK_ANY {
+                return cx.var_value(cx.vars.len() + (x.b - 1).to_u64(), true)?
+            }
             let old = cx.primed
             cx.primed = true
             let r = cx.evalf(x.a, fp)?
@@ -984,7 +987,10 @@ pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
     if cx.init || (next && !cx.given) {
         cx.sighted()?
         let x = cx.nxt[v]
-        if x == UNDEF { return err("In evaluation, the variable ${cx.name(cx.vars[v])}${if cx.init { "" } else { "'" }} is undefined")? }
+        if x == UNDEF {
+            let vname = if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }
+            return err("In evaluation, the variable $vname${if cx.init { "" } else { "'" }} is undefined")?
+        }
         if x & 7 == T_LAZY && lazy_kind(x) < 2 {
             // An unchanged variable that lives in one slot.
             if cx.shapes[lazy_id(x)].leaf { return cx.shape_value(lazy_id(x).to_u32(), false)? }
@@ -1022,6 +1028,13 @@ pub fn Cx.touch_bits(mut cx: Cx, at: u64, m: u32) {
 
 /// Whether the expression has the same value in both states.
 pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
+    if cx.sink == SINK_ANY && cx.vvars_n > 0 {
+        if cx.vvar_of.get_cloned(n) is .Some(vid) {
+            let a = cx.evalf(n, fp)?
+            let b = cx.var_value(cx.vars.len() + vid.to_u64(), true)?
+            return cx.same(a, b)?
+        }
+    }
     let x = cx.ir[n.to_u64()]
     if x.lvl == 0 { return true }
     if x.op == .Tuple {

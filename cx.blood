@@ -110,6 +110,9 @@ pub struct Cx {
     pub minsts: Vec<ModInst>
     pub ops: Vec<OpDef>
     pub vars: Vec<u32>
+    pub vvar_of: Map<u32, u32>
+    pub vvar_ids: Map<u64, u32>
+    pub vvars_n: u64
     pub assumes: Vec<(u32, u32)>
     pub root_ctx: u32
 
@@ -214,7 +217,7 @@ pub fn Cx.new() -> Cx {
         },
         sp0: 1, trees: Trees.new(), ast: Ast.new(), v: move v, cfg: Cfg.new(), mods: Map.new(), own_modules: Map.new(), cfg_qualified: false,
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
-        insts: [], minsts: [], ops: [], vars: [], assumes: [], root_ctx: 0,
+        insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, ready_stack: [], ready_back: NONE,
         st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], patches: [], grows: [],
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),

@@ -593,7 +593,13 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             if k.op == .Var { return cx.node(.VarP, k.a, 0, 0, 2, FL_PRIME, NONE) }
             let base = cx.kids.len()
             cx.kids.push(a)
-            cx.done(.Prime, a, 0, 0, base, 2, FL_PRIME)
+            let vb = if cx.vvars_n > 0 {
+                match cx.vvar_of.get_cloned(a) {
+                    .Some(vid) => vid + 1
+                    .None => 0u32
+                }
+            } else { 0u32 }
+            cx.done(.Prime, a, vb, 0, base, 2, FL_PRIME)
         }
         .Index => cx.lower_index(x, s)?
         .Field => {
@@ -914,15 +920,43 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
     if r is .Some(b) {
         if b.k == B_CONST { return b.a }
         if b.k == B_VAR { return cx.node(.Var, b.a, 0, 0, 1, 0, NONE) }
-        if b.k == B_OP { return cx.call_op(b.a, args, n)? }
-        if b.k == B_NATIVE { return cx.apply_native(cx.natives[cx.ops[b.a.to_u64()].native.to_u64()], args, n)? }
-        if b.k == B_SUB {
-            if b.a == NONE { return cx.detach(cx.apply_name(b.c, args, b.b, n)?) }
-            if args.len() == 0 { return cx.detach(cx.lower_at(b.a, b.b, b.c)?) }
-            return cx.detach(cx.apply_syntax(b.a, b.b, b.c, args, n)?)
-        }
         if b.k == B_FREE { return stop(151, "The constant ${cx.name(name)} is not given a value in the configuration")? }
-        return cx.unsupported(n, "Using instance ${cx.name(name)} as a value")?
+        if b.k != B_OP && b.k != B_NATIVE && b.k != B_SUB { return cx.unsupported(n, "Using instance ${cx.name(name)} as a value")? }
+        let cur_ctx = cx.cur
+        let is_vvar = false
+        if args.len() == 0 && !cx.insts[cx.ctxs[cur_ctx.to_u64()].inst.to_u64()].root {
+            for vn in cx.ast.modules[cx.ctxs[cur_ctx.to_u64()].module.to_u64()].variables {
+                if vn == name {
+                    is_vvar = true
+                    break
+                }
+            }
+        }
+        let res = if b.k == B_OP {
+            cx.call_op(b.a, args, n)?
+        } else if b.k == B_NATIVE {
+            cx.apply_native(cx.natives[cx.ops[b.a.to_u64()].native.to_u64()], args, n)?
+        } else if b.a == NONE {
+            cx.detach(cx.apply_name(b.c, args, b.b, n)?)
+        } else if args.len() == 0 {
+            cx.detach(cx.lower_at(b.a, b.b, b.c)?)
+        } else {
+            cx.detach(cx.apply_syntax(b.a, b.b, b.c, args, n)?)
+        }
+        if is_vvar && cx.ir[res.to_u64()].op != .Var && cx.ir[res.to_u64()].lvl > 0 {
+            let vk = (cur_ctx.to_u64() << 32) | name.to_u64()
+            let vid = match cx.vvar_ids.get_cloned(vk) {
+                .Some(id) => id
+                .None => {
+                    let id = cx.vvars_n.to_u32()
+                    cx.vvars_n += 1
+                    cx.vvar_ids.insert(vk, id)
+                    id
+                }
+            }
+            cx.vvar_of.insert(res, vid)
+        }
+        return res
     }
     let text = cx.name(name)
     let nodes: Vec<u32> = []

@@ -1,0 +1,3247 @@
+/// Temporal property checking: fairness, normalization, Streett pairs, and product SCC search.
+namespace ttlab
+
+const L_NONE: u32 = 0xffff_ffff
+const L_ATOM_STATE: u8 = 0
+const L_ATOM_ACTION: u8 = 1
+const L_ATOM_ENABLED: u8 = 2
+const L_ATOM_UNCH: u8 = 3
+
+const L_ACT_RAW: u8 = 0
+const L_ACT_SQ: u8 = 1
+const L_ACT_AN: u8 = 2
+
+const L_BIT_FALSE: u32 = 1
+const L_BIT_TRUE: u32 = 2
+
+@derive(Copy, Eq)
+enum TKind {
+    Bool
+    Atom
+    Not
+    And
+    Or
+    Always
+    Event
+}
+
+@derive(Copy)
+struct TNode {
+    kind: TKind
+    lvl: u8
+    a: u32
+    ks: u32
+    kl: u32
+}
+
+struct LAtom {
+    kind: u8
+    act_kind: u8
+    act: Act
+    en_act: Act
+    vars: Act
+    body: Act
+    var_slots: Vec<u32>
+    all_vars: bool
+    is_next: bool
+    root: u64
+    memo: bool
+    visits: u64
+    misses: u64
+    cache: Vec<u32>
+}
+
+/// Hash-consed temporal formula arena and deduplicated atoms.
+struct TPool {
+    nodes: Vec<TNode>
+    kids: Vec<u32>
+    atoms: Vec<LAtom>
+    buckets: Vec<u32>
+    mask: u32
+    scratch: Vec<u32>
+    t_true: u32
+    t_false: u32
+}
+
+fn TPool.new() -> TPool {
+    let p = TPool {
+        nodes: [],
+        kids: [],
+        atoms: [],
+        buckets: Vec.filled(256, L_NONE),
+        mask: 255,
+        scratch: [],
+        t_true: L_NONE,
+        t_false: L_NONE
+    }
+    p.t_false = p.leaf(.Bool, 0, 0)
+    p.t_true = p.leaf(.Bool, 0, 1)
+    p
+}
+
+@overflow(wrap)
+fn TPool.hash_node(p: TPool, proto: TNode) -> u32 {
+    let k: u64 = match proto.kind {
+        .Bool => 0
+        .Atom => 1
+        .Not => 2
+        .And => 3
+        .Or => 4
+        .Always => 5
+        .Event => 6
+    }
+    let prime: u64 = 0x9E37_79B9_7F4A_7C15
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    h = (h ^ k) * prime
+    h = h ^ (h >> 29)
+    h = (h ^ proto.lvl.to_u64()) * prime
+    h = h ^ (h >> 29)
+    h = (h ^ proto.a.to_u64()) * prime
+    h = h ^ (h >> 29)
+    h = (h ^ proto.kl.to_u64()) * prime
+    h = h ^ (h >> 29)
+    for i in proto.ks.to_u64()..(proto.ks + proto.kl).to_u64() {
+        h = (h ^ p.kids[i].to_u64()) * prime
+        h = h ^ (h >> 29)
+    }
+    (h ^ (h >> 32)).to_u32()
+}
+
+fn TPool.same_node(p: TPool, cid: u32, proto: TNode) -> bool {
+    let c = p.nodes[cid.to_u64()]
+    if c.kind != proto.kind || c.lvl != proto.lvl || c.a != proto.a || c.kl != proto.kl { return false }
+    for i in 0..c.kl.to_u64() {
+        if p.kids[c.ks.to_u64() + i] != p.kids[proto.ks.to_u64() + i] { return false }
+    }
+    true
+}
+
+fn TPool.insert_bucket(mut p: TPool, id: u32, h: u32) {
+    let slot = h & p.mask
+    loop {
+        if p.buckets[slot.to_u64()] == L_NONE {
+            p.buckets[slot.to_u64()] = id
+            return
+        }
+        slot = (slot + 1) & p.mask
+    }
+}
+
+fn TPool.grow(mut p: TPool) {
+    let cap = p.buckets.len() * 2
+    p.buckets = Vec.filled(cap, L_NONE)
+    p.mask = cap.to_u32() - 1
+    for i in 0..p.nodes.len() {
+        let h = p.hash_node(p.nodes[i])
+        p.insert_bucket(i.to_u32(), h)
+    }
+}
+
+fn TPool.intern(mut p: TPool, proto: TNode) -> u32 {
+    let h = p.hash_node(proto)
+    let slot = h & p.mask
+    loop {
+        let c = p.buckets[slot.to_u64()]
+        if c == L_NONE { break }
+        if p.same_node(c, proto) {
+            p.kids.truncate(proto.ks.to_u64())
+            return c
+        }
+        slot = (slot + 1) & p.mask
+    }
+    if (p.nodes.len() + 1) * 4 >= p.buckets.len() * 3 { p.grow() }
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(proto)
+    p.insert_bucket(id, h)
+    id
+}
+
+fn TPool.leaf(mut p: TPool, kind: TKind, lvl: u8, a: u32) -> u32 {
+    p.intern(TNode { kind, lvl, a, ks: p.kids.len().to_u32(), kl: 0 })
+}
+
+fn TPool.unary(mut p: TPool, kind: TKind, lvl: u8, a: u32) -> u32 {
+    p.intern(TNode { kind, lvl, a, ks: p.kids.len().to_u32(), kl: 0 })
+}
+
+fn TPool.neg(mut p: TPool, x: u32) -> u32 {
+    let n = p.nodes[x.to_u64()]
+    if n.kind == .Bool { return if n.a == 0 { p.t_true } else { p.t_false } }
+    if n.kind == .Not { return n.a }
+    p.unary(.Not, n.lvl, x)
+}
+
+fn TPool.always(mut p: TPool, x: u32) -> u32 {
+    let n = p.nodes[x.to_u64()]
+    if n.kind == .Bool || n.kind == .Always { return x }
+    p.unary(.Always, 3, x)
+}
+
+fn TPool.event(mut p: TPool, x: u32) -> u32 {
+    let n = p.nodes[x.to_u64()]
+    if n.kind == .Bool || n.kind == .Event { return x }
+    p.unary(.Event, 3, x)
+}
+
+fn TPool.junction(mut p: TPool, is_and: bool, items: [u32]) -> u32 {
+    let flat: TKind = if is_and { .And } else { .Or }
+    let buf: Vec<u32> = []
+    for x in items {
+        let n = p.nodes[x.to_u64()]
+        if n.kind == .Bool {
+            if (n.a == 1) != is_and { return x }
+        } else if n.kind == flat {
+            for j in n.ks.to_u64()..(n.ks + n.kl).to_u64() { buf.push(p.kids[j]) }
+        } else {
+            buf.push(x)
+        }
+    }
+    if buf.len() == 0 { return if is_and { p.t_true } else { p.t_false } }
+    if buf.len() == 1 { return buf[0] }
+    let uniq: Vec<u32> = []
+    for x in buf {
+        let seen = false
+        for y in uniq { if x == y { seen = true; break } }
+        if !seen { uniq.push(x) }
+    }
+    if uniq.len() == 1 { return uniq[0] }
+    let lvl: u8 = 0
+    let ks = p.kids.len().to_u32()
+    for x in uniq {
+        if p.nodes[x.to_u64()].lvl > lvl { lvl = p.nodes[x.to_u64()].lvl }
+        p.kids.push(x)
+    }
+    p.intern(TNode { kind: flat, lvl, a: 0, ks, kl: uniq.len().to_u32() })
+}
+
+fn TPool.conj2(mut p: TPool, a: u32, b: u32) -> u32 { p.junction(true, [a, b]) }
+fn TPool.disj2(mut p: TPool, a: u32, b: u32) -> u32 { p.junction(false, [a, b]) }
+
+fn TPool.add_atom(mut p: TPool, move atom: LAtom) -> u32 {
+    let lvl: u8 = if atom.kind == L_ATOM_ACTION || atom.kind == L_ATOM_UNCH { 2 } else { 1 }
+    for i in 0..p.atoms.len() {
+        let a = p.atoms[i]
+        if a.kind == atom.kind && a.act_kind == atom.act_kind && a.act.node == atom.act.node && a.act.fp == atom.act.fp && a.vars.node == atom.vars.node && a.vars.fp == atom.vars.fp && a.body.node == atom.body.node && a.body.fp == atom.body.fp {
+            return p.leaf(.Atom, lvl, i.to_u32())
+        }
+    }
+    let idx = p.atoms.len().to_u32()
+    p.atoms.push(move atom)
+    p.leaf(.Atom, lvl, idx)
+}
+
+fn TPool.has_action(p: TPool, root: u32) -> bool {
+    let stk: Vec<u32> = [root]
+    while stk.len() > 0 {
+        let x = stk[stk.len() - 1]
+        stk.truncate(stk.len() - 1)
+        let n = p.nodes[x.to_u64()]
+        if n.kind == .Atom && n.lvl == 2 { return true }
+        if n.kind == .Not || n.kind == .Always || n.kind == .Event {
+            stk.push(n.a)
+        } else if n.kind == .And || n.kind == .Or {
+            for i in n.ks.to_u64()..(n.ks + n.kl).to_u64() { stk.push(p.kids[i]) }
+        }
+    }
+    false
+}
+
+/// Range within a flat array.
+@derive(Copy, Eq)
+struct LRange {
+    start: u32
+    len: u32
+}
+
+/// A Streett pair `<>[]ea \/ []<>ae`.
+@derive(Copy, Eq)
+struct SPair {
+    ea: u32
+    ae: u32
+}
+
+/// One DNF disjunct of `fairness /\ ~property`.
+@derive(Copy)
+struct Pem {
+    group: u32
+    ae_state: LRange
+    ae_action: LRange
+    ea: LRange
+    streett: LRange
+}
+
+@derive(Copy, Eq)
+enum FKind {
+    Pred
+    And
+    Or
+    Always
+    Event
+}
+
+/// One state in the temporal particle tableau.
+@derive(Copy)
+struct Particle {
+    preds: LRange
+    next: LRange
+    succ: LRange
+    bits: u32
+}
+
+/// Particle tableau for a residual state-temporal formula.
+struct Tableau {
+    form_ids: Vec<u32>
+    form_kinds: Vec<FKind>
+    form_kr: Vec<LRange>
+    form_kids: Vec<u32>
+    prom_f: Vec<u32>
+    prom_b: Vec<u32>
+    init: Vec<u32>
+    particles: Vec<Particle>
+    pred_ids: Vec<u32>
+    next_forms: Vec<u32>
+    succ_ids: Vec<u32>
+    bits: Vec<u64>
+    words: u32
+}
+
+fn Tableau.new() -> Tableau {
+    Tableau {
+        form_ids: [],
+        form_kinds: [],
+        form_kr: [],
+        form_kids: [],
+        prom_f: [],
+        prom_b: [],
+        init: [],
+        particles: [],
+        pred_ids: [],
+        next_forms: [],
+        succ_ids: [],
+        bits: [],
+        words: 0
+    }
+}
+
+fn Tableau.has_form(t: Tableau, part: u32, form: u32) -> bool {
+    let base = t.particles[part.to_u64()].bits.to_u64()
+    let w = t.bits[base + (form / 64).to_u64()]
+    ((w >> (form % 64)) & 1) != 0
+}
+
+struct TGroup {
+    tf: u32
+    tab: Tableau
+}
+
+/// Normalized temporal negation: groups sharing a residual tableau plus all PEM clauses.
+struct LNorm {
+    lits: Vec<u32>
+    streett: Vec<SPair>
+    pems: Vec<Pem>
+    groups: Vec<TGroup>
+}
+
+fn LNorm.new() -> LNorm { LNorm { lits: [], streett: [], pems: [], groups: [] } }
+
+const RW_POS: u8 = 0
+const RW_NEG: u8 = 1
+const RW_SIMP: u8 = 2
+const RW_ALW: u8 = 3
+const RW_EVT: u8 = 4
+
+struct Rewriter {
+    memo: Map<u64, u32>
+    stk_op: Vec<u8>
+    stk_n: Vec<u32>
+}
+
+fn rw_key(op: u8, n: u32) -> u64 { (op.to_u64() << 32) | n.to_u64() }
+
+fn Rewriter.run(mut rw: Rewriter, mut p: TPool, op: u8, root: u32) -> u32 {
+    rw.stk_op.push(op)
+    rw.stk_n.push(root)
+    while rw.stk_n.len() > 0 {
+        let top = rw.stk_n.len() - 1
+        let co = rw.stk_op[top]
+        let cn = rw.stk_n[top]
+        if rw.memo.contains(rw_key(co, cn)) {
+            rw.stk_op.truncate(top)
+            rw.stk_n.truncate(top)
+            continue
+        }
+        let n = p.nodes[cn.to_u64()]
+        if co == RW_POS || co == RW_NEG {
+            let neg = co == RW_NEG
+            if n.lvl <= 2 {
+                let res = if neg { p.neg(cn) } else { cn }
+                rw.memo.insert(rw_key(co, cn), res)
+                rw.stk_op.truncate(top)
+                rw.stk_n.truncate(top)
+                continue
+            }
+            if n.kind == .Not {
+                let flip = if neg { RW_POS } else { RW_NEG }
+                match rw.memo.get_cloned(rw_key(flip, n.a)) {
+                    .Some(r) => {
+                        rw.memo.insert(rw_key(co, cn), r)
+                        rw.stk_op.truncate(top)
+                        rw.stk_n.truncate(top)
+                    }
+                    .None => {
+                        rw.stk_op.push(flip)
+                        rw.stk_n.push(n.a)
+                    }
+                }
+                continue
+            }
+            if n.kind == .And || n.kind == .Or {
+                let miss = L_NONE
+                let items: Vec<u32> = []
+                for i in n.ks.to_u64()..(n.ks + n.kl).to_u64() {
+                    let kid = p.kids[i]
+                    match rw.memo.get_cloned(rw_key(co, kid)) {
+                        .Some(r) => items.push(r)
+                        .None => {
+                            miss = kid
+                            break
+                        }
+                    }
+                }
+                if miss != L_NONE {
+                    rw.stk_op.push(co)
+                    rw.stk_n.push(miss)
+                } else {
+                    let is_and = (n.kind == .And) != neg
+                    let res = p.junction(is_and, items)
+                    rw.memo.insert(rw_key(co, cn), res)
+                    rw.stk_op.truncate(top)
+                    rw.stk_n.truncate(top)
+                }
+                continue
+            }
+            if n.kind == .Always || n.kind == .Event {
+                match rw.memo.get_cloned(rw_key(co, n.a)) {
+                    .Some(r) => {
+                        let res = if (n.kind == .Always) != neg { p.always(r) } else { p.event(r) }
+                        rw.memo.insert(rw_key(co, cn), res)
+                        rw.stk_op.truncate(top)
+                        rw.stk_n.truncate(top)
+                    }
+                    .None => {
+                        rw.stk_op.push(co)
+                        rw.stk_n.push(n.a)
+                    }
+                }
+                continue
+            }
+            rw.memo.insert(rw_key(co, cn), if neg { p.neg(cn) } else { cn })
+            rw.stk_op.truncate(top)
+            rw.stk_n.truncate(top)
+            continue
+        }
+        if co == RW_SIMP {
+            if n.lvl <= 2 {
+                rw.memo.insert(rw_key(co, cn), cn)
+                rw.stk_op.truncate(top)
+                rw.stk_n.truncate(top)
+                continue
+            }
+            if n.kind == .And || n.kind == .Or {
+                let miss = L_NONE
+                let items: Vec<u32> = []
+                for i in n.ks.to_u64()..(n.ks + n.kl).to_u64() {
+                    let kid = p.kids[i]
+                    match rw.memo.get_cloned(rw_key(RW_SIMP, kid)) {
+                        .Some(r) => items.push(r)
+                        .None => {
+                            miss = kid
+                            break
+                        }
+                    }
+                }
+                if miss != L_NONE {
+                    rw.stk_op.push(RW_SIMP)
+                    rw.stk_n.push(miss)
+                } else {
+                    let res = p.junction(n.kind == .And, items)
+                    rw.memo.insert(rw_key(co, cn), res)
+                    rw.stk_op.truncate(top)
+                    rw.stk_n.truncate(top)
+                }
+                continue
+            }
+            if n.kind == .Always || n.kind == .Event {
+                match rw.memo.get_cloned(rw_key(RW_SIMP, n.a)) {
+                    .None => {
+                        rw.stk_op.push(RW_SIMP)
+                        rw.stk_n.push(n.a)
+                    }
+                    .Some(mid) => {
+                        let op2 = if n.kind == .Always { RW_ALW } else { RW_EVT }
+                        match rw.memo.get_cloned(rw_key(op2, mid)) {
+                            .Some(r) => {
+                                rw.memo.insert(rw_key(co, cn), r)
+                                rw.stk_op.truncate(top)
+                                rw.stk_n.truncate(top)
+                            }
+                            .None => {
+                                rw.stk_op.push(op2)
+                                rw.stk_n.push(mid)
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            rw.memo.insert(rw_key(co, cn), cn)
+            rw.stk_op.truncate(top)
+            rw.stk_n.truncate(top)
+            continue
+        }
+        if co == RW_ALW {
+            let res = if n.kind == .Always { cn } else { p.always(cn) }
+            rw.memo.insert(rw_key(co, cn), res)
+            rw.stk_op.truncate(top)
+            rw.stk_n.truncate(top)
+            continue
+        }
+        let res = if n.kind == .Event { cn } else { p.event(cn) }
+        rw.memo.insert(rw_key(co, cn), res)
+        rw.stk_op.truncate(top)
+        rw.stk_n.truncate(top)
+    }
+    rw.memo.get_cloned(rw_key(op, root)) ?? root
+}
+
+const SLOT_NONE: u8 = 0
+const SLOT_AE_S: u8 = 1
+const SLOT_AE_A: u8 = 2
+const SLOT_EA: u8 = 3
+
+fn pem_slot(p: TPool, c: u32) -> (u8, u32) {
+    let n = p.nodes[c.to_u64()]
+    if n.kind != .Always && n.kind != .Event { return (SLOT_NONE, L_NONE) }
+    let inner = p.nodes[n.a.to_u64()]
+    if n.kind == .Always && inner.kind == .Event {
+        let lvl = p.nodes[inner.a.to_u64()].lvl
+        if lvl > 2 { return (SLOT_NONE, L_NONE) }
+        return (if lvl <= 1 { SLOT_AE_S } else { SLOT_AE_A }, inner.a)
+    }
+    if n.kind == .Event && inner.kind == .Always {
+        if p.nodes[inner.a.to_u64()].lvl > 2 { return (SLOT_NONE, L_NONE) }
+        return (SLOT_EA, inner.a)
+    }
+    (SLOT_NONE, L_NONE)
+}
+
+fn streett_of(p: TPool, c: u32) -> Option<SPair> {
+    let n = p.nodes[c.to_u64()]
+    if n.lvl != 3 || n.kind != .Or || n.kl != 2 { return .None }
+    let (s0, b0) = pem_slot(p, p.kids[n.ks.to_u64()])
+    let (s1, b1) = pem_slot(p, p.kids[n.ks.to_u64() + 1])
+    if s0 == SLOT_NONE || s1 == SLOT_NONE { return .None }
+    if s0 == SLOT_EA && s1 != SLOT_EA { return .Some(SPair { ea: b0, ae: b1 }) }
+    if s1 == SLOT_EA && s0 != SLOT_EA { return .Some(SPair { ea: b1, ae: b0 }) }
+    .None
+}
+
+@derive(Copy)
+struct DnfItem {
+    start: u32
+    lits: u32
+    pending: u32
+}
+
+fn expand_dnf(p: TPool, root: u32) -> (Vec<u32>, Vec<LRange>) {
+    let arena: Vec<u32> = [root]
+    let work: Vec<DnfItem> = [DnfItem { start: 0, lits: 0, pending: 1 }]
+    let out_lits: Vec<u32> = []
+    let clauses: Vec<LRange> = []
+    while work.len() > 0 {
+        let it = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if it.pending == 0 {
+            let start = out_lits.len().to_u32()
+            for i in it.start.to_u64()..(it.start + it.lits).to_u64() { out_lits.push(arena[i]) }
+            clauses.push(LRange { start, len: it.lits })
+            continue
+        }
+        let f = arena[(it.start + it.lits).to_u64()]
+        let n = p.nodes[f.to_u64()]
+        if n.kind == .Bool {
+            if n.a == 1 {
+                let start = arena.len().to_u32()
+                for i in it.start.to_u64()..(it.start + it.lits).to_u64() { arena.push(arena[i]) }
+                for i in (it.start + it.lits + 1).to_u64()..(it.start + it.lits + it.pending).to_u64() { arena.push(arena[i]) }
+                work.push(DnfItem { start, lits: it.lits, pending: it.pending - 1 })
+            }
+            continue
+        }
+        if n.lvl == 3 && n.kind == .Or {
+            if streett_of(p, f) is .Some(_) {
+                work.push(DnfItem { start: it.start, lits: it.lits + 1, pending: it.pending - 1 })
+                continue
+            }
+            let k = n.kl.to_u64()
+            while k > 0 {
+                k -= 1
+                let kid = p.kids[n.ks.to_u64() + k]
+                let start = arena.len().to_u32()
+                for i in it.start.to_u64()..(it.start + it.lits).to_u64() { arena.push(arena[i]) }
+                arena.push(kid)
+                for i in (it.start + it.lits + 1).to_u64()..(it.start + it.lits + it.pending).to_u64() { arena.push(arena[i]) }
+                work.push(DnfItem { start, lits: it.lits, pending: it.pending })
+            }
+            continue
+        }
+        if n.lvl == 3 && n.kind == .And {
+            let start = arena.len().to_u32()
+            for i in it.start.to_u64()..(it.start + it.lits).to_u64() { arena.push(arena[i]) }
+            for i in n.ks.to_u64()..(n.ks + n.kl).to_u64() { arena.push(p.kids[i]) }
+            for i in (it.start + it.lits + 1).to_u64()..(it.start + it.lits + it.pending).to_u64() { arena.push(arena[i]) }
+            work.push(DnfItem { start, lits: it.lits, pending: it.pending - 1 + n.kl })
+            continue
+        }
+        work.push(DnfItem { start: it.start, lits: it.lits + 1, pending: it.pending - 1 })
+    }
+    (out_lits, clauses)
+}
+
+fn push_uniq(mut xs: Vec<u32>, x: u32) {
+    for y in xs { if x == y { return } }
+    xs.push(x)
+}
+
+fn push_uniq_sp(mut xs: Vec<SPair>, x: SPair) {
+    for y in xs { if y.ea == x.ea && y.ae == x.ae { return } }
+    xs.push(x)
+}
+
+fn normalize_temporal(mut p: TPool, fair: [u32], props: [u32]) -> LNorm fails { Stop } {
+    let norm = LNorm.new()
+    if props.len() == 0 { return norm }
+    let negs: Vec<u32> = []
+    for pr in props { negs.push(p.neg(pr)) }
+    let viol = p.junction(false, negs)
+    let fair_all = p.junction(true, fair)
+    let whole = p.conj2(fair_all, viol)
+    let rw = Rewriter { memo: Map.new(), stk_op: [], stk_n: [] }
+    let nnf = rw.run(mut p, RW_POS, whole)
+    let simp = rw.run(mut p, RW_SIMP, nnf)
+    let (all_lits, clauses) = expand_dnf(p, simp)
+    for cl in clauses {
+        let ae_s: Vec<u32> = []
+        let ae_a: Vec<u32> = []
+        let ea: Vec<u32> = []
+        let sp: Vec<SPair> = []
+        let tfs: Vec<u32> = []
+        for i in cl.start.to_u64()..(cl.start + cl.len).to_u64() {
+            let c = all_lits[i]
+            let (sl, body) = pem_slot(p, c)
+            if sl == SLOT_AE_S {
+                push_uniq(mut ae_s, body)
+                continue
+            }
+            if sl == SLOT_AE_A {
+                push_uniq(mut ae_a, body)
+                continue
+            }
+            if sl == SLOT_EA {
+                push_uniq(mut ea, body)
+                continue
+            }
+            if streett_of(p, c) is .Some(pair) {
+                push_uniq_sp(mut sp, pair)
+                continue
+            }
+            if p.has_action(c) { return stop(255, "Temporal formula contains an action outside []<> or <>[]")? }
+            tfs.push(c)
+        }
+        ea.sort()
+        let ae_s_r = LRange { start: norm.lits.len().to_u32(), len: ae_s.len().to_u32() }
+        for x in ae_s { norm.lits.push(x) }
+        let ae_a_r = LRange { start: norm.lits.len().to_u32(), len: ae_a.len().to_u32() }
+        for x in ae_a { norm.lits.push(x) }
+        let ea_r = LRange { start: norm.lits.len().to_u32(), len: ea.len().to_u32() }
+        for x in ea { norm.lits.push(x) }
+        let sp_r = LRange { start: norm.streett.len().to_u32(), len: sp.len().to_u32() }
+        for x in sp { norm.streett.push(x) }
+        let tf = p.junction(true, tfs)
+        let gid: u32 = L_NONE
+        for g in 0..norm.groups.len() {
+            if norm.groups[g].tf == tf {
+                gid = g.to_u32()
+                break
+            }
+        }
+        if gid == L_NONE {
+            gid = norm.groups.len().to_u32()
+            norm.groups.push(TGroup { tf, tab: Tableau.new() })
+        }
+        norm.pems.push(Pem { group: gid, ae_state: ae_s_r, ae_action: ae_a_r, ea: ea_r, streett: sp_r })
+    }
+    norm
+}
+
+@derive(Copy)
+struct CoverItem {
+    todo: LRange
+    set: LRange
+    next: LRange
+}
+
+fn vec_has_range(v: [u32], r: LRange, x: u32) -> bool {
+    for i in r.start.to_u64()..(r.start + r.len).to_u64() { if v[i] == x { return true } }
+    false
+}
+
+@overflow(wrap)
+fn hash_u64s(xs: [u64]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for w in xs {
+        h = (h ^ w) * 0x0100_0000_01B3
+        h = h ^ (h >> 31)
+    }
+    h
+}
+
+fn push_cover(mut work: Vec<u32>, mut items: Vec<CoverItem>, it: CoverItem, pick: u64, extra: [u32], add_f: u32, prom: u32) {
+    let ts = work.len().to_u32()
+    for i in 0..it.todo.len.to_u64() {
+        if i != pick { work.push(work[it.todo.start.to_u64() + i]) }
+    }
+    for x in extra { work.push(x) }
+    let tlen = work.len().to_u32() - ts
+    let ss = work.len().to_u32()
+    for i in it.set.start.to_u64()..(it.set.start + it.set.len).to_u64() { work.push(work[i]) }
+    if add_f != L_NONE { work.push(add_f) }
+    let slen = work.len().to_u32() - ss
+    let ns = work.len().to_u32()
+    for i in it.next.start.to_u64()..(it.next.start + it.next.len).to_u64() { work.push(work[i]) }
+    if prom != L_NONE && !vec_has_range(work, it.next, prom) { work.push(prom) }
+    let nlen = work.len().to_u32() - ns
+    items.push(CoverItem {
+        todo: LRange { start: ts, len: tlen },
+        set: LRange { start: ss, len: slen },
+        next: LRange { start: ns, len: nlen }
+    })
+}
+
+fn build_tableau(p: TPool, root: u32) -> Tableau {
+    let tab = Tableau.new()
+    let idx_of: Map<u32, u32> = Map.new()
+    let stk: Vec<u32> = [root]
+    while stk.len() > 0 {
+        let x = stk[stk.len() - 1]
+        stk.truncate(stk.len() - 1)
+        if idx_of.contains(x) { continue }
+        idx_of.insert(x, tab.form_ids.len().to_u32())
+        tab.form_ids.push(x)
+        let n = p.nodes[x.to_u64()]
+        if n.lvl != 3 { continue }
+        if n.kind == .Always || n.kind == .Event {
+            stk.push(n.a)
+        } else if n.kind == .And || n.kind == .Or {
+            let k = n.kl.to_u64()
+            while k > 0 {
+                k -= 1
+                stk.push(p.kids[n.ks.to_u64() + k])
+            }
+        }
+    }
+    for fi in 0..tab.form_ids.len() {
+        let x = tab.form_ids[fi]
+        let n = p.nodes[x.to_u64()]
+        let fk: FKind = if n.lvl != 3 {
+            .Pred
+        } else {
+            match n.kind {
+                .And => .And
+                .Or => .Or
+                .Always => .Always
+                .Event => .Event
+                _ => .Pred
+            }
+        }
+        tab.form_kinds.push(fk)
+        let start = tab.form_kids.len().to_u32()
+        if fk == .And || fk == .Or {
+            for j in n.ks.to_u64()..(n.ks + n.kl).to_u64() {
+                tab.form_kids.push(idx_of.get_cloned(p.kids[j]) ?? 0u32)
+            }
+        } else if fk == .Always || fk == .Event {
+            let b = idx_of.get_cloned(n.a) ?? 0u32
+            tab.form_kids.push(b)
+            if fk == .Event {
+                tab.prom_f.push(fi.to_u32())
+                tab.prom_b.push(b)
+            }
+        }
+        tab.form_kr.push(LRange { start, len: tab.form_kids.len().to_u32() - start })
+    }
+    tab.words = ((tab.form_ids.len() + 63) / 64).to_u32()
+    let heads: Map<u64, u32> = Map.new()
+    let chain: Vec<u32> = []
+    let key: Vec<u64> = Vec.filled(tab.words.to_u64() * 2, 0)
+    let work: Vec<u32> = []
+    let items: Vec<CoverItem> = []
+    let out: Vec<u32> = []
+    let pass: i64 = -1
+    loop {
+        if pass >= tab.particles.len().to_i64() { break }
+        work.clear()
+        out.clear()
+        let start_len: u32 = 0
+        if pass < 0 {
+            work.push(0)
+            start_len = 1
+        } else {
+            let nr = tab.particles[pass.to_u64()].next
+            for i in nr.start.to_u64()..(nr.start + nr.len).to_u64() { work.push(tab.next_forms[i]) }
+            start_len = nr.len
+        }
+        items.push(CoverItem {
+            todo: LRange { start: 0, len: start_len },
+            set: LRange { start: 0, len: 0 },
+            next: LRange { start: 0, len: 0 }
+        })
+        while items.len() > 0 {
+            let it = items[items.len() - 1]
+            items.truncate(items.len() - 1)
+            if it.todo.len == 0 {
+                let ok = true
+                for i in it.set.start.to_u64()..(it.set.start + it.set.len).to_u64() {
+                    let f = work[i]
+                    if tab.form_kinds[f.to_u64()] != .Pred { continue }
+                    let fn_node = p.nodes[tab.form_ids[f.to_u64()].to_u64()]
+                    if fn_node.kind != .Not { continue }
+                    for j in it.set.start.to_u64()..(it.set.start + it.set.len).to_u64() {
+                        if tab.form_ids[work[j].to_u64()] == fn_node.a {
+                            ok = false
+                            break
+                        }
+                    }
+                    if !ok { break }
+                }
+                if !ok { continue }
+                for k in 0..key.len() { key[k] = 0 }
+                for i in it.set.start.to_u64()..(it.set.start + it.set.len).to_u64() {
+                    let f = work[i]
+                    key[(f / 64).to_u64()] = key[(f / 64).to_u64()] | (1u64 << (f % 64))
+                }
+                for i in it.next.start.to_u64()..(it.next.start + it.next.len).to_u64() {
+                    let f = work[i]
+                    let wi = tab.words.to_u64() + (f / 64).to_u64()
+                    key[wi] = key[wi] | (1u64 << (f % 64))
+                }
+                let h = hash_u64s(key)
+                let found = L_NONE
+                let cand = heads.get_cloned(h) ?? L_NONE
+                while cand != L_NONE {
+                    let base = tab.particles[cand.to_u64()].bits.to_u64()
+                    let same = true
+                    for k in 0..key.len() {
+                        if tab.bits[base + k] != key[k] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        found = cand
+                        break
+                    }
+                    cand = chain[cand.to_u64()]
+                }
+                if found == L_NONE {
+                    found = tab.particles.len().to_u32()
+                    let bstart = tab.bits.len().to_u32()
+                    for w in key { tab.bits.push(w) }
+                    let pstart = tab.pred_ids.len().to_u32()
+                    for i in it.set.start.to_u64()..(it.set.start + it.set.len).to_u64() {
+                        let f = work[i]
+                        if tab.form_kinds[f.to_u64()] == .Pred { tab.pred_ids.push(tab.form_ids[f.to_u64()]) }
+                    }
+                    let plen = tab.pred_ids.len().to_u32() - pstart
+                    let nstart = tab.next_forms.len().to_u32()
+                    for i in it.next.start.to_u64()..(it.next.start + it.next.len).to_u64() { tab.next_forms.push(work[i]) }
+                    tab.particles.push(Particle {
+                        preds: LRange { start: pstart, len: plen },
+                        next: LRange { start: nstart, len: it.next.len },
+                        succ: LRange { start: 0, len: 0 },
+                        bits: bstart
+                    })
+                    chain.push(heads.get_cloned(h) ?? L_NONE)
+                    heads.insert(h, found)
+                }
+                push_uniq(mut out, found)
+                continue
+            }
+            let pick: u64 = 0
+            for i in 0..it.todo.len.to_u64() {
+                let fk = tab.form_kinds[work[it.todo.start.to_u64() + i].to_u64()]
+                if fk == .Pred || fk == .And || fk == .Always {
+                    pick = i
+                    break
+                }
+            }
+            let f = work[it.todo.start.to_u64() + pick]
+            if vec_has_range(work, it.set, f) {
+                push_cover(mut work, mut items, it, pick, [], L_NONE, L_NONE)
+                continue
+            }
+            let fk = tab.form_kinds[f.to_u64()]
+            let kr = tab.form_kr[f.to_u64()]
+            if fk == .Pred {
+                push_cover(mut work, mut items, it, pick, [], f, L_NONE)
+            } else if fk == .And {
+                let extra: Vec<u32> = []
+                for j in kr.start.to_u64()..(kr.start + kr.len).to_u64() { extra.push(tab.form_kids[j]) }
+                push_cover(mut work, mut items, it, pick, extra, f, L_NONE)
+            } else if fk == .Always {
+                let extra: Vec<u32> = [tab.form_kids[kr.start.to_u64()]]
+                push_cover(mut work, mut items, it, pick, extra, f, f)
+            } else if fk == .Or {
+                let covered = false
+                for j in kr.start.to_u64()..(kr.start + kr.len).to_u64() {
+                    let kid = tab.form_kids[j]
+                    if vec_has_range(work, it.set, kid) || vec_has_range(work, it.todo, kid) {
+                        covered = true
+                        break
+                    }
+                }
+                if covered {
+                    push_cover(mut work, mut items, it, pick, [], f, L_NONE)
+                } else {
+                    let k = kr.len.to_u64()
+                    while k > 0 {
+                        k -= 1
+                        push_cover(mut work, mut items, it, pick, [tab.form_kids[kr.start.to_u64() + k]], f, L_NONE)
+                    }
+                }
+            } else {
+                let body = tab.form_kids[kr.start.to_u64()]
+                if vec_has_range(work, it.set, body) || vec_has_range(work, it.todo, body) || vec_has_range(work, it.next, f) {
+                    push_cover(mut work, mut items, it, pick, [], f, L_NONE)
+                } else {
+                    push_cover(mut work, mut items, it, pick, [], f, f)
+                    push_cover(mut work, mut items, it, pick, [body], f, L_NONE)
+                }
+            }
+        }
+        if pass < 0 {
+            for x in out { tab.init.push(x) }
+        } else {
+            let sstart = tab.succ_ids.len().to_u32()
+            for x in out { tab.succ_ids.push(x) }
+            tab.particles[pass.to_u64()].succ = LRange { start: sstart, len: out.len().to_u32() }
+        }
+        pass += 1
+    }
+    tab
+}
+
+/// Lazily reconstructed raw successor values for VIEW or SYMMETRY edges.
+struct AltSteps {
+    has_view: bool
+    has_sym: bool
+    sym: Sym
+    views: Vec<u64>
+    expanded: Vec<u8>
+    head: Vec<u32>
+    e_dst: Vec<u32>
+    e_raw: Vec<u32>
+    e_next: Vec<u32>
+    raw_vals: Vec<u64>
+}
+
+fn AltSteps.new(n: u64, has_view: bool, has_sym: bool, move sym: Sym) -> AltSteps {
+    let active = has_view || has_sym
+    let sz = if active { n } else { 0 }
+    AltSteps {
+        has_view,
+        has_sym,
+        sym: move sym,
+        views: if has_view { Vec.filled(n, UNDEF) } else { [] },
+        expanded: Vec.filled(sz, 0),
+        head: Vec.filled(sz, L_NONE),
+        e_dst: [],
+        e_raw: [],
+        e_next: [],
+        raw_vals: []
+    }
+}
+
+/// Runtime state for temporal checking over an explored `Run`.
+struct LiveRt {
+    pool: TPool
+    norm: LNorm
+    alt: AltSteps
+    cur_s: u64
+    cur_t: u64
+    cur_pair: bool
+    cur_stutter: bool
+    next_acts: Vec<Act>
+    next_parts: Vec<Vec<Act>>
+    fair_acts: Vec<u32>
+    all_vars_node: Vec<u32>
+    base_fair: Vec<u8>
+    has_base_fair: bool
+    constraints: Vec<Act>
+    act_constraints: Vec<Act>
+    view_act: Act
+    has_constraints: bool
+    nv: u64
+    n_states: u64
+    n_inits: u64
+    ae_gen: u32
+    tmp_ae_s: Vec<u32>
+    tmp_ae_a: Vec<u32>
+    tmp_members: Vec<u32>
+    tmp_stk_n: Vec<u32>
+    tmp_stk_k: Vec<u32>
+    tmp_idx: Vec<u32>
+    tmp_low: Vec<u32>
+    tmp_comp: Vec<u32>
+    tmp_on_stk: Vec<u8>
+}
+
+fn ir_env_match(env_a: [u64], env_b: [u64], ka: u64, kb: u64) -> Option<bool> {
+    let i = env_a.len()
+    while i > 0 {
+        i -= 1
+        if env_a[i] == ka { return .Some(env_b[i] == kb) }
+        if env_b[i] == kb { return .Some(false) }
+    }
+    .None
+}
+
+fn ir_eq(mut cx: Cx, a: u32, a_fp: u64, b: u32, b_fp: u64, mut env_a: Vec<u64>, mut env_b: Vec<u64>, depth: u32) -> bool {
+    if depth > 48 { return false }
+    let x = cx.ir[a.to_u64()]
+    let y = cx.ir[b.to_u64()]
+    if x.op == .Memo && y.op == .Const {
+        let r = try cx.eval(a, 0)
+        if r is .Ok(v) {
+            let eqr = try cx.v.eq(v, cx.consts[y.a.to_u64()])
+            return eqr is .Ok(true)
+        }
+        return false
+    }
+    if x.op == .Const && y.op == .Memo {
+        let r = try cx.eval(b, 0)
+        if r is .Ok(v) {
+            let eqr = try cx.v.eq(cx.consts[x.a.to_u64()], v)
+            return eqr is .Ok(true)
+        }
+        return false
+    }
+    if x.op == .Memo { return ir_eq(mut cx, x.a, 0, b, b_fp, mut env_a, mut env_b, depth + 1) }
+    if y.op == .Memo { return ir_eq(mut cx, a, a_fp, y.a, 0, mut env_a, mut env_b, depth + 1) }
+    if x.op == .Up {
+        let f = a_fp
+        for _ in 0..x.a { f = cx.st[f - 1] }
+        let ka = (f << 32) | x.b.to_u64()
+        if y.op == .Loc || y.op == .Up {
+            let fb = b_fp
+            let sb = if y.op == .Up {
+                for _ in 0..y.a { fb = cx.st[fb - 1] }
+                y.b.to_u64()
+            } else { y.a.to_u64() }
+            let kb = (fb << 32) | sb
+            if ir_env_match(env_a, env_b, ka, kb) is .Some(m) { return m }
+            let va = cx.st[f + x.b.to_u64()]
+            let vb = cx.st[fb + sb]
+            if va & 7 == T_NONE && va != UNDEF { return ir_eq(mut cx, (va >> 35).to_u32(), (va >> 3) & 0xffff_ffff, b, b_fp, mut env_a, mut env_b, depth + 1) }
+            if vb & 7 == T_NONE && vb != UNDEF { return ir_eq(mut cx, a, a_fp, (vb >> 35).to_u32(), (vb >> 3) & 0xffff_ffff, mut env_a, mut env_b, depth + 1) }
+            return va == vb
+        }
+        let va = cx.st[f + x.b.to_u64()]
+        if va & 7 == T_NONE && va != UNDEF { return ir_eq(mut cx, (va >> 35).to_u32(), (va >> 3) & 0xffff_ffff, b, b_fp, mut env_a, mut env_b, depth + 1) }
+        return false
+    }
+    if y.op == .Up { return ir_eq(mut cx, b, b_fp, a, a_fp, mut env_b, mut env_a, depth + 1) }
+    if x.op == .Loc {
+        let ka = (a_fp << 32) | x.a.to_u64()
+        if y.op == .Loc {
+            let kb = (b_fp << 32) | y.a.to_u64()
+            if ir_env_match(env_a, env_b, ka, kb) is .Some(m) { return m }
+        } else if ir_env_match(env_a, env_b, ka, u64.MAX) is .Some(_) {
+            return false
+        }
+        let v = cx.st[a_fp + x.a.to_u64()]
+        if v & 7 == T_NONE && v != UNDEF {
+            return ir_eq(mut cx, (v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, b, b_fp, mut env_a, mut env_b, depth + 1)
+        }
+    }
+    if y.op == .Loc {
+        let kb = (b_fp << 32) | y.a.to_u64()
+        if ir_env_match(env_a, env_b, u64.MAX, kb) is .Some(_) { return false }
+        let v = cx.st[b_fp + y.a.to_u64()]
+        if v & 7 == T_NONE && v != UNDEF {
+            return ir_eq(mut cx, a, a_fp, (v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, mut env_a, mut env_b, depth + 1)
+        }
+    }
+    if x.op == .Call && y.op == .Call && x.a == y.a && x.c == y.c {
+        let same = true
+        for i in 0..x.c.to_u64() {
+            if !ir_eq(mut cx, cx.xs[x.b.to_u64() + 1 + i], a_fp, cx.xs[y.b.to_u64() + 1 + i], b_fp, mut env_a, mut env_b, depth + 1) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    if env_a.len() == 0 && a == b && a_fp == b_fp { return true }
+    if x.op != y.op { return false }
+    match x.op {
+        .Var | .VarP => x.a == y.a
+        .Const => {
+            let ca = cx.consts[x.a.to_u64()]
+            let cb = cx.consts[y.a.to_u64()]
+            if ca == cb { return true }
+            let eqr = try cx.v.eq(ca, cb)
+            eqr is .Ok(true)
+        }
+        .Loc => {
+            if a_fp >= cx.st.len() || b_fp >= cx.st.len() { return false }
+            cx.st[a_fp + x.a.to_u64()] == cx.st[b_fp + y.a.to_u64()]
+        }
+        .And | .Or | .Tuple | .SetOf | .Prod => {
+            if x.b != y.b { return false }
+            for i in 0..x.b.to_u64() {
+                if !ir_eq(mut cx, cx.xs[x.a.to_u64() + i], a_fp, cx.xs[y.a.to_u64() + i], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            }
+            true
+        }
+        .Not | .Unch | .Neg | .Subset | .Union | .Domain | .En | .Prime => ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1)
+        .Imp | .Iff | .Eq | .Ne | .In | .NotIn | .SubEq | .App | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Range | .Cup | .Cap | .Diff | .SqAct | .AnAct => {
+            ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1) && ir_eq(mut cx, x.b, a_fp, y.b, b_fp, mut env_a, mut env_b, depth + 1)
+        }
+        .If => ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1) && ir_eq(mut cx, x.b, a_fp, y.b, b_fp, mut env_a, mut env_b, depth + 1) && ir_eq(mut cx, x.c, a_fp, y.c, b_fp, mut env_a, mut env_b, depth + 1)
+        .Field => x.b == y.b && ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1)
+        .Except => {
+            if x.c != y.c || !ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            let xa = x.b.to_u64()
+            let ya = y.b.to_u64()
+            for _ in 0..x.c {
+                let xl = cx.xs[xa].to_u64()
+                let yl = cx.xs[ya].to_u64()
+                if xl != yl { return false }
+                let ata = cx.xs[xa + 1]
+                let atb = cx.xs[ya + 1]
+                if (ata == NONE) != (atb == NONE) { return false }
+                for k in 0..xl {
+                    if !ir_eq(mut cx, cx.xs[xa + 3 + k], a_fp, cx.xs[ya + 3 + k], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+                }
+                let elen = env_a.len()
+                if ata != NONE {
+                    env_a.push((a_fp << 32) | ata.to_u64())
+                    env_b.push((b_fp << 32) | atb.to_u64())
+                }
+                let ok = ir_eq(mut cx, cx.xs[xa + 2], a_fp, cx.xs[ya + 2], b_fp, mut env_a, mut env_b, depth + 1)
+                env_a.truncate(elen)
+                env_b.truncate(elen)
+                if !ok { return false }
+                xa += 3 + xl
+                ya += 3 + yl
+            }
+            true
+        }
+        .Rec | .RecSet => {
+            if x.b != y.b { return false }
+            for i in 0..x.b.to_u64() {
+                if cx.xs[x.a.to_u64() + 2 * i] != cx.xs[y.a.to_u64() + 2 * i] { return false }
+                if !ir_eq(mut cx, cx.xs[x.a.to_u64() + 2 * i + 1], a_fp, cx.xs[y.a.to_u64() + 2 * i + 1], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            }
+            true
+        }
+        .FcnSet => ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1) && ir_eq(mut cx, x.b, a_fp, y.b, b_fp, mut env_a, mut env_b, depth + 1)
+        .Case => {
+            if x.b != y.b { return false }
+            if (x.c == NONE) != (y.c == NONE) { return false }
+            if x.c != NONE && !ir_eq(mut cx, x.c, a_fp, y.c, b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            for i in 0..2 * x.b.to_u64() {
+                if !ir_eq(mut cx, cx.xs[x.a.to_u64() + i], a_fp, cx.xs[y.a.to_u64() + i], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            }
+            true
+        }
+        .All | .Any | .Choose | .Filter | .MapSet | .Fcn => {
+            if x.b != y.b { return false }
+            let elen = env_a.len()
+            for i in 0..x.b.to_u64() {
+                let xs = cx.xs[x.a.to_u64() + 3 * i]
+                let ys = cx.xs[y.a.to_u64() + 3 * i]
+                if (xs == NONE) != (ys == NONE) { env_a.truncate(elen); env_b.truncate(elen); return false }
+                if xs != NONE && !ir_eq(mut cx, xs, a_fp, ys, b_fp, mut env_a, mut env_b, depth + 1) { env_a.truncate(elen); env_b.truncate(elen); return false }
+                let wa = cx.xs[x.a.to_u64() + 3 * i + 2]
+                let wb = cx.xs[y.a.to_u64() + 3 * i + 2]
+                if wa != wb { env_a.truncate(elen); env_b.truncate(elen); return false }
+                let slots = if wa == 0 { 1u32 } else { wa }
+                let sa = cx.xs[x.a.to_u64() + 3 * i + 1]
+                let sb = cx.xs[y.a.to_u64() + 3 * i + 1]
+                for k in 0..slots {
+                    env_a.push((a_fp << 32) | (sa + k).to_u64())
+                    env_b.push((b_fp << 32) | (sb + k).to_u64())
+                }
+            }
+            let ok = ir_eq(mut cx, x.c, a_fp, y.c, b_fp, mut env_a, mut env_b, depth + 1)
+            env_a.truncate(elen)
+            env_b.truncate(elen)
+            ok
+        }
+        .Let => {
+            if x.b != y.b { return false }
+            let elen = env_a.len()
+            for i in 0..x.b.to_u64() {
+                if !ir_eq(mut cx, cx.xs[x.a.to_u64() + 2 * i + 1], a_fp, cx.xs[y.a.to_u64() + 2 * i + 1], b_fp, mut env_a, mut env_b, depth + 1) {
+                    env_a.truncate(elen)
+                    env_b.truncate(elen)
+                    return false
+                }
+                env_a.push((a_fp << 32) | cx.xs[x.a.to_u64() + 2 * i].to_u64())
+                env_b.push((b_fp << 32) | cx.xs[y.a.to_u64() + 2 * i].to_u64())
+            }
+            let ok = ir_eq(mut cx, x.c, a_fp, y.c, b_fp, mut env_a, mut env_b, depth + 1)
+            env_a.truncate(elen)
+            env_b.truncate(elen)
+            ok
+        }
+        .B => {
+            if cx.fns[x.a.to_u64()] != cx.fns[y.a.to_u64()] || x.c != y.c { return false }
+            for i in 0..x.c.to_u64() {
+                if !ir_eq(mut cx, cx.xs[x.b.to_u64() + i], a_fp, cx.xs[y.b.to_u64() + i], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            }
+            true
+        }
+        .Call => {
+            if x.c != y.c { return false }
+            if x.a != y.a {
+                let ox = cx.ops[x.a.to_u64()]
+                let oy = cx.ops[y.a.to_u64()]
+                if ox.def == NONE || ox.def != oy.def || ox.ctx != oy.ctx || ox.nparams != oy.nparams || ox.lam != oy.lam { return false }
+                let la = cx.xs[x.b.to_u64()]
+                let lb = cx.xs[y.b.to_u64()]
+                if (la == 0) != (lb == 0) { return false }
+            }
+            for i in 0..x.c.to_u64() {
+                if !ir_eq(mut cx, cx.xs[x.b.to_u64() + 1 + i], a_fp, cx.xs[y.b.to_u64() + 1 + i], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            }
+            true
+        }
+        .CallArg => {
+            if x.c != y.c || !ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            for i in 0..x.c.to_u64() {
+                if !ir_eq(mut cx, cx.xs[x.b.to_u64() + i], a_fp, cx.xs[y.b.to_u64() + i], b_fp, mut env_a, mut env_b, depth + 1) { return false }
+            }
+            true
+        }
+        .Lam => x.a == y.a && x.b == y.b
+        .FcnOp => x.a == y.a && ir_eq(mut cx, x.b, a_fp, y.b, b_fp, mut env_a, mut env_b, depth + 1)
+        .FcnCall => ir_eq(mut cx, x.a, a_fp, y.a, b_fp, mut env_a, mut env_b, depth + 1) && ir_eq(mut cx, x.b, a_fp, y.b, b_fp, mut env_a, mut env_b, depth + 1) && ir_eq(mut cx, x.c, a_fp, y.c, b_fp, mut env_a, mut env_b, depth + 1)
+        _ => false
+    }
+}
+
+fn Cx.extract_var_slots(cx: Cx, n: u32, fp: u64, mut slots: Vec<u32>, mut vars_seen: Vec<u8>, depth: u32) -> bool {
+    if depth > 16 { return false }
+    let x = cx.ir[n.to_u64()]
+    if x.lvl == 0 { return true }
+    if x.op == .Var {
+        let v = x.a.to_u64()
+        if v < vars_seen.len() { vars_seen[v] = 1 }
+        let stk: Vec<u32> = [cx.var_shape[v]]
+        while stk.len() > 0 {
+            let sid = stk[stk.len() - 1]
+            stk.truncate(stk.len() - 1)
+            let sh = cx.shapes[sid.to_u64()]
+            if sh.set {
+                for c in cx.places[sh.slot.to_u64()].slots { push_uniq(mut slots, c) }
+            } else if sh.leaf {
+                push_uniq(mut slots, sh.slot)
+            } else {
+                for i in 0..sh.n { stk.push(sh.first + i) }
+            }
+        }
+        return true
+    }
+    if x.op == .Tuple {
+        for i in 0..x.b.to_u64() {
+            if !cx.extract_var_slots(cx.xs[x.a.to_u64() + i], fp, mut slots, mut vars_seen, depth + 1) { return false }
+        }
+        return true
+    }
+    if x.op == .Loc {
+        let v = cx.st[fp + x.a.to_u64()]
+        if v & 7 == T_NONE && v != UNDEF {
+            return cx.extract_var_slots((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, mut slots, mut vars_seen, depth + 1)
+        }
+        return false
+    }
+    if x.op == .Call && x.c == 0 {
+        let op = cx.ops[x.a.to_u64()]
+        if op.fl & FL_REC != 0 || op.memo { return false }
+        let link = cx.xs[x.b.to_u64()]
+        let f = fp
+        if link == 0 { f = 0 } else { for _ in 1..link { f = cx.st[f - 1] } }
+        return cx.extract_var_slots(op.body, f, mut slots, mut vars_seen, depth + 1)
+    }
+    false
+}
+
+fn Cx.live_split_or(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Or {
+        for i in 0..x.b.to_u64() { cx.live_split_or(cx.xs[x.a.to_u64() + i], fp, size, mut out)? }
+        return
+    }
+    if x.op == .Any {
+        if cx.t_fixed_binders(x, fp)? is .Some(total) {
+            if total <= 4096 {
+                for f in cx.t_spread(x, fp, size)? { cx.live_split_or(x.c, f, size, mut out)? }
+                return
+            }
+        }
+    }
+    if x.op == .Let && cx.t_fixed_lets(x) {
+        let f = cx.copy_frame_live(fp, size)
+        cx.bind_lets(x, f)
+        return cx.live_split_or(x.c, f, size, mut out)?
+    }
+    out.push(act_of(n, size, fp))
+}
+
+fn Cx.is_next_action(mut cx: Cx, a: Act, next_acts: [Act]) -> bool {
+    if next_acts.len() == 0 { return false }
+    let parts: Vec<Act> = []
+    let r = try cx.live_split_or(a.node, a.fp, a.size, mut parts)
+    match move r {
+        .Err(_) => return false
+        .Ok(_) => ()
+    }
+    if parts.len() != next_acts.len() { return false }
+    let env_a: Vec<u64> = []
+    let env_b: Vec<u64> = []
+    for x in next_acts {
+        let matched = false
+        for y in parts {
+            env_a.clear()
+            env_b.clear()
+            if ir_eq(mut cx, x.node, x.fp, y.node, y.fp, mut env_a, mut env_b, 0) {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+fn Cx.wrap_lets_clean(mut cx: Cx, node: u32, lets: [u32]) -> u32 {
+    let cur = node
+    let i = lets.len()
+    while i > 0 {
+        i -= 1
+        let ln = cx.ir[lets[i].to_u64()]
+        let lvl = cx.ir[cur.to_u64()].lvl
+        if ln.lvl > lvl { lvl = ln.lvl }
+        let fl = cx.ir[cur.to_u64()].fl | ln.fl
+        let prev = cur
+        cur = cx.ir.len().to_u32()
+        cx.ir.push(Ir { op: .Let, lvl, fl, a: ln.a, b: ln.b, c: prev })
+    }
+    cur
+}
+
+fn Cx.make_atom(mut cx: Cx, mut p: TPool, kind: u8, act_kind: u8, node: u32, vars_node: u32, body_node: u32, fp: u64, size: u32, lets: [u32], next_acts: [Act]) -> u32 {
+    let wn = cx.wrap_lets_clean(node, lets)
+    let wb = if body_node == NONE { NONE } else { cx.wrap_lets_clean(body_node, lets) }
+    let wv = if vars_node == NONE { NONE } else { cx.wrap_lets_clean(vars_node, lets) }
+    let en_node = NONE
+    if kind == L_ATOM_ENABLED {
+        en_node = cx.ir.len().to_u32()
+        cx.ir.push(Ir { op: .En, lvl: 1, fl: FL_PRIME, a: wn, b: 0, c: 0 })
+    }
+    let var_slots: Vec<u32> = []
+    let all_vars = false
+    if vars_node != NONE {
+        let seen: Vec<u8> = Vec.filled(cx.vars.len(), 0)
+        if cx.extract_var_slots(vars_node, fp, mut var_slots, mut seen, 0) {
+            all_vars = true
+            for s in seen { if s == 0 { all_vars = false; break } }
+        } else {
+            var_slots.clear()
+        }
+    }
+    let is_next = false
+    if kind == L_ATOM_ENABLED && body_node != NONE {
+        is_next = cx.is_next_action(act_of(body_node, size, fp), next_acts)
+    }
+    let atom = LAtom {
+        kind,
+        act_kind,
+        act: act_of(wn, size, fp),
+        en_act: act_of(en_node, size, fp),
+        vars: act_of(wv, size, fp),
+        body: act_of(wb, size, fp),
+        var_slots,
+        all_vars,
+        is_next,
+        root: cx.trees.root(),
+        memo: true,
+        visits: 0,
+        misses: 0,
+        cache: []
+    }
+    p.add_atom(move atom)
+}
+
+fn Cx.t_fixed_binders(mut cx: Cx, x: Ir, fp: u64) -> Option<u64> fails { Stop } {
+    let total: u64 = 1
+    for i in 0..x.b.to_u64() {
+        let s = cx.xs[x.a.to_u64() + 3 * i]
+        if s == NONE { return .None }
+        let sr = cx.ir[s.to_u64()]
+        if sr.lvl != 0 || sr.fl & FL_IMPURE != 0 { return .None }
+        let v = cx.evals(s, fp)?
+        if !cx.v.finite(v) { return .None }
+        total *= cx.v.card(v)?
+    }
+    .Some(total)
+}
+
+fn Cx.t_spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = [fp]
+    for i in 0..x.b.to_u64() {
+        let t = x.a.to_u64() + 3 * i
+        let s = cx.evals(cx.xs[t], fp)?
+        let n = cx.v.card(s)?
+        let more: Vec<u64> = []
+        for f in out {
+            for j in 0..n {
+                let g = cx.copy_frame_live(f, size)
+                let e = cx.v.nth(s, j)?
+                cx.bind(t, e, g)?
+                more.push(g)
+            }
+        }
+        out = move more
+    }
+    out
+}
+
+fn Cx.copy_frame_live(mut cx: Cx, fp: u64, size: u32) -> u64 {
+    let f = cx.frame(size, cx.st[fp - 1])
+    for i in 0..size.to_u64() { cx.st[f + i] = cx.st[fp + i] }
+    f
+}
+
+fn Cx.t_fixed_lets(cx: Cx, x: Ir) -> bool {
+    for i in 0..x.b.to_u64() {
+        let y = cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()]
+        if y.lvl != 0 || y.fl & FL_IMPURE != 0 { return false }
+    }
+    true
+}
+
+fn Cx.lower_temp(mut cx: Cx, mut p: TPool, n: u32, fp: u64, size: u32, mut lets: Vec<u32>, next_acts: [Act]) -> u32 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Const {
+        let v = cx.consts[x.a.to_u64()]
+        if v == TRUE { return p.t_true }
+        if v == FALSE { return p.t_false }
+        return cx.make_atom(mut p, L_ATOM_STATE, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+    }
+    if x.op == .Not {
+        let inner = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        return p.neg(inner)
+    }
+    if x.op == .Always {
+        let inner = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        return p.always(inner)
+    }
+    if x.op == .Event {
+        let inner = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        return p.event(inner)
+    }
+    if x.op == .Leads {
+        let lhs = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        let rhs = cx.lower_temp(mut p, x.b, fp, size, mut lets, next_acts)?
+        let ev = p.event(rhs)
+        let d = p.disj2(p.neg(lhs), ev)
+        return p.always(d)
+    }
+    if x.op == .Wf {
+        if cx.ir[x.a.to_u64()].lvl > 1 { return stop(255, "WF subscript cannot be action-level or temporal")? }
+        if cx.ir[x.b.to_u64()].lvl > 2 { return stop(255, "WF action cannot contain temporal operators")? }
+        let an = cx.ir.len().to_u32()
+        cx.ir.push(Ir { op: .AnAct, lvl: 2, fl: FL_PRIME, a: x.b, b: x.a, c: 0 })
+        let en = cx.make_atom(mut p, L_ATOM_ENABLED, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
+        let ang = cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
+        let d = p.disj2(p.neg(en), ang)
+        return p.always(p.event(d))
+    }
+    if x.op == .Sf {
+        if cx.ir[x.a.to_u64()].lvl > 1 { return stop(255, "SF subscript cannot be action-level or temporal")? }
+        if cx.ir[x.b.to_u64()].lvl > 2 { return stop(255, "SF action cannot contain temporal operators")? }
+        let an = cx.ir.len().to_u32()
+        cx.ir.push(Ir { op: .AnAct, lvl: 2, fl: FL_PRIME, a: x.b, b: x.a, c: 0 })
+        let en = cx.make_atom(mut p, L_ATOM_ENABLED, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
+        let ang = cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
+        let off = p.event(p.always(p.neg(en)))
+        let taken = p.always(p.event(ang))
+        return p.disj2(off, taken)
+    }
+    if x.op == .Unch {
+        return cx.make_atom(mut p, L_ATOM_UNCH, L_ACT_RAW, n, x.a, NONE, fp, size, lets, next_acts)
+    }
+    if x.op == .En {
+        let sub = cx.ir[x.a.to_u64()]
+        if sub.op == .AnAct {
+            if sub.b != NONE && cx.ir[sub.b.to_u64()].lvl <= 1 && cx.ir[sub.a.to_u64()].lvl <= 2 {
+                return cx.make_atom(mut p, L_ATOM_ENABLED, L_ACT_AN, x.a, sub.b, sub.a, fp, size, lets, next_acts)
+            }
+        }
+        return cx.make_atom(mut p, L_ATOM_STATE, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+    }
+    if x.op == .AnAct {
+        if cx.ir[x.a.to_u64()].lvl > 2 || cx.ir[x.b.to_u64()].lvl > 1 { return stop(255, "Angle action cannot contain temporal operators")? }
+        return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_AN, n, x.b, x.a, fp, size, lets, next_acts)
+    }
+    if x.op == .SqAct {
+        if cx.ir[x.a.to_u64()].lvl > 2 || cx.ir[x.b.to_u64()].lvl > 1 { return stop(255, "Box action cannot contain temporal operators")? }
+        return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_SQ, n, x.b, x.a, fp, size, lets, next_acts)
+    }
+    if x.lvl <= 1 {
+        return cx.make_atom(mut p, L_ATOM_STATE, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+    }
+    if x.op == .And || x.op == .Or {
+        let items: Vec<u32> = []
+        for i in x.a.to_u64()..(x.a + x.b).to_u64() {
+            items.push(cx.lower_temp(mut p, cx.xs[i], fp, size, mut lets, next_acts)?)
+        }
+        return p.junction(x.op == .And, items)
+    }
+    if x.op == .Imp {
+        if cx.ir[x.a.to_u64()].lvl == 0 && cx.ir[x.a.to_u64()].fl & FL_IMPURE == 0 {
+            let cond = cx.evalb(x.a, fp)?
+            if !cond { return p.t_true }
+            return cx.lower_temp(mut p, x.b, fp, size, mut lets, next_acts)?
+        }
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        let lhs = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        let rhs = cx.lower_temp(mut p, x.b, fp, size, mut lets, next_acts)?
+        return p.disj2(p.neg(lhs), rhs)
+    }
+    if x.op == .Iff {
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        let lhs = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        let rhs = cx.lower_temp(mut p, x.b, fp, size, mut lets, next_acts)?
+        let b1 = p.conj2(lhs, rhs)
+        let b2 = p.conj2(p.neg(lhs), p.neg(rhs))
+        return p.disj2(b1, b2)
+    }
+    if x.op == .If {
+        if cx.ir[x.a.to_u64()].lvl == 0 && cx.ir[x.a.to_u64()].fl & FL_IMPURE == 0 {
+            let branch = if cx.evalb(x.a, fp)? { x.b } else { x.c }
+            return cx.lower_temp(mut p, branch, fp, size, mut lets, next_acts)?
+        }
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        if cx.ir[x.a.to_u64()].lvl >= 3 { return stop(255, "Temporal IF condition is not supported")? }
+        let c = cx.lower_temp(mut p, x.a, fp, size, mut lets, next_acts)?
+        let a = cx.lower_temp(mut p, x.b, fp, size, mut lets, next_acts)?
+        let b = cx.lower_temp(mut p, x.c, fp, size, mut lets, next_acts)?
+        return p.disj2(p.conj2(c, a), p.conj2(p.neg(c), b))
+    }
+    if x.op == .Case {
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        let parts: Vec<u32> = []
+        let prev = p.t_true
+        for i in 0..x.b.to_u64() {
+            let gnode = cx.xs[x.a.to_u64() + 2 * i]
+            let bnode = cx.xs[x.a.to_u64() + 2 * i + 1]
+            if cx.ir[gnode.to_u64()].lvl == 0 && cx.ir[gnode.to_u64()].fl & FL_IMPURE == 0 {
+                if cx.evalb(gnode, fp)? {
+                    let b = cx.lower_temp(mut p, bnode, fp, size, mut lets, next_acts)?
+                    parts.push(p.conj2(prev, b))
+                    return p.junction(false, parts)
+                }
+                continue
+            }
+            if cx.ir[gnode.to_u64()].lvl >= 3 { return stop(255, "Temporal CASE guard is not supported")? }
+            let g = cx.lower_temp(mut p, gnode, fp, size, mut lets, next_acts)?
+            let b = cx.lower_temp(mut p, bnode, fp, size, mut lets, next_acts)?
+            parts.push(p.conj2(p.conj2(prev, g), b))
+            prev = p.conj2(prev, p.neg(g))
+        }
+        if x.c != NONE {
+            let o = cx.lower_temp(mut p, x.c, fp, size, mut lets, next_acts)?
+            parts.push(p.conj2(prev, o))
+        }
+        return p.junction(false, parts)
+    }
+    if x.op == .All || x.op == .Any {
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        match cx.t_fixed_binders(x, fp)? {
+            .None => return stop(255, "Quantifier over non-constant set in temporal formula is not supported")?
+            .Some(total) => {
+                if total == 0 { return if x.op == .All { p.t_true } else { p.t_false } }
+                let frames = cx.t_spread(x, fp, size)?
+                let items: Vec<u32> = []
+                for f in frames {
+                    items.push(cx.lower_temp(mut p, x.c, f, size, mut lets, next_acts)?)
+                }
+                return p.junction(x.op == .All, items)
+            }
+        }
+    }
+    if x.op == .Let {
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        if cx.t_fixed_lets(x) {
+            let f = cx.copy_frame_live(fp, size)
+            cx.bind_lets(x, f)
+            return cx.lower_temp(mut p, x.c, f, size, mut lets, next_acts)?
+        }
+        lets.push(n)
+        let res = cx.lower_temp(mut p, x.c, fp, size, mut lets, next_acts)?
+        lets.truncate(lets.len() - 1)
+        return res
+    }
+    if x.op == .Call {
+        if x.lvl == 2 {
+            return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+        }
+        let op = cx.ops[x.a.to_u64()]
+        if op.fl & FL_REC != 0 || op.memo { return stop(255, "Recursive temporal operator is not supported")? }
+        if lets.len() > 0 { return stop(255, "Temporal operator call inside state-level LET is not supported")? }
+        let f = cx.enter(x, op, fp)?
+        return cx.lower_temp(mut p, op.body, f, op.nslots, mut lets, next_acts)?
+    }
+    if x.lvl == 2 {
+        return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
+    }
+    stop(255, "Unsupported construct in temporal formula")?
+}
+
+/// Loads state `s` into `cx.cs`.
+fn Cx.live_load_state(mut cx: Cx, r: Run, mut rt: LiveRt, s: u64) {
+    if rt.cur_s == s && !rt.cur_pair { return }
+    let base = s * r.s.w
+    for i in 0..cx.ns {
+        let mask = (1u64 << r.s.width[i]) - 1
+        cx.cs[3 * i] = ((r.s.data[base + r.s.word[i].to_u64()] >> r.s.off[i]) & mask).to_u32()
+    }
+    rt.cur_s = s
+    rt.cur_pair = false
+}
+
+/// Loads state pair `(s, t)` into `cx.cs`.
+fn Cx.live_load_pair(mut cx: Cx, r: Run, mut rt: LiveRt, s: u64, t: u64, stutter: bool) {
+    if rt.cur_s != s {
+        let base = s * r.s.w
+        for i in 0..cx.ns {
+            let mask = (1u64 << r.s.width[i]) - 1
+            cx.cs[3 * i] = ((r.s.data[base + r.s.word[i].to_u64()] >> r.s.off[i]) & mask).to_u32()
+        }
+        rt.cur_s = s
+    }
+    if !rt.cur_pair || rt.cur_t != t || rt.cur_stutter != stutter {
+        if stutter {
+            for i in 0..cx.ns {
+                cx.cs[3 * i + 1] = cx.cs[3 * i]
+                cx.cs[3 * i + 2] = 0
+            }
+        } else {
+            let base = t * r.s.w
+            for i in 0..cx.ns {
+                let mask = (1u64 << r.s.width[i]) - 1
+                let c = ((r.s.data[base + r.s.word[i].to_u64()] >> r.s.off[i]) & mask).to_u32()
+                cx.cs[3 * i + 1] = c
+                cx.cs[3 * i + 2] = if cx.chunk[i] != NONE { c ^ cx.cs[3 * i] } else if c == cx.cs[3 * i] { 0 } else { 1 }
+            }
+        }
+        rt.cur_t = t
+        rt.cur_pair = true
+        rt.cur_stutter = stutter
+    }
+}
+
+/// Compares `var_slots` of packed states `s` and `t` directly.
+fn slots_differ(r: Run, s: u64, t: u64, var_slots: [u32], all_vars: bool) -> bool {
+    if s == t { return false }
+    if all_vars { return true }
+    let sb = s * r.s.w
+    let tb = t * r.s.w
+    for sl in var_slots {
+        let i = sl.to_u64()
+        let wi = r.s.word[i].to_u64()
+        let sh = r.s.off[i]
+        let mask = (1u64 << r.s.width[i]) - 1
+        if ((r.s.data[sb + wi] >> sh) & mask) != ((r.s.data[tb + wi] >> sh) & mask) { return true }
+    }
+    false
+}
+
+/// Evaluates an expression directly without decision-tree logging.
+fn Cx.live_evalb_raw(mut cx: Cx, a: Act, given: bool) -> bool fails { Stop } {
+    cx.patches.clear()
+    cx.conts.clear()
+    cx.sp = cx.sp0
+    cx.v.tmp.clear()
+    cx.primed = false
+    cx.init = false
+    cx.given = given
+    let ok = cx.evalb(a.node, a.fp)?
+    cx.given = false
+    ok
+}
+
+/// Evaluates state-level or enabled atom `id` at state `s`, caching in a 2-bit array.
+fn Cx.live_state_atom(mut cx: Cx, r: Run, mut rt: LiveRt, id: u32, s: u64) -> bool fails { Stop } {
+    let idx = id.to_u64()
+    if rt.pool.atoms[idx].cache.len() == 0 {
+        rt.pool.atoms[idx].cache = Vec.filled((rt.n_states + 15) / 16, 0)
+    }
+    let wi = s >> 4
+    let sh = ((s & 15) * 2).to_u32()
+    let cached = (rt.pool.atoms[idx].cache[wi] >> sh) & 3
+    if cached != 0 { return cached == L_BIT_TRUE }
+    let kind = rt.pool.atoms[idx].kind
+    let val = false
+    if kind == L_ATOM_ENABLED && rt.pool.atoms[idx].is_next && !rt.alt.has_view && !rt.alt.has_sym {
+        let e0 = r.first[s].to_u64()
+        let e1 = r.first[s + 1].to_u64()
+        let all_v = rt.pool.atoms[idx].all_vars
+        let witnessed = false
+        for e in e0..e1 {
+            let t = r.to[e].to_u64()
+            if slots_differ(r, s, t, rt.pool.atoms[idx].var_slots, all_v) {
+                witnessed = true
+                break
+            }
+        }
+        if witnessed {
+            val = true
+        } else if !rt.has_constraints {
+            val = false
+        } else {
+            val = cx.live_eval_atom_uncached(r, mut rt, idx, s)?
+        }
+    } else {
+        val = cx.live_eval_atom_uncached(r, mut rt, idx, s)?
+    }
+    let bits: u32 = if val { L_BIT_TRUE } else { L_BIT_FALSE }
+    rt.pool.atoms[idx].cache[wi] = rt.pool.atoms[idx].cache[wi] | (bits << sh)
+    val
+}
+
+fn Cx.live_eval_atom_uncached(mut cx: Cx, r: Run, mut rt: LiveRt, idx: u64, s: u64) -> bool fails { Stop } {
+    cx.live_load_state(r, mut rt, s)
+    let kind = rt.pool.atoms[idx].kind
+    let a = if kind == L_ATOM_ENABLED { rt.pool.atoms[idx].en_act } else { rt.pool.atoms[idx].act }
+    let root = rt.pool.atoms[idx].root
+    let memo = rt.pool.atoms[idx].memo
+    if memo {
+        rt.pool.atoms[idx].visits += 1
+        let m0 = cx.trees.misses
+        let res = cx.holds(a, root, false, true)?
+        rt.pool.atoms[idx].misses += cx.trees.misses - m0
+        let v = rt.pool.atoms[idx].visits
+        if v >= 2048 && rt.pool.atoms[idx].misses * 4 > v * 3 {
+            rt.pool.atoms[idx].memo = false
+        }
+        return res
+    }
+    if kind == L_ATOM_ENABLED {
+        cx.fresh_eval()
+        cx.given = false
+        cx.primed = false
+        cx.init = false
+        return cx.enabled(rt.pool.atoms[idx].act.node, rt.pool.atoms[idx].act.fp)?
+    }
+    cx.live_evalb_raw(a, false)?
+}
+
+/// Adds the hash terms of value `x` in slot `from`, one pair per permutation.
+@overflow(wrap)
+fn Cx.live_add_terms(mut cx: Cx, sym: Sym, x: u64, from: u64, mut h: [u64]) fails { Stop } {
+    let g = sym.count
+    let base = cx.v.tmp.len()
+    for p in 0..g {
+        let y = if p == 0 { x } else { cx.permute(x, sym.perms[p - 1])? }
+        let to = if p == 0 { from } else { sym.to[p - 1][from].to_u64() }
+        let hv = mix(mix(y, 0x2545_f491_4f6c_dd1d), y)
+        h[p] += hv * (mix(to + 3, 0x5851_f42d_4c95_7f2d) | 1) | 1
+        h[g + p] += hv.rotate_left(32) * (mix(to + 5, 0x1405_7b7e_f767_814f) | 1)
+    }
+    cx.v.tmp.truncate(base)
+}
+
+/// Evaluates `r.s.data` orbit key for a state encoded in `cs`.
+@overflow(wrap)
+fn Cx.live_orbit_key(mut cx: Cx, sym: Sym, terms: [u64], tbase: [u64], tcap: [u32], mut h: [u64]) -> (u64, u64) fails { Stop } {
+    let _ = terms
+    let _ = tbase
+    let _ = tcap
+    let g = sym.count
+    for i in 0..2 * g { h[i] = 0 }
+    for sl in 0..cx.ns {
+        let c = cx.cs[3 * sl]
+        if cx.chunk[sl] == NONE {
+            cx.live_add_terms(sym, cx.dicts[cx.fam[sl].to_u64()].vals[c.to_u64()], sl, mut h)?
+            continue
+        }
+        let p = cx.home[sl].to_u64()
+        while c != 0 {
+            let e = cx.chunk[sl] * 31 + c.trailing_zeros()
+            cx.live_add_terms(sym, cx.elem_value(cx.places[p].uni.to_u64(), e), cx.places[p].slots[0].to_u64(), mut h)?
+            c = c & (c - 1)
+        }
+    }
+    least(h, g)
+}
+
+@overflow(wrap)
+fn live_lookup_sym(r: Run, lo: u64, hi: u64) -> u32 {
+    let mask = r.s.table.len() / 2 - 1
+    let hi_m = hi & 0xffff_ffff_0000_0000
+    let h = ((lo ^ (hi >> 32)) * 0x9E37_79B9_7F4A_7C15) >> r.s.shift
+    loop {
+        let e = r.s.table[2 * h + 1]
+        if e == 0 { return L_NONE }
+        if r.s.table[2 * h] == lo && (e ^ hi_m) >> 32 == 0 { return (e & 0xffff_ffff).to_u32() - 1 }
+        h = (h + 1) & mask
+    }
+}
+
+/// Evaluates whether the raw successor in `cx.nxt` passes constraints and action constraints.
+fn Cx.live_raw_allowed(mut cx: Cx, mut rt: LiveRt) -> bool fails { Stop } {
+    for c in rt.constraints {
+        let pn = cx.ir.len().to_u32()
+        cx.ir.push(Ir { op: .Prime, lvl: 2, fl: FL_PRIME, a: c.node, b: 0, c: 0 })
+        cx.given = false
+        cx.primed = false
+        cx.init = false
+        let ok = cx.evalb(pn, c.fp)?
+        cx.ir.truncate(pn.to_u64())
+        if !ok { return false }
+    }
+    for ac in rt.act_constraints {
+        cx.given = false
+        cx.primed = false
+        cx.init = false
+        if !(cx.evalb(ac.node, ac.fp)?) { return false }
+    }
+    true
+}
+
+fn Cx.live_view_of(mut cx: Cx, r: Run, mut rt: LiveRt, s: u64) -> u64 fails { Stop } {
+    if rt.alt.views[s] != UNDEF { return rt.alt.views[s] }
+    cx.live_load_state(r, mut rt, s)
+    cx.fresh_eval()
+    let v = cx.evalc(rt.view_act.node, rt.view_act.fp)?
+    rt.alt.views[s] = v
+    v
+}
+
+/// Populates raw successor candidates for `src` when VIEW or SYMMETRY is enabled.
+fn Cx.live_expand_alt(mut cx: Cx, r: Run, mut rt: LiveRt, src: u64) fails { Stop } {
+    if rt.alt.expanded[src] != 0 { return }
+    rt.alt.expanded[src] = 1
+    let e0 = r.first[src].to_u64()
+    let e1 = r.first[src + 1].to_u64()
+    if rt.alt.has_view {
+        for e in e0..e1 { let _ = cx.live_view_of(r, mut rt, r.to[e].to_u64())? }
+    }
+    let saved_inits = std.mem.replace(mut cx.inits, [])
+    let saved_nxt = cx.nxt.clone()
+    let (saved_sink, saved_given, saved_primed, saved_init, saved_left) = (cx.sink, cx.given, cx.primed, cx.init, cx.left)
+    cx.live_load_state(r, mut rt, src)
+    cx.fresh_eval()
+    cx.nxt = Vec.filled(rt.nv, UNDEF)
+    cx.left = rt.nv
+    cx.sink = SINK_INIT
+    cx.given = false
+    cx.primed = false
+    cx.init = false
+    let raw_all: Vec<u64> = []
+    for na in rt.next_acts {
+        cx.live_load_state(r, mut rt, src)
+        cx.fresh_eval()
+        cx.inits.clear()
+        for i in 0..rt.nv { cx.nxt[i] = UNDEF }
+        cx.left = rt.nv
+        cx.act_all_ways(na)?
+        for i in 0..cx.inits.len() {
+            let v = cx.canon(cx.inits[i])?
+            raw_all.push(v)
+        }
+        cx.inits.clear()
+    }
+    cx.inits = move saved_inits
+    let count = if rt.nv == 0 { 0 } else { raw_all.len() / rt.nv }
+    let h_buf: Vec<u64> = if rt.alt.has_sym { Vec.filled(2 * rt.alt.sym.count, 0) } else { [] }
+    let saved_cs = cx.cs.clone()
+    for k in 0..count {
+        let base = k * rt.nv
+        let vals: Vec<u64> = Vec.with_capacity(rt.nv)
+        for i in 0..rt.nv { vals.push(raw_all[base + i]) }
+        for i in 0..rt.nv { cx.nxt[i] = vals[i] }
+        if rt.has_constraints && !(cx.live_raw_allowed(mut rt)?) { continue }
+        let matched = false
+        let dst_hit = L_NONE
+        if rt.alt.has_view {
+            cx.live_load_state(r, mut rt, src)
+            cx.fresh_eval()
+            cx.given = false
+            cx.primed = true
+            let vv = cx.evalc(rt.view_act.node, rt.view_act.fp)?
+            cx.primed = false
+            for e in e0..e1 {
+                let d = r.to[e]
+                let already = false
+                let p = rt.alt.head[src]
+                while p != L_NONE {
+                    if rt.alt.e_dst[p.to_u64()] == d {
+                        already = true
+                        break
+                    }
+                    p = rt.alt.e_next[p.to_u64()]
+                }
+                if already { continue }
+                if cx.v.eq(vv, rt.alt.views[d.to_u64()])? {
+                    dst_hit = d
+                    matched = true
+                    break
+                }
+            }
+        } else {
+            let saved_inits2 = std.mem.replace(mut cx.inits, vals.clone())
+            let er = try cx.encode(0)
+            cx.inits = move saved_inits2
+            if er is .Ok(_) {
+                let (lo, hi) = cx.live_orbit_key(rt.alt.sym, [], [], [], mut h_buf)?
+                let d = live_lookup_sym(r, lo, hi)
+                if d != L_NONE {
+                    dst_hit = d
+                    matched = true
+                }
+            }
+            for i in 0..cx.cs.len() { cx.cs[i] = saved_cs[i] }
+            rt.cur_s = INFINITE
+            rt.cur_pair = false
+        }
+        if matched {
+            let ri = (rt.alt.raw_vals.len() / rt.nv).to_u32()
+            for v in vals { rt.alt.raw_vals.push(v) }
+            let eid = rt.alt.e_dst.len().to_u32()
+            rt.alt.e_dst.push(dst_hit)
+            rt.alt.e_raw.push(ri)
+            rt.alt.e_next.push(rt.alt.head[src])
+            rt.alt.head[src] = eid
+        }
+    }
+    cx.nxt = move saved_nxt
+    cx.sink = saved_sink
+    cx.given = saved_given
+    cx.primed = saved_primed
+    cx.init = saved_init
+    cx.left = saved_left
+    rt.cur_s = INFINITE
+    rt.cur_pair = false
+}
+
+/// Evaluates an action atom or UNCHANGED on edge `(s, t)` (or stuttering when `stutter` is true).
+fn Cx.live_edge_atom(mut cx: Cx, r: Run, mut rt: LiveRt, id: u32, s: u64, t: u64, stutter: bool) -> bool fails { Stop } {
+    let idx = id.to_u64()
+    let kind = rt.pool.atoms[idx].kind
+    if kind != L_ATOM_ACTION && kind != L_ATOM_UNCH {
+        return cx.live_state_atom(r, mut rt, id, s)?
+    }
+    let ak = rt.pool.atoms[idx].act_kind
+    if stutter {
+        if ak == L_ACT_AN { return false }
+        if ak == L_ACT_SQ || kind == L_ATOM_UNCH { return true }
+        cx.live_load_pair(r, mut rt, s, s, true)
+        cx.fresh_eval()
+        return cx.live_evalb_raw(rt.pool.atoms[idx].act, true)?
+    }
+    if rt.alt.has_view || rt.alt.has_sym {
+        cx.live_expand_alt(r, mut rt, s)?
+        let p = rt.alt.head[s]
+        while p != L_NONE {
+            if rt.alt.e_dst[p.to_u64()] == t.to_u32() {
+                let ri = rt.alt.e_raw[p.to_u64()].to_u64() * rt.nv
+                let saved_nxt = cx.nxt.clone()
+                cx.nxt = Vec.with_capacity(rt.nv)
+                for i in 0..rt.nv { cx.nxt.push(rt.alt.raw_vals[ri + i]) }
+                cx.live_load_state(r, mut rt, s)
+                cx.fresh_eval()
+                cx.given = false
+                cx.primed = false
+                cx.init = false
+                let ok = if kind == L_ATOM_UNCH {
+                    cx.unchanged(rt.pool.atoms[idx].vars.node, rt.pool.atoms[idx].vars.fp)?
+                } else {
+                    cx.evalb(rt.pool.atoms[idx].act.node, rt.pool.atoms[idx].act.fp)?
+                }
+                cx.nxt = move saved_nxt
+                return ok
+            }
+            p = rt.alt.e_next[p.to_u64()]
+        }
+        return false
+    }
+    if rt.pool.atoms[idx].var_slots.len() > 0 || rt.pool.atoms[idx].all_vars {
+        let chg = slots_differ(r, s, t, rt.pool.atoms[idx].var_slots, rt.pool.atoms[idx].all_vars)
+        if kind == L_ATOM_UNCH { return !chg }
+        if ak == L_ACT_AN {
+            if !chg { return false }
+            cx.live_load_pair(r, mut rt, s, t, false)
+            let b = rt.pool.atoms[idx].body
+            let root = rt.pool.atoms[idx].root
+            if rt.pool.atoms[idx].memo {
+                rt.pool.atoms[idx].visits += 1
+                let m0 = cx.trees.misses
+                let res = cx.holds(b, root, true, true)?
+                rt.pool.atoms[idx].misses += cx.trees.misses - m0
+                let v = rt.pool.atoms[idx].visits
+                if v >= 2048 && rt.pool.atoms[idx].misses * 4 > v * 3 { rt.pool.atoms[idx].memo = false }
+                return res
+            }
+            return cx.live_evalb_raw(b, true)?
+        }
+        if ak == L_ACT_SQ {
+            if !chg { return true }
+            cx.live_load_pair(r, mut rt, s, t, false)
+            let b = rt.pool.atoms[idx].body
+            let root = rt.pool.atoms[idx].root
+            if rt.pool.atoms[idx].memo {
+                rt.pool.atoms[idx].visits += 1
+                let m0 = cx.trees.misses
+                let res = cx.holds(b, root, true, true)?
+                rt.pool.atoms[idx].misses += cx.trees.misses - m0
+                let v = rt.pool.atoms[idx].visits
+                if v >= 2048 && rt.pool.atoms[idx].misses * 4 > v * 3 { rt.pool.atoms[idx].memo = false }
+                return res
+            }
+            return cx.live_evalb_raw(b, true)?
+        }
+    }
+    cx.live_load_pair(r, mut rt, s, t, false)
+    if kind == L_ATOM_UNCH {
+        cx.fresh_eval()
+        cx.given = true
+        let ok = cx.unchanged(rt.pool.atoms[idx].vars.node, rt.pool.atoms[idx].vars.fp)?
+        cx.given = false
+        return ok
+    }
+    let a = rt.pool.atoms[idx].act
+    let root = rt.pool.atoms[idx].root
+    let memo = rt.pool.atoms[idx].memo
+    if memo {
+        rt.pool.atoms[idx].visits += 1
+        let m0 = cx.trees.misses
+        let res = cx.holds(a, root, true, true)?
+        rt.pool.atoms[idx].misses += cx.trees.misses - m0
+        let v = rt.pool.atoms[idx].visits
+        if v >= 2048 && rt.pool.atoms[idx].misses * 4 > v * 3 {
+            rt.pool.atoms[idx].memo = false
+        }
+        return res
+    }
+    cx.live_evalb_raw(a, true)?
+}
+
+/// Evaluates a non-temporal boolean formula from `TPool` at state `s` (and optional edge `t`).
+fn Cx.live_eval_t(mut cx: Cx, r: Run, mut rt: LiveRt, root: u32, s: u64, t: u64, is_edge: bool, stutter: bool) -> bool fails { Stop } {
+    let n = rt.pool.nodes[root.to_u64()]
+    if n.kind == .Bool { return n.a == 1 }
+    if n.kind == .Atom {
+        return if is_edge { cx.live_edge_atom(r, mut rt, n.a, s, t, stutter)? } else { cx.live_state_atom(r, mut rt, n.a, s)? }
+    }
+    if n.kind == .Not {
+        let sub = rt.pool.nodes[n.a.to_u64()]
+        if sub.kind == .Bool { return sub.a == 0 }
+        if sub.kind == .Atom {
+            let v = if is_edge { cx.live_edge_atom(r, mut rt, sub.a, s, t, stutter)? } else { cx.live_state_atom(r, mut rt, sub.a, s)? }
+            return !v
+        }
+    }
+    if n.kind == .And || n.kind == .Or {
+        let is_and = n.kind == .And
+        let flat = true
+        for k in n.ks.to_u64()..(n.ks + n.kl).to_u64() {
+            let kn = rt.pool.nodes[rt.pool.kids[k].to_u64()]
+            if kn.kind != .Bool && kn.kind != .Atom && !(kn.kind == .Not && (rt.pool.nodes[kn.a.to_u64()].kind == .Bool || rt.pool.nodes[kn.a.to_u64()].kind == .Atom)) {
+                flat = false
+                break
+            }
+        }
+        if flat {
+            for k in n.ks.to_u64()..(n.ks + n.kl).to_u64() {
+                let kn = rt.pool.nodes[rt.pool.kids[k].to_u64()]
+                let v = if kn.kind == .Bool {
+                    kn.a == 1
+                } else if kn.kind == .Atom {
+                    if is_edge { cx.live_edge_atom(r, mut rt, kn.a, s, t, stutter)? } else { cx.live_state_atom(r, mut rt, kn.a, s)? }
+                } else {
+                    let sn = rt.pool.nodes[kn.a.to_u64()]
+                    if sn.kind == .Bool {
+                        sn.a == 0
+                    } else {
+                        !(if is_edge { cx.live_edge_atom(r, mut rt, sn.a, s, t, stutter)? } else { cx.live_state_atom(r, mut rt, sn.a, s)? })
+                    }
+                }
+                if v != is_and { return v }
+            }
+            return is_and
+        }
+    }
+    let stk_n = std.mem.replace(mut rt.tmp_stk_n, [])
+    let stk_k = std.mem.replace(mut rt.tmp_stk_k, [])
+    stk_n.clear()
+    stk_k.clear()
+    stk_n.push(root)
+    stk_k.push(0)
+    let last = false
+    while stk_n.len() > 0 {
+        let top = stk_n.len() - 1
+        let cn = rt.pool.nodes[stk_n[top].to_u64()]
+        let ck = stk_k[top]
+        if cn.kind == .Bool {
+            last = cn.a == 1
+            stk_n.truncate(top)
+            stk_k.truncate(top)
+        } else if cn.kind == .Atom {
+            last = if is_edge { cx.live_edge_atom(r, mut rt, cn.a, s, t, stutter)? } else { cx.live_state_atom(r, mut rt, cn.a, s)? }
+            stk_n.truncate(top)
+            stk_k.truncate(top)
+        } else if cn.kind == .Not {
+            if ck == 0 {
+                stk_k[top] = 1
+                stk_n.push(cn.a)
+                stk_k.push(0)
+            } else {
+                last = !last
+                stk_n.truncate(top)
+                stk_k.truncate(top)
+            }
+        } else {
+            let is_and = cn.kind == .And
+            if (ck > 0 && last != is_and) || ck == cn.kl {
+                stk_n.truncate(top)
+                stk_k.truncate(top)
+            } else {
+                let kid = rt.pool.kids[(cn.ks + ck).to_u64()]
+                stk_k[top] = ck + 1
+                stk_n.push(kid)
+                stk_k.push(0)
+            }
+        }
+    }
+    rt.tmp_stk_n = move stk_n
+    rt.tmp_stk_k = move stk_k
+    last
+}
+
+fn Cx.live_eval_all(mut cx: Cx, r: Run, mut rt: LiveRt, forms: [u32], s: u64, t: u64, is_edge: bool, stutter: bool) -> bool fails { Stop } {
+    for f in forms {
+        if !(cx.live_eval_t(r, mut rt, f, s, t, is_edge, stutter)?) { return false }
+    }
+    true
+}
+
+/// Checks whether a PEM has a violating fair cycle inside an SCC of the base graph.
+fn Cx.live_check_scc_pem(mut cx: Cx, r: Run, mut rt: LiveRt, members: [u32], comp: [u32], cid: u32, pem: Pem, ea_s: [u32], ea_a: [u32], use_prod: bool, prod_to: [u32], prod_start: [u32], prod_state: [u32]) -> bool fails { Stop } {
+    rt.ae_gen += 1
+    let gen = rt.ae_gen
+    if gen == 0 {
+        for i in 0..rt.tmp_ae_s.len() { rt.tmp_ae_s[i] = 0 }
+        for i in 0..rt.tmp_ae_a.len() { rt.tmp_ae_a[i] = 0 }
+        rt.ae_gen = 1
+        gen = 1
+    }
+    let ae_s_n = pem.ae_state.len.to_u64()
+    while rt.tmp_ae_s.len() < ae_s_n { rt.tmp_ae_s.push(0) }
+    let ae_s_left = ae_s_n
+    let ae_a_n = pem.ae_action.len.to_u64()
+    while rt.tmp_ae_a.len() < ae_a_n { rt.tmp_ae_a.push(0) }
+    let ae_a_left = ae_a_n
+    let is_single = members.len() == 1
+    let real_self = false
+    if is_single {
+        let m = members[0].to_u64()
+        let ms = if use_prod { prod_state[m].to_u64() } else { m }
+        let e0 = if use_prod { prod_start[m].to_u64() } else { r.first[ms].to_u64() }
+        let e1 = if use_prod { prod_start[m + 1].to_u64() } else { r.first[ms + 1].to_u64() }
+        for e in e0..e1 {
+            let w = if use_prod { prod_to[e] } else { r.to[e] }
+            if comp[w.to_u64()] != cid { continue }
+            let ws = if use_prod { prod_state[w.to_u64()].to_u64() } else { w.to_u64() }
+            if !rt.alt.has_view && !rt.alt.has_sym && ws == ms { continue }
+            if cx.live_eval_all(r, mut rt, ea_a, ms, ws, true, false)? {
+                real_self = true
+                break
+            }
+        }
+    }
+    let stutter_ok = true
+    if ea_a.len() > 0 {
+        stutter_ok = false
+        for m in members {
+            let ms = if use_prod { prod_state[m.to_u64()].to_u64() } else { m.to_u64() }
+            if cx.live_eval_all(r, mut rt, ea_a, ms, ms, true, true)? {
+                stutter_ok = true
+                break
+            }
+        }
+    }
+    if is_single && !real_self && !stutter_ok { return false }
+    if ae_s_left > 0 {
+        for m in members {
+            let ms = if use_prod { prod_state[m.to_u64()].to_u64() } else { m.to_u64() }
+            for k in 0..pem.ae_state.len.to_u64() {
+                if rt.tmp_ae_s[k] == gen { continue }
+                let f = rt.norm.lits[pem.ae_state.start.to_u64() + k]
+                if cx.live_eval_t(r, mut rt, f, ms, ms, false, false)? {
+                    rt.tmp_ae_s[k] = gen
+                    ae_s_left -= 1
+                }
+            }
+            if ae_s_left == 0 { break }
+        }
+        if ae_s_left > 0 { return false }
+    }
+    if ae_a_left > 0 {
+        if !is_single {
+            for m in members {
+                let mm = m.to_u64()
+                let ms = if use_prod { prod_state[mm].to_u64() } else { mm }
+                let e0 = if use_prod { prod_start[mm].to_u64() } else { r.first[ms].to_u64() }
+                let e1 = if use_prod { prod_start[mm + 1].to_u64() } else { r.first[ms + 1].to_u64() }
+                for e in e0..e1 {
+                    let w = if use_prod { prod_to[e] } else { r.to[e] }
+                    if comp[w.to_u64()] != cid { continue }
+                    let ws = if use_prod { prod_state[w.to_u64()].to_u64() } else { w.to_u64() }
+                    if !rt.alt.has_view && !rt.alt.has_sym && ws == ms { continue }
+                    if ea_a.len() > 0 && !(cx.live_eval_all(r, mut rt, ea_a, ms, ws, true, false)?) { continue }
+                    for k in 0..pem.ae_action.len.to_u64() {
+                        if rt.tmp_ae_a[k] == gen { continue }
+                        let f = rt.norm.lits[pem.ae_action.start.to_u64() + k]
+                        if cx.live_eval_t(r, mut rt, f, ms, ws, true, false)? {
+                            rt.tmp_ae_a[k] = gen
+                            ae_a_left -= 1
+                        }
+                    }
+                    if ae_a_left == 0 { break }
+                }
+                if ae_a_left == 0 { break }
+            }
+            if ae_a_left > 0 {
+                for m in members {
+                    let mm = m.to_u64()
+                    let ms = if use_prod { prod_state[mm].to_u64() } else { mm }
+                    if ea_a.len() == 0 || cx.live_eval_all(r, mut rt, ea_a, ms, ms, true, true)? {
+                        for k in 0..pem.ae_action.len.to_u64() {
+                            if rt.tmp_ae_a[k] == gen { continue }
+                            let f = rt.norm.lits[pem.ae_action.start.to_u64() + k]
+                            if cx.live_eval_t(r, mut rt, f, ms, ms, true, true)? {
+                                rt.tmp_ae_a[k] = gen
+                                ae_a_left -= 1
+                            }
+                        }
+                        if ae_a_left == 0 { break }
+                    }
+                }
+            }
+        } else {
+            for m in members {
+                let mm = m.to_u64()
+                let ms = if use_prod { prod_state[mm].to_u64() } else { mm }
+                if ea_a.len() == 0 || cx.live_eval_all(r, mut rt, ea_a, ms, ms, true, true)? {
+                    for k in 0..pem.ae_action.len.to_u64() {
+                        if rt.tmp_ae_a[k] == gen { continue }
+                        let f = rt.norm.lits[pem.ae_action.start.to_u64() + k]
+                        if cx.live_eval_t(r, mut rt, f, ms, ms, true, true)? {
+                            rt.tmp_ae_a[k] = gen
+                            ae_a_left -= 1
+                        }
+                    }
+                    if ae_a_left == 0 { break }
+                }
+            }
+            if ae_a_left > 0 {
+                for m in members {
+                    let mm = m.to_u64()
+                    let ms = if use_prod { prod_state[mm].to_u64() } else { mm }
+                    let e0 = if use_prod { prod_start[mm].to_u64() } else { r.first[ms].to_u64() }
+                    let e1 = if use_prod { prod_start[mm + 1].to_u64() } else { r.first[ms + 1].to_u64() }
+                    for e in e0..e1 {
+                        let w = if use_prod { prod_to[e] } else { r.to[e] }
+                        if comp[w.to_u64()] != cid { continue }
+                        let ws = if use_prod { prod_state[w.to_u64()].to_u64() } else { w.to_u64() }
+                        if !rt.alt.has_view && !rt.alt.has_sym && ws == ms { continue }
+                        if ea_a.len() > 0 && !(cx.live_eval_all(r, mut rt, ea_a, ms, ws, true, false)?) { continue }
+                        for k in 0..pem.ae_action.len.to_u64() {
+                            if rt.tmp_ae_a[k] == gen { continue }
+                            let f = rt.norm.lits[pem.ae_action.start.to_u64() + k]
+                            if cx.live_eval_t(r, mut rt, f, ms, ws, true, false)? {
+                                rt.tmp_ae_a[k] = gen
+                                ae_a_left -= 1
+                            }
+                        }
+                        if ae_a_left == 0 { break }
+                    }
+                    if ae_a_left == 0 { break }
+                }
+            }
+        }
+        if ae_a_left > 0 { return false }
+    }
+    if pem.streett.len == 0 { return true }
+    let _ = ea_s
+    cx.live_refine_streett(r, mut rt, members, pem, ea_a, use_prod, prod_to, prod_start, prod_state)?
+}
+
+/// Checks whether a component satisfies Streett pairs, iteratively pruning violating sub-SCCs.
+fn Cx.live_refine_streett(mut cx: Cx, r: Run, mut rt: LiveRt, outer: [u32], pem: Pem, base_ea_a: [u32], use_prod: bool, prod_to: [u32], prod_start: [u32], prod_state: [u32]) -> bool fails { Stop } {
+    let n_nodes = if use_prod { prod_state.len() } else { rt.n_states }
+    let idx: Vec<u32> = Vec.filled(n_nodes, L_NONE)
+    let low: Vec<u32> = Vec.filled(n_nodes, 0)
+    let comp: Vec<u32> = Vec.filled(n_nodes, L_NONE)
+    let on_stk: Vec<u8> = Vec.filled(n_nodes, 0)
+    let mem_gen: Vec<u32> = Vec.filled(n_nodes, 0)
+    let gen: u32 = 0
+    let comp_id: u32 = 0
+    let work_nodes: Vec<u32> = []
+    let work_ea: Vec<u32> = []
+    let fr_ns: Vec<u32> = []
+    let fr_nl: Vec<u32> = []
+    let fr_es: Vec<u32> = []
+    let fr_el: Vec<u32> = []
+    for m in outer { work_nodes.push(m) }
+    for x in base_ea_a { work_ea.push(x) }
+    fr_ns.push(0)
+    fr_nl.push(outer.len().to_u32())
+    fr_es.push(0)
+    fr_el.push(base_ea_a.len().to_u32())
+    let stk: Vec<u32> = []
+    let call_n: Vec<u32> = []
+    let call_j: Vec<u32> = []
+    let pairs: Vec<SPair> = []
+    for i in pem.streett.start.to_u64()..(pem.streett.start + pem.streett.len).to_u64() { pairs.push(rt.norm.streett[i]) }
+    while fr_ns.len() > 0 {
+        let top = fr_ns.len() - 1
+        let ns = fr_ns[top].to_u64()
+        let nl = fr_nl[top].to_u64()
+        let es = fr_es[top].to_u64()
+        let el = fr_el[top].to_u64()
+        fr_ns.truncate(top)
+        fr_nl.truncate(top)
+        fr_es.truncate(top)
+        fr_el.truncate(top)
+        let cur_ea: Vec<u32> = []
+        for i in es..es + el { cur_ea.push(work_ea[i]) }
+        let nodes: Vec<u32> = []
+        for i in ns..ns + nl { nodes.push(work_nodes[i]) }
+        gen += 1
+        for m in nodes {
+            mem_gen[m.to_u64()] = gen
+            idx[m.to_u64()] = L_NONE
+            on_stk[m.to_u64()] = 0
+        }
+        let next_idx: u32 = 0
+        let scc_nodes: Vec<u32> = []
+        let scc_r: Vec<LRange> = []
+        let scc_c: Vec<u32> = []
+        for root in nodes {
+            if idx[root.to_u64()] != L_NONE { continue }
+            idx[root.to_u64()] = next_idx
+            low[root.to_u64()] = next_idx
+            next_idx += 1
+            stk.push(root)
+            on_stk[root.to_u64()] = 1
+            call_n.push(root)
+            let rs = if use_prod { prod_start[root.to_u64()] } else { r.first[root.to_u64()] }
+            call_j.push(rs)
+            while call_n.len() > 0 {
+                let ft = call_n.len() - 1
+                let u = call_n[ft].to_u64()
+                let us = if use_prod { prod_state[u].to_u64() } else { u }
+                let end = if use_prod { prod_start[u + 1] } else { r.first[us + 1] }
+                let j = call_j[ft]
+                let pushed = false
+                while j < end {
+                    let w = if use_prod { prod_to[j.to_u64()] } else { r.to[j.to_u64()] }
+                    let wu = w.to_u64()
+                    j += 1
+                    if mem_gen[wu] != gen { continue }
+                    let ws = if use_prod { prod_state[wu].to_u64() } else { wu }
+                    if !rt.alt.has_view && !rt.alt.has_sym && ws == us { continue }
+                    if cur_ea.len() > 0 && !(cx.live_eval_all(r, mut rt, cur_ea, us, ws, true, false)?) { continue }
+                    if idx[wu] == L_NONE {
+                        call_j[ft] = j
+                        idx[wu] = next_idx
+                        low[wu] = next_idx
+                        next_idx += 1
+                        stk.push(w)
+                        on_stk[wu] = 1
+                        call_n.push(w)
+                        call_j.push(if use_prod { prod_start[wu] } else { r.first[ws] })
+                        pushed = true
+                        break
+                    }
+                    if on_stk[wu] != 0 && idx[wu] < low[u] { low[u] = idx[wu] }
+                }
+                if pushed { continue }
+                call_n.truncate(ft)
+                call_j.truncate(ft)
+                if ft > 0 {
+                    let par = call_n[ft - 1].to_u64()
+                    if low[u] < low[par] { low[par] = low[u] }
+                }
+                if low[u] == idx[u] {
+                    let st = stk.len()
+                    loop {
+                        st -= 1
+                        if stk[st] == u.to_u32() { break }
+                    }
+                    let cid = comp_id
+                    comp_id += 1
+                    let rstart = scc_nodes.len().to_u32()
+                    for k in st..stk.len() {
+                        let m = stk[k]
+                        on_stk[m.to_u64()] = 0
+                        comp[m.to_u64()] = cid
+                        scc_nodes.push(m)
+                    }
+                    scc_r.push(LRange { start: rstart, len: scc_nodes.len().to_u32() - rstart })
+                    scc_c.push(cid)
+                    stk.truncate(st)
+                }
+            }
+        }
+        for si in 0..scc_r.len() {
+            let sr = scc_r[si]
+            let cid = scc_c[si]
+            let sm: Vec<u32> = []
+            for k in sr.start.to_u64()..(sr.start + sr.len).to_u64() { sm.push(scc_nodes[k]) }
+            let empty_ea_s: Vec<u32> = []
+            if !(cx.live_check_scc_pem(r, mut rt, sm, comp, cid, Pem { group: pem.group, ae_state: pem.ae_state, ae_action: pem.ae_action, ea: pem.ea, streett: LRange { start: 0, len: 0 } }, empty_ea_s, cur_ea, use_prod, prod_to, prod_start, prod_state)?) {
+                continue
+            }
+            let has_real = false
+            if sm.len() == 1 {
+                let m = sm[0].to_u64()
+                let ms = if use_prod { prod_state[m].to_u64() } else { m }
+                let e0 = if use_prod { prod_start[m].to_u64() } else { r.first[ms].to_u64() }
+                let e1 = if use_prod { prod_start[m + 1].to_u64() } else { r.first[ms + 1].to_u64() }
+                for e in e0..e1 {
+                    let w = if use_prod { prod_to[e] } else { r.to[e] }
+                    if comp[w.to_u64()] != cid { continue }
+                    let ws = if use_prod { prod_state[w.to_u64()].to_u64() } else { w.to_u64() }
+                    if !rt.alt.has_view && !rt.alt.has_sym && ws == ms { continue }
+                    if cur_ea.len() == 0 || cx.live_eval_all(r, mut rt, cur_ea, ms, ws, true, false)? {
+                        has_real = true
+                        break
+                    }
+                }
+            }
+            let viol_s: Vec<u32> = []
+            let viol_a: Vec<u32> = []
+            for sp in pairs {
+                let ea_is_s = rt.pool.nodes[sp.ea.to_u64()].lvl <= 1
+                let ae_is_s = rt.pool.nodes[sp.ae.to_u64()].lvl <= 1
+                let ea_holds = true
+                let ae_holds = false
+                if ea_is_s {
+                    for m in sm {
+                        let ms = if use_prod { prod_state[m.to_u64()].to_u64() } else { m.to_u64() }
+                        if !(cx.live_eval_t(r, mut rt, sp.ea, ms, ms, false, false)?) {
+                            ea_holds = false
+                            break
+                        }
+                    }
+                    if ea_holds { continue }
+                }
+                if ae_is_s {
+                    for m in sm {
+                        let ms = if use_prod { prod_state[m.to_u64()].to_u64() } else { m.to_u64() }
+                        if cx.live_eval_t(r, mut rt, sp.ae, ms, ms, false, false)? {
+                            ae_holds = true
+                            break
+                        }
+                    }
+                    if ae_holds { continue }
+                }
+                if !ea_is_s {
+                    if sm.len() == 1 && !has_real {
+                        let ms = if use_prod { prod_state[sm[0].to_u64()].to_u64() } else { sm[0].to_u64() }
+                        ea_holds = cx.live_eval_t(r, mut rt, sp.ea, ms, ms, true, true)?
+                    } else {
+                        for m in sm {
+                            let mm = m.to_u64()
+                            let ms = if use_prod { prod_state[mm].to_u64() } else { mm }
+                            let e0 = if use_prod { prod_start[mm].to_u64() } else { r.first[ms].to_u64() }
+                            let e1 = if use_prod { prod_start[mm + 1].to_u64() } else { r.first[ms + 1].to_u64() }
+                            for e in e0..e1 {
+                                let w = if use_prod { prod_to[e] } else { r.to[e] }
+                                if comp[w.to_u64()] != cid { continue }
+                                let ws = if use_prod { prod_state[w.to_u64()].to_u64() } else { w.to_u64() }
+                                if !rt.alt.has_view && !rt.alt.has_sym && ws == ms { continue }
+                                if cur_ea.len() > 0 && !(cx.live_eval_all(r, mut rt, cur_ea, ms, ws, true, false)?) { continue }
+                                if !(cx.live_eval_t(r, mut rt, sp.ea, ms, ws, true, false)?) {
+                                    ea_holds = false
+                                    break
+                                }
+                            }
+                            if !ea_holds { break }
+                        }
+                    }
+                    if ea_holds { continue }
+                }
+                if !ae_is_s {
+                    for m in sm {
+                        let mm = m.to_u64()
+                        let ms = if use_prod { prod_state[mm].to_u64() } else { mm }
+                        let e0 = if use_prod { prod_start[mm].to_u64() } else { r.first[ms].to_u64() }
+                        let e1 = if use_prod { prod_start[mm + 1].to_u64() } else { r.first[ms + 1].to_u64() }
+                        for e in e0..e1 {
+                            let w = if use_prod { prod_to[e] } else { r.to[e] }
+                            if comp[w.to_u64()] != cid { continue }
+                            let ws = if use_prod { prod_state[w.to_u64()].to_u64() } else { w.to_u64() }
+                            if !rt.alt.has_view && !rt.alt.has_sym && ws == ms { continue }
+                            if cur_ea.len() > 0 && !(cx.live_eval_all(r, mut rt, cur_ea, ms, ws, true, false)?) { continue }
+                            if cx.live_eval_t(r, mut rt, sp.ae, ms, ws, true, false)? {
+                                ae_holds = true
+                                break
+                            }
+                        }
+                        if ae_holds { break }
+                        if (cur_ea.len() == 0 || cx.live_eval_all(r, mut rt, cur_ea, ms, ms, true, true)?) && cx.live_eval_t(r, mut rt, sp.ae, ms, ms, true, true)? {
+                            ae_holds = true
+                            break
+                        }
+                    }
+                    if ae_holds { continue }
+                }
+                if ea_is_s { push_uniq(mut viol_s, sp.ea) } else { push_uniq(mut viol_a, sp.ea) }
+            }
+            if viol_s.len() == 0 && viol_a.len() == 0 { return true }
+            let nstart = work_nodes.len().to_u32()
+            for m in sm {
+                let ms = if use_prod { prod_state[m.to_u64()].to_u64() } else { m.to_u64() }
+                if cx.live_eval_all(r, mut rt, viol_s, ms, ms, false, false)? { work_nodes.push(m) }
+            }
+            let nlen = work_nodes.len().to_u32() - nstart
+            if nlen == 0 { continue }
+            let estart = work_ea.len().to_u32()
+            for x in cur_ea { work_ea.push(x) }
+            for x in viol_a { push_uniq(mut work_ea, x) }
+            let elen = work_ea.len().to_u32() - estart
+            fr_ns.push(nstart)
+            fr_nl.push(nlen)
+            fr_es.push(estart)
+            fr_el.push(elen)
+        }
+    }
+    false
+}
+
+/// Checks whether a residual temporal formula `tf` matches a fast graph pattern.
+fn match_tf_pattern(p: TPool, tf: u32) -> (u8, Vec<u32>, Vec<u32>, u32, Vec<u32>) {
+    let init_p: Vec<u32> = []
+    let always_r: Vec<u32> = []
+    let ev_p: u32 = L_NONE
+    let ev_r: Vec<u32> = []
+    let kids: Vec<u32> = []
+    let n = p.nodes[tf.to_u64()]
+    if n.kind == .Bool {
+        return (if n.a == 1 { 1 } else { 0 }, init_p, always_r, ev_p, ev_r)
+    }
+    if n.kind == .And {
+        for i in n.ks.to_u64()..(n.ks + n.kl).to_u64() { kids.push(p.kids[i]) }
+    } else {
+        kids.push(tf)
+    }
+    for k in kids {
+        let kn = p.nodes[k.to_u64()]
+        if kn.lvl <= 1 {
+            init_p.push(k)
+            continue
+        }
+        if kn.kind == .Always && p.nodes[kn.a.to_u64()].lvl <= 1 {
+            always_r.push(kn.a)
+            continue
+        }
+        if kn.kind == .Event && ev_p == L_NONE {
+            let inner = p.nodes[kn.a.to_u64()]
+            if inner.lvl <= 1 {
+                ev_p = kn.a
+                continue
+            }
+            if inner.kind == .And {
+                let ok = true
+                let ep: Vec<u32> = []
+                let er: Vec<u32> = []
+                for j in inner.ks.to_u64()..(inner.ks + inner.kl).to_u64() {
+                    let c = p.kids[j]
+                    let cn = p.nodes[c.to_u64()]
+                    if cn.lvl <= 1 {
+                        ep.push(c)
+                    } else if cn.kind == .Always && p.nodes[cn.a.to_u64()].lvl <= 1 {
+                        er.push(cn.a)
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && ep.len() > 0 {
+                    ev_p = if ep.len() == 1 { ep[0] } else { L_NONE }
+                    if ep.len() == 1 {
+                        for x in er { ev_r.push(x) }
+                        continue
+                    }
+                }
+            }
+        }
+        return (4, init_p, always_r, ev_p, ev_r)
+    }
+    if ev_p == L_NONE { return (1, init_p, always_r, ev_p, ev_r) }
+    if ev_r.len() == 0 { return (2, init_p, always_r, ev_p, ev_r) }
+    (3, init_p, always_r, ev_p, ev_r)
+}
+
+/// Runs Tarjan on nodes with `allowed[s] != 0` and checks each SCC against `class` PEMs.
+fn Cx.live_tarjan_state(mut cx: Cx, r: Run, mut rt: LiveRt, allowed: [u8], ea_s: [u32], ea_a: [u32], class: [u32]) -> bool fails { Stop } {
+    let n = rt.n_states
+    let idx = std.mem.replace(mut rt.tmp_idx, [])
+    let low = std.mem.replace(mut rt.tmp_low, [])
+    let comp = std.mem.replace(mut rt.tmp_comp, [])
+    let on_stk = std.mem.replace(mut rt.tmp_on_stk, [])
+    if idx.len() != n {
+        idx = Vec.filled(n, L_NONE)
+        low = Vec.filled(n, 0)
+        comp = Vec.filled(n, L_NONE)
+        on_stk = Vec.filled(n, 0)
+    } else {
+        for i in 0..n {
+            idx[i] = L_NONE
+            low[i] = 0
+            comp[i] = L_NONE
+            on_stk[i] = 0
+        }
+    }
+    let members = std.mem.replace(mut rt.tmp_members, [])
+    let stk: Vec<u32> = []
+    let call_n: Vec<u32> = []
+    let call_j: Vec<u32> = []
+    let next_idx: u32 = 0
+    let comp_id: u32 = 0
+    let empty_u32: Vec<u32> = []
+    for root in 0..n {
+        if allowed[root] == 0 || idx[root] != L_NONE { continue }
+        idx[root] = next_idx
+        low[root] = next_idx
+        next_idx += 1
+        stk.push(root.to_u32())
+        on_stk[root] = 1
+        call_n.push(root.to_u32())
+        call_j.push(r.first[root])
+        while call_n.len() > 0 {
+            let ft = call_n.len() - 1
+            let u = call_n[ft].to_u64()
+            let end = r.first[u + 1]
+            let j = call_j[ft]
+            let pushed = false
+            while j < end {
+                let w = r.to[j.to_u64()]
+                let wu = w.to_u64()
+                j += 1
+                if allowed[wu] == 0 { continue }
+                if !rt.alt.has_view && !rt.alt.has_sym && wu == u { continue }
+                if ea_a.len() > 0 && !(cx.live_eval_all(r, mut rt, ea_a, u, wu, true, false)?) { continue }
+                if idx[wu] == L_NONE {
+                    call_j[ft] = j
+                    idx[wu] = next_idx
+                    low[wu] = next_idx
+                    next_idx += 1
+                    stk.push(w)
+                    on_stk[wu] = 1
+                    call_n.push(w)
+                    call_j.push(r.first[wu])
+                    pushed = true
+                    break
+                }
+                if on_stk[wu] != 0 && idx[wu] < low[u] { low[u] = idx[wu] }
+            }
+            if pushed { continue }
+            call_n.truncate(ft)
+            call_j.truncate(ft)
+            if ft > 0 {
+                let par = call_n[ft - 1].to_u64()
+                if low[u] < low[par] { low[par] = low[u] }
+            }
+            if low[u] == idx[u] {
+                let st = stk.len()
+                loop {
+                    st -= 1
+                    if stk[st] == u.to_u32() { break }
+                }
+                let cid = comp_id
+                comp_id += 1
+                members.clear()
+                for k in st..stk.len() {
+                    let m = stk[k]
+                    on_stk[m.to_u64()] = 0
+                    comp[m.to_u64()] = cid
+                    members.push(m)
+                }
+                stk.truncate(st)
+                for pi in class {
+                    let pem = rt.norm.pems[pi.to_u64()]
+                    if cx.live_check_scc_pem(r, mut rt, members, comp, cid, pem, ea_s, ea_a, false, empty_u32, empty_u32, empty_u32)? {
+                        rt.tmp_members = move members
+                        rt.tmp_idx = move idx
+                        rt.tmp_low = move low
+                        rt.tmp_comp = move comp
+                        rt.tmp_on_stk = move on_stk
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    rt.tmp_members = move members
+    rt.tmp_idx = move idx
+    rt.tmp_low = move low
+    rt.tmp_comp = move comp
+    rt.tmp_on_stk = move on_stk
+    false
+}
+
+/// Checks a fast pattern group (Shapes 1, 2, 3) sharing `(tf, ea)`.
+fn Cx.live_check_fast(mut cx: Cx, r: Run, mut rt: LiveRt, kind: u8, init_p: [u32], always_r: [u32], ev_p: u32, ev_r: [u32], ea_s: [u32], ea_a: [u32], class: [u32]) -> bool fails { Stop } {
+    let n = rt.n_states
+    if kind == 2 {
+        let vis: Vec<u8> = Vec.filled(n, 0)
+        let q: Vec<u32> = []
+        let hits: Vec<u32> = []
+        for s in 0..rt.n_inits {
+            if !(cx.live_eval_all(r, mut rt, init_p, s, s, false, false)?) { continue }
+            if !(cx.live_eval_all(r, mut rt, always_r, s, s, false, false)?) { continue }
+            vis[s] = 1
+            q.push(s.to_u32())
+        }
+        let head: u64 = 0
+        while head < q.len() {
+            let u = q[head].to_u64()
+            head += 1
+            if cx.live_eval_t(r, mut rt, ev_p, u, u, false, false)? { hits.push(u.to_u32()) }
+            for e in r.first[u].to_u64()..r.first[u + 1].to_u64() {
+                let w = r.to[e].to_u64()
+                if vis[w] != 0 { continue }
+                if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, w, w, false, false)?) { continue }
+                vis[w] = 1
+                q.push(w.to_u32())
+            }
+        }
+        if hits.len() == 0 { return false }
+        let allow: Vec<u8> = Vec.filled(n, 0)
+        let q2: Vec<u32> = []
+        let reach: Vec<u8> = Vec.filled(n, 0)
+        let rq: Vec<u32> = []
+        for h in hits {
+            let hu = h.to_u64()
+            if allow[hu] != 0 { continue }
+            if !(cx.live_eval_all(r, mut rt, ea_s, hu, hu, false, false)?) {
+                if reach[hu] != 0 { continue }
+                reach[hu] = 1
+                rq.clear()
+                rq.push(h)
+                let rh: u64 = 0
+                while rh < rq.len() {
+                    let u = rq[rh].to_u64()
+                    rh += 1
+                    for e in r.first[u].to_u64()..r.first[u + 1].to_u64() {
+                        let w = r.to[e].to_u64()
+                        if reach[w] != 0 || allow[w] != 0 { continue }
+                        if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, w, w, false, false)?) { continue }
+                        if cx.live_eval_all(r, mut rt, ea_s, w, w, false, false)? {
+                            allow[w] = 1
+                            q2.push(w.to_u32())
+                        } else {
+                            reach[w] = 1
+                            rq.push(w.to_u32())
+                        }
+                    }
+                }
+            } else {
+                allow[hu] = 1
+                q2.push(h)
+            }
+        }
+        let h2: u64 = 0
+        while h2 < q2.len() {
+            let u = q2[h2].to_u64()
+            h2 += 1
+            for e in r.first[u].to_u64()..r.first[u + 1].to_u64() {
+                let w = r.to[e].to_u64()
+                if allow[w] != 0 { continue }
+                if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, w, w, false, false)?) { continue }
+                if ea_s.len() > 0 && !(cx.live_eval_all(r, mut rt, ea_s, w, w, false, false)?) { continue }
+                allow[w] = 1
+                q2.push(w.to_u32())
+            }
+        }
+        return cx.live_tarjan_state(r, mut rt, allow, ea_s, ea_a, class)?
+    }
+    if kind == 1 {
+        if init_p.len() == 0 && always_r.len() == 0 {
+            let allow: Vec<u8> = Vec.filled(n, 1)
+            if ea_s.len() > 0 {
+                for s in 0..n {
+                    if !(cx.live_eval_all(r, mut rt, ea_s, s, s, false, false)?) { allow[s] = 0 }
+                }
+            }
+            return cx.live_tarjan_state(r, mut rt, allow, ea_s, ea_a, class)?
+        }
+        let allow: Vec<u8> = Vec.filled(n, 0)
+        let q: Vec<u32> = []
+        for s in 0..rt.n_inits {
+            if init_p.len() > 0 && !(cx.live_eval_all(r, mut rt, init_p, s, s, false, false)?) { continue }
+            if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, s, s, false, false)?) { continue }
+            allow[s] = 1
+            q.push(s.to_u32())
+        }
+        if q.len() == 0 { return false }
+        let head: u64 = 0
+        while head < q.len() {
+            let u = q[head].to_u64()
+            head += 1
+            for e in r.first[u].to_u64()..r.first[u + 1].to_u64() {
+                let w = r.to[e].to_u64()
+                if allow[w] != 0 { continue }
+                if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, w, w, false, false)?) { continue }
+                allow[w] = 1
+                q.push(w.to_u32())
+            }
+        }
+        if ea_s.len() > 0 {
+            let ea_allow: Vec<u8> = Vec.filled(n, 0)
+            for s in 0..n {
+                if allow[s] != 0 && cx.live_eval_all(r, mut rt, ea_s, s, s, false, false)? { ea_allow[s] = 1 }
+            }
+            return cx.live_tarjan_state(r, mut rt, ea_allow, ea_s, ea_a, class)?
+        }
+        return cx.live_tarjan_state(r, mut rt, allow, ea_s, ea_a, class)?
+    }
+    let fwd: Vec<u8> = Vec.filled(n, 0)
+    let q: Vec<u32> = []
+    for s in 0..rt.n_inits {
+        if init_p.len() > 0 && !(cx.live_eval_all(r, mut rt, init_p, s, s, false, false)?) { continue }
+        if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, s, s, false, false)?) { continue }
+        fwd[s] = 1
+        q.push(s.to_u32())
+    }
+    let p_hits: Vec<u32> = []
+    let head: u64 = 0
+    while head < q.len() {
+        let u = q[head].to_u64()
+        head += 1
+        if cx.live_eval_t(r, mut rt, ev_p, u, u, false, false)? && cx.live_eval_all(r, mut rt, ev_r, u, u, false, false)? {
+            p_hits.push(u.to_u32())
+        }
+        for e in r.first[u].to_u64()..r.first[u + 1].to_u64() {
+            let w = r.to[e].to_u64()
+            if fwd[w] != 0 { continue }
+            if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, w, w, false, false)?) { continue }
+            fwd[w] = 1
+            q.push(w.to_u32())
+        }
+    }
+    if p_hits.len() == 0 { return false }
+    let ev_allow: Vec<u8> = Vec.filled(n, 0)
+    let eq: Vec<u32> = []
+    for h in p_hits {
+        if ev_allow[h.to_u64()] != 0 { continue }
+        ev_allow[h.to_u64()] = 1
+        eq.push(h)
+    }
+    let eh: u64 = 0
+    while eh < eq.len() {
+        let u = eq[eh].to_u64()
+        eh += 1
+        for e in r.first[u].to_u64()..r.first[u + 1].to_u64() {
+            let w = r.to[e].to_u64()
+            if ev_allow[w] != 0 { continue }
+            if always_r.len() > 0 && !(cx.live_eval_all(r, mut rt, always_r, w, w, false, false)?) { continue }
+            if !(cx.live_eval_all(r, mut rt, ev_r, w, w, false, false)?) { continue }
+            ev_allow[w] = 1
+            eq.push(w.to_u32())
+        }
+    }
+    if ea_s.len() > 0 {
+        for s in 0..n {
+            if ev_allow[s] != 0 && !(cx.live_eval_all(r, mut rt, ea_s, s, s, false, false)?) { ev_allow[s] = 0 }
+        }
+    }
+    cx.live_tarjan_state(r, mut rt, ev_allow, ea_s, ea_a, class)?
+}
+
+/// Checks a general tableau group by building the reachable `(state, particle)` product and running Tarjan.
+fn Cx.live_check_tableau(mut cx: Cx, r: Run, mut rt: LiveRt, gid: u32, class: [u32], ea_s: [u32], ea_a: [u32]) -> bool fails { Stop } {
+    let tab = build_tableau(rt.pool, rt.norm.groups[gid.to_u64()].tf)
+    let pc = tab.particles.len()
+    let p_state: Vec<u32> = []
+    let p_part: Vec<u32> = []
+    let p_start: Vec<u32> = []
+    let p_to: Vec<u32> = []
+    let dense = pc <= 16 && rt.n_states * pc < 16_000_000
+    let dense_map: Vec<u32> = if dense { Vec.filled(rt.n_states * pc, L_NONE) } else { [] }
+    let sparse_map: Map<u64, u32> = Map.new()
+    let cons_cache: Vec<u8> = if dense { Vec.filled(rt.n_states * pc, 0) } else { [] }
+    for s in 0..rt.n_inits {
+        for part in tab.init {
+            let ok = true
+            let pr = tab.particles[part.to_u64()].preds
+            for j in pr.start.to_u64()..(pr.start + pr.len).to_u64() {
+                if !(cx.live_eval_t(r, mut rt, tab.pred_ids[j], s, s, false, false)?) {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { continue }
+            let id = p_state.len().to_u32()
+            let key = (s << 32) | part.to_u64()
+            if dense {
+                let cell = s * pc + part.to_u64()
+                if dense_map[cell] != L_NONE { continue }
+                dense_map[cell] = id
+                cons_cache[cell] = 2
+            } else {
+                if sparse_map.contains(key) { continue }
+                sparse_map.insert(key, id)
+            }
+            p_state.push(s.to_u32())
+            p_part.push(part)
+        }
+    }
+    if p_state.len() == 0 { return false }
+    let u: u64 = 0
+    while u < p_state.len() {
+        p_start.push(p_to.len().to_u32())
+        let s = p_state[u].to_u64()
+        let pt = p_part[u].to_u64()
+        let sr = tab.particles[pt].succ
+        let e0 = r.first[s].to_u64()
+        let e1 = r.first[s + 1].to_u64()
+        let e = e0
+        loop {
+            let is_stut = e == e1
+            let t = if is_stut { s } else { r.to[e].to_u64() }
+            if is_stut || rt.alt.has_view || rt.alt.has_sym || t != s {
+                for qi in sr.start.to_u64()..(sr.start + sr.len).to_u64() {
+                    let q = tab.succ_ids[qi].to_u64()
+                    let cell = t * pc + q
+                    let key = (t << 32) | q
+                    let ok = true
+                    if dense && cons_cache[cell] != 0 {
+                        ok = cons_cache[cell] == 2
+                    } else {
+                        let pr = tab.particles[q].preds
+                        for j in pr.start.to_u64()..(pr.start + pr.len).to_u64() {
+                            if !(cx.live_eval_t(r, mut rt, tab.pred_ids[j], t, t, false, false)?) {
+                                ok = false
+                                break
+                            }
+                        }
+                        if dense { cons_cache[cell] = if ok { 2 } else { 1 } }
+                    }
+                    if !ok { continue }
+                    let nid = if dense { dense_map[cell] } else { sparse_map.get_cloned(key) ?? L_NONE }
+                    if nid == L_NONE {
+                        nid = p_state.len().to_u32()
+                        if dense { dense_map[cell] = nid } else { sparse_map.insert(key, nid) }
+                        p_state.push(t.to_u32())
+                        p_part.push(q.to_u32())
+                    }
+                    p_to.push(nid)
+                }
+            }
+            if is_stut { break }
+            e += 1
+        }
+        u += 1
+    }
+    p_start.push(p_to.len().to_u32())
+    let pn = p_state.len()
+    let p_allow: Vec<u8> = Vec.filled(pn, 1)
+    if ea_s.len() > 0 {
+        for i in 0..pn {
+            let s = p_state[i].to_u64()
+            if !(cx.live_eval_all(r, mut rt, ea_s, s, s, false, false)?) { p_allow[i] = 0 }
+        }
+    }
+    let idx: Vec<u32> = Vec.filled(pn, L_NONE)
+    let low: Vec<u32> = Vec.filled(pn, 0)
+    let comp: Vec<u32> = Vec.filled(pn, L_NONE)
+    let on_stk: Vec<u8> = Vec.filled(pn, 0)
+    let stk: Vec<u32> = []
+    let call_n: Vec<u32> = []
+    let call_j: Vec<u32> = []
+    let next_idx: u32 = 0
+    let comp_id: u32 = 0
+    for root in 0..pn {
+        if p_allow[root] == 0 || idx[root] != L_NONE { continue }
+        idx[root] = next_idx
+        low[root] = next_idx
+        next_idx += 1
+        stk.push(root.to_u32())
+        on_stk[root] = 1
+        call_n.push(root.to_u32())
+        call_j.push(p_start[root])
+        while call_n.len() > 0 {
+            let ft = call_n.len() - 1
+            let un = call_n[ft].to_u64()
+            let us = p_state[un].to_u64()
+            let end = p_start[un + 1]
+            let j = call_j[ft]
+            let pushed = false
+            while j < end {
+                let w = p_to[j.to_u64()]
+                let wu = w.to_u64()
+                j += 1
+                if p_allow[wu] == 0 { continue }
+                let ws = p_state[wu].to_u64()
+                if !rt.alt.has_view && !rt.alt.has_sym && ws == us && wu == un { continue }
+                let is_stut = ws == us && !rt.alt.has_view && !rt.alt.has_sym
+                if ea_a.len() > 0 && !(cx.live_eval_all(r, mut rt, ea_a, us, ws, true, is_stut)?) { continue }
+                if idx[wu] == L_NONE {
+                    call_j[ft] = j
+                    idx[wu] = next_idx
+                    low[wu] = next_idx
+                    next_idx += 1
+                    stk.push(w)
+                    on_stk[wu] = 1
+                    call_n.push(w)
+                    call_j.push(p_start[wu])
+                    pushed = true
+                    break
+                }
+                if on_stk[wu] != 0 && idx[wu] < low[un] { low[un] = idx[wu] }
+            }
+            if pushed { continue }
+            call_n.truncate(ft)
+            call_j.truncate(ft)
+            if ft > 0 {
+                let par = call_n[ft - 1].to_u64()
+                if low[un] < low[par] { low[par] = low[un] }
+            }
+            if low[un] == idx[un] {
+                let st = stk.len()
+                loop {
+                    st -= 1
+                    if stk[st] == un.to_u32() { break }
+                }
+                let cid = comp_id
+                comp_id += 1
+                let members: Vec<u32> = []
+                for k in st..stk.len() {
+                    let m = stk[k]
+                    on_stk[m.to_u64()] = 0
+                    comp[m.to_u64()] = cid
+                    members.push(m)
+                }
+                stk.truncate(st)
+                if members.len() == 1 {
+                    let mm = members[0].to_u64()
+                    let can_loop = false
+                    for e in p_start[mm].to_u64()..p_start[mm + 1].to_u64() {
+                        if p_to[e] == members[0] {
+                            let ms = p_state[mm].to_u64()
+                            if ea_a.len() == 0 || cx.live_eval_all(r, mut rt, ea_a, ms, ms, true, true)? {
+                                can_loop = true
+                                break
+                            }
+                        }
+                    }
+                    if !can_loop { continue }
+                }
+                let prom_ok = true
+                for pk in 0..tab.prom_f.len() {
+                    let pf = tab.prom_f[pk]
+                    let pb = tab.prom_b[pk]
+                    let hit = false
+                    for m in members {
+                        let pt = p_part[m.to_u64()]
+                        if !tab.has_form(pt, pf) || tab.has_form(pt, pb) {
+                            hit = true
+                            break
+                        }
+                    }
+                    if !hit {
+                        prom_ok = false
+                        break
+                    }
+                }
+                if !prom_ok { continue }
+                for pi in class {
+                    let pem = rt.norm.pems[pi.to_u64()]
+                    if cx.live_check_scc_pem(r, mut rt, members, comp, cid, pem, ea_s, ea_a, true, p_to, p_start, p_state)? {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks all temporal properties in `cx.plan.live` over the completed search `r`.
+pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
+    if cx.plan.live.len() == 0 || r.s.n == 0 { return }
+    let has_view = cx.plan.view.node != NONE
+    let has_sym = cx.plan.symmetry != UNDEF
+    let sym = Sym.new()
+    if has_sym { cx.make_sym(mut sym)? }
+    let next_acts = cx.plan.next.clone()
+    let pool = TPool.new()
+    let fair_ids: Vec<u32> = []
+    let prop_ids: Vec<u32> = []
+    let lets: Vec<u32> = []
+    let fair_copy = cx.plan.fair.clone()
+    for f in fair_copy {
+        if cx.ir[f.vars.node.to_u64()].lvl > 1 { return stop(255, "Fairness subscript cannot be action-level or temporal")? }
+        if cx.ir[f.act.node.to_u64()].lvl > 2 { return stop(255, "Fairness action cannot contain temporal operators")? }
+        let an = cx.ir.len().to_u32()
+        cx.ir.push(Ir { op: .AnAct, lvl: 2, fl: FL_PRIME, a: f.act.node, b: f.vars.node, c: 0 })
+        let en = cx.make_atom(mut pool, L_ATOM_ENABLED, L_ACT_AN, an, f.vars.node, f.act.node, f.act.fp, f.act.size, lets, next_acts)
+        let ang = cx.make_atom(mut pool, L_ATOM_ACTION, L_ACT_AN, an, f.vars.node, f.act.node, f.act.fp, f.act.size, lets, next_acts)
+        let id = if f.strong {
+            let off = pool.event(pool.always(pool.neg(en)))
+            let taken = pool.always(pool.event(ang))
+            pool.disj2(off, taken)
+        } else {
+            let d = pool.disj2(pool.neg(en), ang)
+            pool.always(pool.event(d))
+        }
+        fair_ids.push(id)
+    }
+    let live_copy = cx.plan.live.clone()
+    for pr in live_copy {
+        let id = cx.lower_temp(mut pool, pr.node, pr.fp, pr.size, mut lets, next_acts)?
+        prop_ids.push(id)
+    }
+    cx.sp0 = cx.sp
+    let norm = normalize_temporal(mut pool, fair_ids, prop_ids)?
+    if norm.groups.len() == 0 { return }
+    let rt = LiveRt {
+        pool,
+        norm,
+        alt: AltSteps.new(r.s.n, has_view, has_sym, move sym),
+        cur_s: INFINITE,
+        cur_t: INFINITE,
+        cur_pair: false,
+        cur_stutter: false,
+        next_acts,
+        next_parts: [],
+        fair_acts: [],
+        all_vars_node: [],
+        base_fair: [],
+        has_base_fair: false,
+        constraints: cx.plan.constraints.clone(),
+        act_constraints: cx.plan.act_constraints.clone(),
+        view_act: cx.plan.view,
+        has_constraints: cx.plan.constraints.len() > 0 || cx.plan.act_constraints.len() > 0,
+        nv: cx.vars.len(),
+        n_states: r.s.n,
+        n_inits: r.rep.init_distinct,
+        ae_gen: 0,
+        tmp_ae_s: [],
+        tmp_ae_a: [],
+        tmp_members: [],
+        tmp_stk_n: [],
+        tmp_stk_k: [],
+        tmp_idx: [],
+        tmp_low: [],
+        tmp_comp: [],
+        tmp_on_stk: []
+    }
+    for g in 0..rt.norm.groups.len() {
+        let gid = g.to_u32()
+        let leaders: Vec<u32> = []
+        for pi in 0..rt.norm.pems.len() {
+            if rt.norm.pems[pi].group != gid { continue }
+            let er = rt.norm.pems[pi].ea
+            let dup = false
+            for li in leaders {
+                let lr = rt.norm.pems[li.to_u64()].ea
+                if lr.len == er.len {
+                    let same = true
+                    for k in 0..er.len.to_u64() {
+                        if rt.norm.lits[lr.start.to_u64() + k] != rt.norm.lits[er.start.to_u64() + k] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        dup = true
+                        break
+                    }
+                }
+            }
+            if !dup { leaders.push(pi.to_u32()) }
+        }
+        let (pkind, init_p, always_r, ev_p, ev_r) = match_tf_pattern(rt.pool, rt.norm.groups[g].tf)
+        for li in leaders {
+            let er = rt.norm.pems[li.to_u64()].ea
+            let class: Vec<u32> = []
+            for pi in 0..rt.norm.pems.len() {
+                if rt.norm.pems[pi].group != gid { continue }
+                let pr = rt.norm.pems[pi].ea
+                if pr.len != er.len { continue }
+                let same = true
+                for k in 0..er.len.to_u64() {
+                    if rt.norm.lits[pr.start.to_u64() + k] != rt.norm.lits[er.start.to_u64() + k] {
+                        same = false
+                        break
+                    }
+                }
+                if same { class.push(pi.to_u32()) }
+            }
+            let ea_s: Vec<u32> = []
+            let ea_a: Vec<u32> = []
+            for k in 0..er.len.to_u64() {
+                let lit = rt.norm.lits[er.start.to_u64() + k]
+                if rt.pool.nodes[lit.to_u64()].lvl <= 1 { ea_s.push(lit) } else { ea_a.push(lit) }
+            }
+            let violated = if pkind == 0 {
+                false
+            } else if pkind == 1 || pkind == 2 || pkind == 3 {
+                cx.live_check_fast(r, mut rt, pkind, init_p, always_r, ev_p, ev_r, ea_s, ea_a, class)?
+            } else {
+                cx.live_check_tableau(r, mut rt, gid, class, ea_s, ea_a)?
+            }
+            if violated {
+                r.rep.status = "property"
+                r.rep.msg = "Temporal properties were violated."
+                r.rep.rc = 13
+                return
+            }
+        }
+    }
+}
