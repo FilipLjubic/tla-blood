@@ -715,12 +715,6 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let v = cx.evalf(a.node, a.fp)?
         cx.plan.symmetry = cx.v.explicit(v)?
     }
-    let posts = cx.cfg.posts.clone()
-    for i in posts {
-        let (a, _) = cx.root(i)?
-        cx.plan.posts.push(a)
-        cx.plan.post_names.push(i)
-    }
     let poss = cx.cfg.possible.clone()
     for i in poss {
         let (a, _) = cx.root(i)?
@@ -734,9 +728,10 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
 pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     if r.rep.rc != 0 { return }
     cx.level = r.rep.depth
-    for i in 0..cx.plan.posts.len() {
-        let a = cx.plan.posts[i]
-        let name = cx.name(cx.plan.post_names[i])
+    let posts = cx.cfg.posts.clone()
+    for p in posts {
+        let (a, _) = cx.root(p)?
+        let name = cx.name(p)
         cx.fresh_eval()
         let res = try cx.evalb(a.node, a.fp)
         match move res {
