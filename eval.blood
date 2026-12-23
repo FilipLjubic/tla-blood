@@ -1745,7 +1745,7 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
         }
         .Call => {
             let op = cx.ops[x.a.to_u64()]
-            if op.nparams == 0 && !op.memo && cx.xs[x.b.to_u64()] == 0 {
+            if op.nparams == 0 && !op.memo && op.fl & FL_REC == 0 && cx.xs[x.b.to_u64()] == 0 {
                 if op.nslots == 0 { return cx.eval_r(op.body, 0) }
                 let old = cx.sp
                 let f = cx.frame(op.nslots, 0)
@@ -2366,6 +2366,22 @@ priv fn Cx.is_dom_checked_rec(cx: Cx, op: OpDef) -> bool {
 
 priv fn Cx.call_r(mut cx: Cx, x: Ir, fp: u64) -> u64 {
     let op = cx.ops[x.a.to_u64()]
+    if op.fl & FL_REC != 0 { return cx.call_deeper_r(x, op, fp) }
+    cx.call_any_r(x, op, fp)
+}
+
+/// A call of a recursive operator, as long as there is room on the stack.
+@inline(never)
+priv fn Cx.call_deeper_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
+    if cx.deep >= cx.deepest { return cx.v.set_err(75, TOO_DEEP) }
+    cx.deep += 1
+    let r = cx.call_any_r(x, op, fp)
+    cx.deep -= 1
+    r
+}
+
+@inline(always)
+priv fn Cx.call_any_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     if op.memo && !cx.piecemeal(x, fp) { return cx.call_memo_r(x, op, fp) }
     let at = x.b.to_u64()
     if op.fl & FL_REC != 0 && !cx.blind && op.nparams >= 1 && op.nparams <= 2 && op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && cx.xs[at] != 0 && cx.is_dom_checked_rec(op) {

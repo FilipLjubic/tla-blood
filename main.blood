@@ -133,6 +133,12 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     }
 }
 
+/// The stack that this program was given; `build.sh` asks for a big one.
+extern service Stack {
+    fn thread() -> u64 = "pthread_self";
+    fn size(thread: u64) -> u64 = "pthread_get_stacksize_np";
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
     let a = read_args()
     if a.version {
@@ -149,6 +155,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     }
     if a.workers != "1" && !a.json { std.sys.Stdio.eprintln("Note: the search runs on one core.") }
     let cx = Cx.new()
+    provide { Stack } {
+        let fit = Stack.size(Stack.thread()) / 32768
+        if fit > 512 { cx.deepest = fit.to_u32() }
+    }
     cx.env = std.sys.Env.vars()
     cx.telling = !a.json
     let rep = Report.new()

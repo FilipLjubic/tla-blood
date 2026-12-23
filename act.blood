@@ -451,7 +451,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             // An argument can be about the next state without the body showing it.
             if x.lvl > op.lvl { cx.veiled = true }
             let f = cx.enter(x, op, fp)?
-            let r = cx.act(op.body, f, k)?
+            let r = if op.fl & FL_REC != 0 { cx.act_deeper(op.body, f, k)? } else { cx.act(op.body, f, k)? }
             cx.sp = old
             cx.tests.plain = plain
             cx.veiled = veiled
@@ -769,6 +769,16 @@ pub fn Cx.entry_value(mut cx: Cx, n: u32, fp: u64, s: u32) -> u64 fails { Stop }
         .App | .Field => if cx.shape_named(n, fp) == s { lazy(0, s) } else { cx.eval(n, fp)? }
         _ => cx.eval(n, fp)?
     }
+}
+
+/// `act` for the body of a recursive operator.
+@inline(never)
+priv fn Cx.act_deeper(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    if cx.deep >= cx.deepest { return stop(75, TOO_DEEP)? }
+    cx.deep += 1
+    let r = try cx.act(n, fp, k)
+    cx.deep -= 1
+    r?
 }
 
 /// What the function `n` is defined as, with its frame.
