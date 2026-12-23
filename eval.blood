@@ -16,6 +16,10 @@ pub fn lazy_id(x: u64) -> u64 { x >> 5 }
 @overflow(wrap)
 pub fn Cx.frame(mut cx: Cx, n: u32, link: u64) -> u64 {
     let f = cx.sp + 1
+    if cx.v.rec_max_link >= f {
+        cx.v.rec_max_link = 0
+        cx.v.rec_gen += 1
+    }
     cx.sp = f + n.to_u64()
     while cx.st.len() <= cx.sp {
         cx.st.push(0)
@@ -1754,10 +1758,6 @@ priv fn Cx.eval_r(mut cx: Cx, n: u32, fp: u64) -> u64 {
                 let f = cx.frame(op.nslots, 0)
                 let r = cx.eval_r(op.body, f)
                 cx.sp = old
-                if cx.v.rec_max_link != 0 && old < cx.v.rec_max_link {
-                    cx.v.rec_max_link = 0
-                    cx.v.rec_gen += 1
-                }
                 return r
             }
             cx.call_r(x, fp)
@@ -2355,18 +2355,10 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
             if link > cx.v.rec_max_link { cx.v.rec_max_link = link }
             cx.v.rec_cache[h] = RecMemo { op: x.a, gen, link_fp: link, a0, a1, val: r, r_from, r_len }
         }
-        if cx.v.rec_max_link != 0 && old < cx.v.rec_max_link {
-            cx.v.rec_max_link = 0
-            cx.v.rec_gen += 1
-        }
         return r
     }
     let r = cx.eval_r(op.body, f)
     cx.sp = old
-    if cx.v.rec_max_link != 0 && old < cx.v.rec_max_link {
-        cx.v.rec_max_link = 0
-        cx.v.rec_gen += 1
-    }
     r
 }
 
@@ -2424,10 +2416,6 @@ priv fn Cx.call_any_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     cx.tick += 1
     let r = cx.eval_r(op.body, f)
     cx.sp = old
-    if cx.v.rec_max_link != 0 && old < cx.v.rec_max_link {
-        cx.v.rec_max_link = 0
-        cx.v.rec_gen += 1
-    }
     r
 }
 
