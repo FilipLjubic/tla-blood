@@ -3286,6 +3286,17 @@ struct SafetyTracker {
     parts: Map<u64, Vec<u32>>
 }
 
+pub struct LiveProbe {
+    pub active: bool
+    pool: TPool
+    state_atoms: Vec<u32>
+    cur_s: u64
+}
+
+pub fn LiveProbe.new() -> LiveProbe {
+    LiveProbe { active: false, pool: TPool.new(), state_atoms: [], cur_s: INFINITE }
+}
+
 pub struct SafetyMon {
     pub active: bool
     pool: TPool
@@ -3372,8 +3383,73 @@ pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
     let lets: Vec<u32> = []
     let (fair, props) = cx.temporal(r.safety.watched, mut pool, mut lets)?
     if props.len() > 0 { let _ = normalize_temporal(mut pool, fair, props)? }
-    cx.ir.truncate(ir_len)
-    cx.low.truncate(ir_len)
+    let state_atoms: Vec<u32> = []
+    for i in 0..pool.atoms.len() {
+        let k = pool.atoms[i].kind
+        if k == L_ATOM_STATE || k == L_ATOM_ENABLED { state_atoms.push(i.to_u32()) }
+    }
+    if state_atoms.len() > 0 {
+        r.probe = LiveProbe { active: true, pool, state_atoms, cur_s: INFINITE }
+    } else {
+        cx.ir.truncate(ir_len)
+        cx.low.truncate(ir_len)
+    }
+}
+
+/// Evaluates unwatched state-level and ENABLED temporal atoms on state `s` as soon as it is queued.
+pub fn Cx.probe_state(mut cx: Cx, mut r: Run, s: u64) fails { Stop } {
+    if !r.probe.active { return }
+    let lp = std.mem.replace(mut r.probe, LiveProbe.new())
+    lp.cur_s = INFINITE
+    let (saved_sink, saved_given, saved_primed, saved_init, saved_left, saved_level) = (cx.sink, cx.given, cx.primed, cx.init, cx.left, cx.level)
+    let wi = s >> 4
+    let sh = ((s & 15) * 2).to_u32()
+    for i in 0..lp.state_atoms.len() {
+        let idx = lp.state_atoms[i].to_u64()
+        while lp.pool.atoms[idx].cache.len() <= wi { lp.pool.atoms[idx].cache.push(0) }
+        if ((lp.pool.atoms[idx].cache[wi] >> sh) & 3) != 0 { continue }
+        if lp.cur_s != s {
+            let base = s * r.s.w
+            for slot in 0..cx.ns {
+                let mask = (1u64 << r.s.width[slot]) - 1
+                cx.cs[3 * slot] = ((r.s.data[base + r.s.word[slot].to_u64()] >> r.s.off[slot]) & mask).to_u32()
+            }
+            lp.cur_s = s
+        }
+        cx.fresh_eval()
+        cx.given = false
+        cx.primed = false
+        cx.init = false
+        let res = try {
+            if lp.pool.atoms[idx].kind == L_ATOM_ENABLED {
+                cx.enabled(lp.pool.atoms[idx].en_act.node, lp.pool.atoms[idx].en_act.fp)?
+            } else {
+                cx.evalb(lp.pool.atoms[idx].act.node, lp.pool.atoms[idx].act.fp)?
+            }
+        }
+        let ok = match move res {
+            .Ok(b) => b
+            .Err(e) => {
+                cx.sink = saved_sink
+                cx.given = saved_given
+                cx.primed = saved_primed
+                cx.init = saved_init
+                cx.left = saved_left
+                cx.level = saved_level
+                r.probe = move lp
+                fail e
+            }
+        }
+        let bit = if ok { L_BIT_TRUE } else { L_BIT_FALSE }
+        lp.pool.atoms[idx].cache[wi] = lp.pool.atoms[idx].cache[wi] | (bit << sh)
+    }
+    cx.sink = saved_sink
+    cx.given = saved_given
+    cx.primed = saved_primed
+    cx.init = saved_init
+    cx.left = saved_left
+    cx.level = saved_level
+    r.probe = move lp
 }
 
 fn Cx.watch(mut cx: Cx, mut r: Run) {

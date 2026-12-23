@@ -140,6 +140,7 @@ pub struct Run {
     pub possible_hits: Vec<u64>
     possible_roots: Vec<u64>
     pub safety: SafetyMon
+    pub probe: LiveProbe
     pub rep: Report
 }
 
@@ -159,7 +160,7 @@ priv fn Run.new(memo: bool) -> Run {
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], path: [], places: [], outer: [], kw: [], sw: [], reads: [], asks: [], ids: [], seats: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
-        has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), rep: Report.new()
+        has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), probe: LiveProbe.new(), rep: Report.new()
     }
 }
 
@@ -2116,7 +2117,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.sp0 = cx.sp
     cx.recluster(mut r, INFINITE)
     cx.level = 1
-    if total > 16 && !r.keyed && !r.has_possible && !r.safety.active && cx.plan.constraints.len() == 0 && cx.plan.implied_init.len() == 0 && !cx.can_halt {
+    if total > 16 && !r.keyed && !r.has_possible && !r.safety.active && !r.probe.active && cx.plan.constraints.len() == 0 && cx.plan.implied_init.len() == 0 && !cx.can_halt {
         let invs: Vec<u32> = []
         for c in 0..r.members.len() { if r.kinds[c] == INVARIANT { invs.push(c.to_u32()) } }
         let init_need = r.need_of(invs, 0)
@@ -2297,6 +2298,10 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     }
     if ok && r.has_possible { cx.note_possible_init(mut r)? }
     if !new { return true }
+    if ok && r.probe.active {
+        cx.queue = r.s.n
+        cx.probe_state(mut r, r.s.n - 1)?
+    }
     for c in 0..r.members.len() {
         if r.kinds[c] == INVARIANT && r.k.ok.find(c, r.next) == 0 && !cx.judge(mut r, c, false)? {
             r.rep.msg = "Invariant ${r.rep.name} is violated by the initial state"
