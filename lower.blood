@@ -88,6 +88,14 @@ pub enum F {
     UGraphIsStronglyConnected
     IOEnv
     Atoi
+    Infinity
+    TLCModelValue
+    TLCFP
+    AssertError
+    TLCGetOrDefault
+    TLCCache
+    TLCNoOp
+    TLCDefer
 }
 
 /// (name, function, arity, parameters that are operators as bits)
@@ -140,6 +148,14 @@ pub fn native(name: str) -> Option<(F, u32, u32)> {
         "/" => (.DivReal, 2, 0)
         "RandomSubset" => (.RandomSubset, 2, 0)
         "RandomSetOfSubsets" => (.RandomSetOfSubsets, 3, 0)
+        "Infinity" => (.Infinity, 0, 0)
+        "TLCModelValue" => (.TLCModelValue, 1, 0)
+        "TLCFP" => (.TLCFP, 1, 0)
+        "AssertError" => (.AssertError, 2, 0)
+        "TLCGetOrDefault" => (.TLCGetOrDefault, 2, 0)
+        "TLCCache" => (.TLCCache, 2, 0)
+        "TLCNoOp" => (.TLCNoOp, 1, 0)
+        "TLCDefer" => (.TLCDefer, 1, 0)
         _ => return .None
     }
     .Some(r)
@@ -1117,6 +1133,8 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
 
 priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
     if t.1 != args.len().to_u32() { return cx.unsupported(n, "A native operator with ${args.len()} arguments")? }
+    if t.0 == .TLCCache || t.0 == .TLCNoOp { return cx.lower_at(args[0].node, args[0].ctx, args[0].scope)? }
+    if t.0 == .TLCDefer { return cx.konst(TRUE) }
     let nodes: Vec<u32> = []
     for i in 0..t.1 {
         let a = args[i.to_u64()]
@@ -1126,7 +1144,7 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
 }
 
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
-    let impure = f == .TLCGet || f == .TLCSet
+    let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault
     let rand = f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
     if f == .Nat { return cx.konst(cx.v.mk(O_NAT, cx.v.tmp.len())) }
     if f == .Int { return cx.konst(cx.v.mk(O_INT, cx.v.tmp.len())) }
@@ -1678,6 +1696,16 @@ priv fn Cx.lower_bang(mut cx: Cx, n: u32, args: Vec<Arg>, s: u32) -> u32 fails {
         let m = if idx == 0 { mi } else { cx.instance_named(p.a, NONE) }
         if m == NONE {
             let r = cx.lower_part(x, idx, args, NONE, old, s)?
+            cx.cur = old
+            return r
+        }
+        let mdef = cx.ast.defs[cx.minsts[m.to_u64()].def.to_u64()].inst
+        let mmod = cx.ast.insts[mdef.to_u64()].module
+        if is_std_module(cx.v.names.text(mmod)) {
+            let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
+            let list: Vec<Arg> = []
+            if last.k == .Call { for i in 0..last.c { list.push(Arg { node: cx.ast.extra[(last.b + i).to_u64()], ctx: old, scope: s }) } } else { list = args.clone() }
+            let r = cx.apply_name(last.a, list, NONE, n)?
             cx.cur = old
             return r
         }
