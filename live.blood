@@ -1744,7 +1744,7 @@ fn Cx.live_state_atom(mut cx: Cx, r: Run, mut rt: LiveRt, id: u32, s: u64) -> bo
     if cached != 0 { return cached == L_BIT_TRUE }
     let kind = rt.pool.atoms[idx].kind
     let val = false
-    if kind == L_ATOM_ENABLED && rt.pool.atoms[idx].is_next && !rt.alt.has_view && !rt.alt.has_sym {
+    if kind == L_ATOM_ENABLED && rt.pool.atoms[idx].is_next && (rt.pool.atoms[idx].var_slots.len() > 0 || rt.pool.atoms[idx].all_vars) && !rt.alt.has_view && !rt.alt.has_sym {
         let e0 = r.first[s].to_u64()
         let e1 = r.first[s + 1].to_u64()
         let all_v = rt.pool.atoms[idx].all_vars
