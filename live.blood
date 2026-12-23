@@ -340,9 +340,10 @@ struct LNorm {
     streett: Vec<SPair>
     pems: Vec<Pem>
     groups: Vec<TGroup>
+    tautology: bool
 }
 
-fn LNorm.new() -> LNorm { LNorm { lits: [], streett: [], pems: [], groups: [] } }
+fn LNorm.new() -> LNorm { LNorm { lits: [], streett: [], pems: [], groups: [], tautology: false } }
 
 const RW_POS: u8 = 0
 const RW_NEG: u8 = 1
@@ -629,6 +630,10 @@ fn normalize_temporal(mut p: TPool, fair: [u32], props: [u32]) -> LNorm fails { 
     let rw = Rewriter { memo: Map.new(), stk_op: [], stk_n: [] }
     let nnf = rw.run(mut p, RW_POS, whole)
     let simp = rw.run(mut p, RW_SIMP, nnf)
+    if simp == p.t_false {
+        norm.tautology = true
+        return norm
+    }
     let (all_lits, clauses) = expand_dnf(p, simp)
     for cl in clauses {
         let ae_s: Vec<u32> = []
@@ -1244,7 +1249,7 @@ fn ir_eq(mut cx: Cx, a: u32, a_fp: u64, b: u32, b_fp: u64, mut env_a: Vec<u64>, 
 }
 
 fn Cx.extract_var_slots(cx: Cx, n: u32, fp: u64, mut slots: Vec<u32>, mut vars_seen: Vec<u8>, depth: u32) -> bool {
-    if depth > 16 { return false }
+    if depth > 16 || cx.var_shape.len() == 0 { return false }
     let x = cx.ir[n.to_u64()]
     if x.lvl == 0 { return true }
     if x.op == .Var {
@@ -3103,6 +3108,37 @@ fn Cx.live_check_tableau(mut cx: Cx, r: Run, mut rt: LiveRt, gid: u32, class: [u
         }
     }
     false
+}
+
+/// Rejects properties whose negation simplifies to FALSE before searching.
+pub fn Cx.check_tautology(mut cx: Cx) fails { Stop } {
+    if cx.plan.live.len() == 0 { return }
+    let ir_len = cx.ir.len()
+    let pool = TPool.new()
+    let prop_ids: Vec<u32> = []
+    let lets: Vec<u32> = []
+    let next_acts = cx.plan.next.clone()
+    let live_copy = cx.plan.live.clone()
+    for pr in live_copy {
+        let r = try cx.lower_temp(mut pool, pr.node, pr.fp, pr.size, mut lets, next_acts)
+        match move r {
+            .Ok(id) => prop_ids.push(id)
+            .Err(_) => {
+                cx.ir.truncate(ir_len)
+                return
+            }
+        }
+    }
+    cx.ir.truncate(ir_len)
+    let nr = try normalize_temporal(mut pool, [], prop_ids)
+    match move nr {
+        .Ok(norm) => {
+            if norm.tautology {
+                return stop(77, "The temporal property is a tautology.")?
+            }
+        }
+        .Err(_) => {}
+    }
 }
 
 /// Checks all temporal properties in `cx.plan.live` over the completed search `r`.

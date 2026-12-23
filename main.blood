@@ -48,6 +48,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
         return Report.new()
     }
     cx.make_plan()?
+    cx.check_tautology()?
     loop {
         cx.generated = 0
         cx.distinct = 0
@@ -82,7 +83,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
                 .Err(e) => {
                     rep.rc = e.rc
                     rep.msg = e.msg.clone()
-                    rep.status = if e.rc == 10 { "assumption" } else if e.rc == 14 { "assertion" } else if e.rc == 150 { "parse_error" } else if e.rc == 151 { "config_error" } else { "runtime_error" }
+                    rep.status = if e.rc == 10 { "assumption" } else if e.rc == 14 { "assertion" } else if e.rc == 77 { "tautology" } else if e.rc == 150 { "parse_error" } else if e.rc == 151 { "config_error" } else { "runtime_error" }
                 }
             }
         }

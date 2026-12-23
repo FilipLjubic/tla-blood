@@ -727,6 +727,7 @@ priv fn Cx.note(mut cx: Cx, mut r: Run, i: u64) {
             grown = true
         }
     }
+    if cx.impure { r.checks[i].wide = true }
     if grown && r.learned && !r.checks[i].wide {
         r.stale = true
         r.checks[i].grown += 1
@@ -793,6 +794,7 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
             .Err(_) => { res = 1 }
             .Ok(ok) => {
                 if !beside { cx.note(mut r, i.to_u64()) }
+                if cx.impure { r.checks[i.to_u64()].wide = true }
                 if cx.impure || !cx.settled(r, beside) { res = 1 } else if !ok { return 2 }
             }
         }
@@ -863,8 +865,13 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     r.judged[c] += 1
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for i in r.members[c].clone() {
-        let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
-            Stop { rc, msg } => {
+        let old_level = cx.level
+        cx.level = if beside { r.rep.depth } else { r.rep.depth + 1 }
+        let res = try cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo)
+        cx.level = old_level
+        let good = match move res {
+            .Ok(b) => b
+            .Err(Stop { rc, msg }) => {
                 fail Stop { rc: if rc == 75 && kind == INVARIANT && !r.outside && r.rep.depth > 0 { 76 } else { rc }, msg: msg.clone() }
             }
         }
@@ -1635,6 +1642,12 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let expanded: u64 = 0
     let plan: u64 = 1
     r.rep.depth = if hi > 0 { 1 } else { 0 }
+    if !cx.plan.has_next && hi > 0 {
+        cx.generated = r.p.gen
+        cx.distinct = hi
+        cx.queue = hi
+        return stop(75, "No next state actions defined to generate successor states from.")?
+    }
     while lo < hi {
         cx.level = r.rep.depth
         if r.k.nap {
