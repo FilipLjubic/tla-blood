@@ -19,6 +19,7 @@ priv fn Cx.run_cont(mut cx: Cx, k: u32) -> bool fails { Stop } {
         cx.bind_lets(cx.ir[c.node.to_u64()], c.fp)
         return cx.run_cont(c.next)?
     }
+    if c.item == CELLS_ITEM { return cx.assign(c.node.to_u64(), lazy(0, cx.var_shape[c.node.to_u64()]), c.next)? }
     if cx.left == 0 { return if cx.rest_holds(k)? { cx.emit()? } else { false } }
     if c.node & CHANGED != 0 {
         if cx.unchanged(c.node & 0x7fff_ffff, c.fp)? { return false }
@@ -269,7 +270,7 @@ pub fn Cx.entry_value(mut cx: Cx, n: u32, fp: u64, s: u32) -> u64 fails { Stop }
 }
 
 /// The variable that `n` stands for on the left of an assignment, or NONE.
-priv fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
+pub fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
     let l = cx.ir[n.to_u64()]
     if l.op == .VarP || cx.init && l.op == .Var { return l.a }
     if l.op == .Prime && l.b != 0 && cx.sink == SINK_ANY { return cx.vars.len().to_u32() + l.b - 1 }
@@ -419,6 +420,9 @@ priv const UNCHANGED_ITEM: u32 = 0xffff_fffe
 /// A continuation that binds the definitions of a LET.
 pub const BIND_ITEM: u32 = 0xffff_fffd
 
+/// A continuation that stands for assigning variable `node`, whose entries are worked out elsewhere.
+pub const CELLS_ITEM: u32 = 0xffff_fffc
+
 /// Finds the successors for action `a`.
 pub fn Cx.act_all_ways(mut cx: Cx, a: Act) fails { Stop } {
     if a.place != NONE && !cx.has_elem(cx.shapes[a.place.to_u64()].slot.to_u64(), a.elem, 0) { return }
@@ -478,7 +482,7 @@ priv fn Cx.emit(mut cx: Cx) -> bool fails { Stop } {
 }
 
 /// Makes shape `s` of the successor hold `x0`.
-priv fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
+pub fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
     let sh = cx.shapes[s.to_u64()]
     let x = x0
     if x & 7 == T_LAZY {

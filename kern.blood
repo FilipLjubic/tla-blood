@@ -194,6 +194,7 @@ pub struct Kern {
     pub w: u64
     pub go: Spots
     pub ok: Spots
+    pub part: Spots
     /// Instances grouped by the slot they look at first: `disp[gbase + code]` is a list of caches to
     /// ask, or 0 when it has not been made yet. From group `nv` on there is a list for each bit instead,
     /// asked while the bit is set.

@@ -53,6 +53,13 @@ pub struct Run {
     /// Instances that are split as far as possible, and those that are not worth remembering.
     split: Vec<bool>
     direct: Vec<bool>
+    /// The cells that instances leave parts of their successors to: which, their roots, and where those of
+    /// each set in `Cx.sets` begin. What they all write for the current state.
+    cells: Vec<(u32, u32)>
+    croots: Vec<u64>
+    cfrom: Map<u32, u32>
+    ckeep: Vec<u64>
+    cput: Vec<u64>
     /// Slot of each group, and where its lists of instances begin in `gi`: one, or one per bit.
     gslot: Vec<u32>
     gat: Vec<u64>
@@ -106,10 +113,10 @@ priv fn bits_for(n: u64) -> u32 {
 priv fn Run.new(memo: bool) -> Run {
     Run {
         k: Kern {
-            w: 1, go: Spots.new(true), ok: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], needs: [0, 0], f1: [], f2: [], g: 0,
+            w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], needs: [0, 0], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
@@ -165,6 +172,8 @@ priv fn Cx.layout(mut cx: Cx, mut r: Run) {
     r.b = Batch.new(1024, w)
     r.next = Vec.filled(w, 0)
     r.rm = Vec.filled(w, 0)
+    r.ckeep = Vec.filled(w, 0)
+    r.cput = Vec.filled(w, 0)
     r.fix = Vec.filled(cx.ns, 0)
     r.wr = Vec.filled(cx.ns, 0)
     if r.symmetric {
@@ -257,6 +266,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
 /// Clears everything that was learned about the state parts that instances and checks depend on.
 priv fn Cx.forget(mut cx: Cx, mut r: Run) {
     let roots = r.roots.clone()
+    for x in r.croots { roots.push(x) }
     for c in 0..r.checks.len() { roots.push(r.checks[c].root) }
     if r.view_root != 0 { roots.push(r.view_root) }
     cx.trees.clear(roots)
@@ -330,6 +340,12 @@ priv fn Cx.add_inst(mut cx: Cx, mut r: Run, a: Act, split: bool) {
     r.evals.push(0)
     r.split.push(split)
     r.direct.push(false)
+    if a.cells == NONE || r.cfrom.contains(a.cells) { return }
+    r.cfrom.insert(a.cells, r.cells.len().to_u32())
+    for i in 0..cx.sets[a.cells.to_u64()].cells.len() {
+        r.cells.push((a.cells, i.to_u32()))
+        r.croots.push(cx.trees.root())
+    }
 }
 
 /// Builds the table anew from the states.
@@ -360,6 +376,8 @@ priv fn Cx.restart(mut cx: Cx, mut r: Run) {
 /// Sorts the instances by the slot they look at first, those for an element of a set by its bit.
 priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
     r.k.go = Spots.new(r.s.exact)
+    r.k.part = Spots.new(r.s.exact)
+    for i in 0..r.cells.len() { let _ = r.k.part.add(i.to_u32()) }
     r.k.gword = []
     r.k.gshift = []
     r.k.gmask = []
@@ -441,7 +459,7 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
             cx.fresh_eval()
             let more = cx.split_deep(r.insts[i], 512)?
             cx.sp0 = cx.sp
-            if more.len() < 2 { continue }
+            if more.len() < 2 && more[0].cells == NONE { continue }
             gone[i] = true
             changed = true
             for a in more { cx.add_inst(mut r, a, true) }
@@ -594,6 +612,7 @@ priv fn Run.renew(mut r: Run) {
     r.epoch += 1
     r.k.rec.truncate(1)
     r.k.go.wipe_all()
+    r.k.part.wipe_all()
 }
 
 // ---------------------------------------------------------------- checks
@@ -693,8 +712,17 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
     res
 }
 
-/// Checks that may turn out differently after the writes at `lv[p..]`, without trying them.
-priv fn Cx.needs_all(cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
+/// All slots of the value at shape `s`.
+priv fn Cx.slots_of(cx: Cx, s: u32, mut out: Vec<u32>) {
+    let sh = cx.shapes[s.to_u64()]
+    if sh.set { for x in cx.places[sh.slot.to_u64()].slots { out.push(x) } } else if sh.leaf { out.push(sh.slot) } else { for i in 0..sh.n { cx.slots_of(sh.first + i, mut out) } }
+}
+
+/// Checks that may turn out differently after the writes at `lv[p..]` and those of the cells in `set`, if
+/// any, without trying them.
+priv fn Cx.needs_all(cx: Cx, mut r: Run, p: u64, n: u64, set: u32) -> u64 {
+    let more: Vec<u32> = []
+    if set != NONE { for c in cx.sets[set.to_u64()].cells { cx.slots_of(c.shape, mut more) } }
     let list: Vec<u32> = []
     for c in 0..r.members.len() {
         let hit = r.kinds[c] != INVARIANT || !r.learned
@@ -705,6 +733,7 @@ priv fn Cx.needs_all(cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
                 let s = cx.trees.lv[p + 3 * j].to_u64()
                 if ~cx.trees.lv[p + 3 * j + 1] & r.checks[i.to_u64()].reads[s] != 0 { hit = true }
             }
+            for s in more { if r.checks[i.to_u64()].reads[s.to_u64()] != 0 { hit = true } }
         }
         if hit { list.push(c.to_u32()) }
     }
@@ -713,7 +742,7 @@ priv fn Cx.needs_all(cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
 
 /// Checks that the successor written at `lv[p..]` still needs each time this leaf applies.
 priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
-    if !r.memo { return cx.needs_all(mut r, p, n) }
+    if !r.memo { return cx.needs_all(mut r, p, n, NONE) }
     let list: Vec<u32> = []
     let marks: u64 = 0
     if r.pair {
@@ -823,7 +852,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 
 /// Turns the successors of a leaf of the current state into masks on packed words. What the leaf
 /// depends on is in `log`.
-priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails { Stop } {
+priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, cells: u32) -> u64 fails { Stop } {
     let at = (leaf ^ LEAF).to_u64()
     if !once && cx.trees.lv[at + 2] == r.epoch { return cx.trees.lv[at + 1].to_u64() }
     let path = cx.log.clone()
@@ -836,7 +865,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
     r.k.rec.push(0)
     let m: u64 = 0
     let o: u64 = 0
-    let care = r.keyed && !r.symmetric
+    let care = r.keyed && !r.symmetric || cells != NONE
     let places: Vec<u64> = []
     let outer: Vec<u64> = []
     let p = at + LEAD
@@ -845,7 +874,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
     for _ in 0..count {
         let n = cx.trees.lv[p].to_u64()
         p += 1
-        let same = !once
+        let same = !once && cells == NONE
         for i in 0..r.s.w {
             kw[i] = INFINITE
             sw[i] = 0
@@ -862,7 +891,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
         }
         // A step to the state itself is found already.
         if !same || r.pair {
-            let need = if once && r.memo { cx.needs_all(mut r, p, n) } else { cx.needs(mut r, p, n) }
+            let need = if once && r.memo || cells != NONE { cx.needs_all(mut r, p, n, cells) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
             let outside = need & OUT != 0 && need & STEP == 0
             if outside { need = need & 0xffff_ffff } else if need & (OUT | EDGE) != 0 { care = true }
@@ -898,7 +927,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
     }
     for x in outer { r.k.rec.push(x) }
     if care { for x in places { r.k.rec.push(x) } }
-    r.k.rec[start + 1] = if care { m | CARE } else { m }
+    r.k.rec[start + 1] = if care && m + o > 0 { m | CARE } else { m }
     r.k.rec[start + 2] = o
     for (e, _) in path { if e % 3 == 0 { r.fix[e.to_u64() / 3] = 0 } }
     cx.trees.lv[at + 1] = start.to_u32()
@@ -953,8 +982,71 @@ priv fn Cx.turn(mut cx: Cx, mut r: Run, p: u64, n: u64) fails { Stop } {
     for x in sum { r.k.rec.push(x) }
 }
 
-/// Takes the successors in compiled leaf `a` one at a time. False: a violation was found.
-priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
+/// Takes the successors in compiled leaf `a` of instance `i`; answers like `fill`.
+priv fn Cx.advance(mut cx: Cx, mut r: Run, a: u64, i: u64) -> u8 fails { Stop } {
+    let set = r.insts[i].cells
+    if set == NONE { return if cx.edges(mut r, a, false)? { 0 } else { 2 } }
+    if (r.k.rec[a + 1] & ~CARE) + r.k.rec[a + 2] == 0 {
+        r.p.gen += r.k.rec[a]
+        return 0
+    }
+    let w = r.s.w
+    let base = r.p.id * w
+    for x in 0..w {
+        r.ckeep[x] = INFINITE
+        r.cput[x] = 0
+    }
+    let from = r.cfrom.get_cloned(set) ?? 0
+    for c in from.to_u64()..from.to_u64() + cx.sets[set.to_u64()].cells.len() {
+        let e = r.k.part.find(c, r.s.data[base..base + w])
+        if e == 0 {
+            e = cx.fill_cell(mut r, c)?
+            if e == 0 { return 1 }
+        }
+        for _ in 0..r.k.rec[e] {
+            let x = r.k.rec[e + 1]
+            r.ckeep[x] = r.ckeep[x] & r.k.rec[e + 2]
+            r.cput[x] = r.cput[x] | r.k.rec[e + 3]
+            e += 3
+        }
+    }
+    if cx.edges(mut r, a, true)? { 0 } else { 2 }
+}
+
+/// Works out cell `c` for the current state: where its masks are in `k.rec`, or 0 when the layout must
+/// change.
+priv fn Cx.fill_cell(mut cx: Cx, mut r: Run, c: u64) -> u64 fails { Stop } {
+    cx.visit(mut r, r.p.id)
+    let (set, i) = r.cells[c]
+    let leaf = cx.cell_leaf(set.to_u64(), i.to_u64(), r.croots[c])?
+    if cx.outgrown(mut r)? { return 0 }
+    cx.masks(mut r, true)
+    let rm = r.rm.clone()
+    let at = r.k.rec.len()
+    let p = (leaf ^ LEAF).to_u64() + LEAD
+    r.k.rec.push(0)
+    for x in 0..r.s.w {
+        let keep = INFINITE
+        let put: u64 = 0
+        for j in 0..cx.trees.lv[p].to_u64() {
+            let s = cx.trees.lv[p + 1 + 3 * j].to_u64()
+            if r.s.word[s].to_u64() != x { continue }
+            keep = keep & ~(((~cx.trees.lv[p + 2 + 3 * j]).to_u64() & field(r, s)) << r.s.off[s])
+            put = put | cx.trees.lv[p + 3 + 3 * j].to_u64() << r.s.off[s]
+        }
+        if keep == INFINITE { continue }
+        r.k.rec[at] += 1
+        r.k.rec.push(x)
+        r.k.rec.push(keep)
+        r.k.rec.push(put)
+    }
+    r.k.part.put(c, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w], rm, at)
+    at
+}
+
+/// Takes the successors in compiled leaf `a` one at a time, with what the cells write when there are
+/// `cells`. False: a violation was found.
+priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { Stop } {
     let one = r.s.exact
     r.singly += 1
     let m = r.k.rec[a + 1] & ~CARE
@@ -983,6 +1075,10 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
             }
             if r.symmetric { q += 1 + r.k.rec[q] + 2 * r.sym.count }
         }
+        if cells {
+            place = INFINITE
+            for j in 0..r.s.w { r.next[j] = r.next[j] & r.ckeep[j] | r.cput[j] }
+        }
         if (i >= m || need & OUT == 0) && r.p.n + r.p.o == r.b.need.len() {
             let next = r.next.clone()
             if !cx.flush(mut r)? { return false }
@@ -998,7 +1094,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
         let ok = need & OUT == 0
         let list: Vec<u32> = []
         let at = need & 0xffff_ffff
-        for j in 0..r.k.needs[at + 1].to_u64() { list.push(r.k.needs[at + 2 + j]) }
+        if need & (OUT | EDGE) != 0 { for j in 0..r.k.needs[at + 1].to_u64() { list.push(r.k.needs[at + 2 + j]) } }
         for c in list {
             if !ok { break }
             if r.kinds[c.to_u64()] == ACT_CONSTRAINT || r.kinds[c.to_u64()] == CONSTRAINT { ok = cx.passes(mut r, c.to_u64(), place)? }
@@ -1023,6 +1119,10 @@ priv fn Cx.passes(mut cx: Cx, mut r: Run, c: u64, place: u64) -> bool fails { St
     let beside = r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == IMPLIED
     if !beside && r.memo && r.k.ok.find(c, r.next) != 0 { return true }
     cx.visit(mut r, r.p.id)
+    if place == INFINITE {
+        cx.enter_next(mut r, beside)
+        return cx.judge(mut r, c, beside)?
+    }
     let n = cx.trees.lv[place].to_u64()
     cx.swap_in(mut r, place + 1, n, beside)
     let ok = cx.judge(mut r, c, beside)?
@@ -1030,9 +1130,28 @@ priv fn Cx.passes(mut cx: Cx, mut r: Run, c: u64, place: u64) -> bool fails { St
     ok
 }
 
+/// Codes of the state in `next` into `cs`, or next to those of the current state, until the next visit.
+priv fn Cx.enter_next(mut cx: Cx, mut r: Run, beside: bool) {
+    r.cur = INFINITE
+    for s in 0..cx.ns {
+        let new = ((r.next[r.s.word[s].to_u64()] >> r.s.off[s]) & field(r, s)).to_u32()
+        let old = cx.cs[3 * s]
+        if !beside {
+            cx.cs[3 * s] = new
+            continue
+        }
+        cx.cs[3 * s + 1] = new
+        cx.cs[3 * s + 2] = if cx.chunk[s] != NONE { old ^ new } else if new == old { 0 } else { 1 }
+    }
+}
+
 /// What the successor in `next` is compared by, when that is not the state itself.
 priv fn Cx.key(mut cx: Cx, mut r: Run, place: u64) -> (u64, u64) fails { Stop } {
     cx.visit(mut r, r.p.id)
+    if place == INFINITE {
+        cx.enter_next(mut r, false)
+        return cx.key_here(mut r)?
+    }
     let n = cx.trees.lv[place].to_u64()
     cx.swap_in(mut r, place + 1, n, false)
     let k = cx.key_here(mut r)?
@@ -1127,13 +1246,18 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let once = cx.impure || !r.memo || r.direct[i]
     cx.masks(mut r, true)
     let rm = r.rm.clone()
-    let a = cx.compile(mut r, leaf, once)?
+    let a = cx.compile(mut r, leaf, once, r.insts[i].cells)?
     // Trying the checks may have brought up new elements.
     if cx.outgrown(mut r)? { return 1 }
     if once {
-        if !cx.edges(mut r, a)? { return 2 }
-        cx.trees.lv.truncate(lv0)
-        r.k.rec.truncate(rec0)
+        let (lv1, rec1) = (cx.trees.lv.len(), r.k.rec.len())
+        let how = cx.advance(mut r, a, i)?
+        if how != 0 { return how }
+        // Cells may have added something that stays.
+        if cx.trees.lv.len() == lv1 && r.k.rec.len() == rec1 {
+            cx.trees.lv.truncate(lv0)
+            r.k.rec.truncate(rec0)
+        }
         r.p.j += 1
         return 0
     }
@@ -1345,9 +1469,13 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 let spot = r.spot()
                 let a = r.k.go.find(spot, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w])
                 if r.k.rec[a + 1] + r.k.rec[a + 2] > r.b.need.len() {
-                    let fine = try cx.edges(mut r, a)
-                    if !cx.outcome(mut r, fine)? { return cx.stopped(mut r) }
-                    r.p.j += 1
+                    let fine = try cx.advance(mut r, a, r.k.go.of[spot].to_u64())
+                    let how = cx.outcome(mut r, fine)?
+                    if how == 2 { return cx.stopped(mut r) }
+                    if how == 1 {
+                        if !cx.flush(mut r)? { return cx.stopped(mut r) }
+                        cx.refit(mut r)?
+                    } else { r.p.j += 1 }
                 } else if !cx.flush(mut r)? { return cx.stopped(mut r) }
                 if r.stale { r.renew() }
                 continue
@@ -1388,11 +1516,11 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 }
 
 /// The result of taking edges, after settling what was found before an error.
-priv fn Cx.outcome(mut cx: Cx, mut r: Run, move x: Result<bool, Stop>) -> bool fails { Stop } {
+priv fn Cx.outcome(mut cx: Cx, mut r: Run, move x: Result<u8, Stop>) -> u8 fails { Stop } {
     match move x {
-        .Ok(fine) => fine
+        .Ok(how) => how
         .Err(e) => {
-            if e.rc != RESHAPE && !cx.flush(mut r)? { return false }
+            if e.rc != RESHAPE && !cx.flush(mut r)? { return 2 }
             fail e
         }
     }
@@ -1406,7 +1534,7 @@ priv fn Cx.stopped(mut cx: Cx, mut r: Run) -> bool {
 /// Counters for tuning.
 pub fn Cx.stats(cx: Cx, r: Run) -> str {
     let out: str = "slots ${cx.ns} words ${r.s.w} visits ${cx.trees.visits} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}"
-    out.push(" caches ${r.k.go.of.len()} (${r.k.go.cells.len()} cells) renewed ${r.renewed} singly ${r.singly} groups ${r.gslot.len()} of ${r.insts.len()}; checks")
+    out.push(" caches ${r.k.go.of.len()} (${r.k.go.cells.len()} cells) renewed ${r.renewed} singly ${r.singly} groups ${r.gslot.len()} of ${r.insts.len()} cells ${r.cells.len()}; checks")
     for c in 0..r.members.len() {
         let bits: u32 = 0
         for s in 0..cx.ns {

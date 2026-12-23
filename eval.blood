@@ -380,13 +380,14 @@ priv fn Cx.junction(mut cx: Cx, x: Ir, fp: u64, stop: bool) -> u64 fails { Stop 
 @inline(always)
 priv fn Cx.divisible(cx: Cx, n: u32, fp: u64) -> bool {
     let x = cx.ir[n.to_u64()]
-    if x.lvl == 0 || x.op == .Var || x.op == .VarP { return false }
+    // What an argument stands for shows only here, not in its level.
     if x.op == .Loc {
         let v = cx.st[fp + x.a.to_u64()]
         if v & 7 != T_NONE || v == UNDEF { return false }
         let w = cx.st[cx.origin(fp + x.a.to_u64())]
         return w & 7 == T_NONE && w != UNDEF && (cx.leads((w >> 35).to_u32(), (w >> 3) & LINK_BITS) || cx.entrywise((w >> 35).to_u32()))
     }
+    if x.lvl == 0 || x.op == .Var || x.op == .VarP { return false }
     x.op == .Call || x.op == .Fcn || x.op == .Tuple || x.op == .Rec || x.op == .If || x.op == .Let
 }
 
@@ -439,12 +440,26 @@ priv fn Cx.arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
 
 priv fn Cx.call(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     let op = cx.ops[x.a.to_u64()]
-    if op.memo { return cx.call_memo(x, op, fp)? }
+    if op.memo && !cx.piecemeal(x, fp) { return cx.call_memo(x, op, fp)? }
     let old = cx.sp
     let f = cx.enter(x, op, fp)?
     let r = cx.eval(op.body, f)?
     cx.sp = old
     r
+}
+
+/// Whether an argument of call `x` is a function whose entries can be worked out one by one, so that it
+/// should not be built just to look the result up.
+priv fn Cx.piecemeal(cx: Cx, x: Ir, fp: u64) -> bool {
+    for i in 0..x.c.to_u64() {
+        let n = cx.xs[x.b.to_u64() + 1 + i]
+        let y = cx.ir[n.to_u64()]
+        if y.op == .Loc {
+            let v = cx.st[cx.origin(fp + y.a.to_u64())]
+            if v & 7 == T_NONE && v != UNDEF && cx.entrywise((v >> 35).to_u32()) { return true }
+        } else if cx.entrywise(n) { return true }
+    }
+    false
 }
 
 /// Frame for a call with its arguments in place; the caller restores `sp`.

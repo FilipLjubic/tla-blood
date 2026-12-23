@@ -238,13 +238,67 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
         }
         done.push(p)
     }
+    let cells = cx.cells_in(mut done)?
     if done.len() == 1 && done[0].item == NONE {
-        out.push(Act { node: done[0].node, size: done[0].size, fp: done[0].fp, place: of.place, elem: of.elem, from: 0, n: 0 })
+        out.push(Act { node: done[0].node, size: done[0].size, fp: done[0].fp, place: of.place, elem: of.elem, from: 0, n: 0, cells: NONE })
         return
     }
     let from = cx.parts.len().to_u32()
     for p in done { cx.parts.push(p) }
-    out.push(Act { node: NONE, size: 0, fp: 0, place: of.place, elem: of.elem, from, n: done.len().to_u32() })
+    out.push(Act { node: NONE, size: 0, fp: 0, place: of.place, elem: of.elem, from, n: done.len().to_u32(), cells })
+}
+
+/// Leaves the entries of a function that one of `parts` assigns as a whole to a set of cells, when no other
+/// part looks at its next value: the number of that set, or NONE.
+priv fn Cx.cells_in(mut cx: Cx, mut parts: Vec<Part>) -> u32 fails { Stop } {
+    if cx.shapes.len() == 0 { return NONE }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.item != NONE || cx.ir[p.node.to_u64()].op != .Eq { continue }
+        let x = cx.ir[p.node.to_u64()]
+        let v = cx.target(x.a, p.fp)
+        if v == NONE || v.to_u64() >= cx.vars.len() { continue }
+        let f = cx.ir[x.b.to_u64()]
+        let s = cx.var_shape[v.to_u64()]
+        if f.op != .Fcn || f.lvl > 1 || f.fl & (FL_IMPURE | FL_RAND | FL_PRIME) != 0 || !cx.covers(f, s, p.fp)? { continue }
+        let alone = true
+        for j in 0..parts.len() { if j != i && !cx.leaves_alone(parts[j], v) { alone = false } }
+        if !alone { continue }
+        let sh = cx.shapes[s.to_u64()]
+        let set = CellSet { cells: [], binds: [], fp: p.fp }
+        for q in parts { if q.item == BIND_ITEM { set.binds.push(q) } }
+        for e in 0..sh.n {
+            let g = cx.copy_frame(p.fp, p.size)
+            cx.bind_key(f, cx.v.key_at(cx.v.obj(sh.proto), e.to_u64()), g)?
+            set.cells.push(Cell { node: f.c, fp: g, shape: sh.first + e })
+        }
+        cx.sets.push(move set)
+        parts[i] = Part { node: v, size: 0, fp: 0, item: CELLS_ITEM }
+        return cx.sets.len().to_u32() - 1
+    }
+    NONE
+}
+
+/// Whether conjunct `p` of an action does not look at the next value of variable `v`.
+priv fn Cx.leaves_alone(cx: Cx, p: Part, v: u32) -> bool {
+    let x = cx.ir[p.node.to_u64()]
+    if p.item == BIND_ITEM {
+        for i in 0..x.b.to_u64() { if cx.ir[cx.xs[x.a.to_u64() + 2 * i + 1].to_u64()].lvl > 1 { return false } }
+        return true
+    }
+    if x.lvl <= 1 { return true }
+    if x.op == .Eq { return cx.ir[x.b.to_u64()].lvl <= 1 && cx.ir[x.a.to_u64()].op == .VarP && cx.ir[x.a.to_u64()].a != v }
+    x.op == .Unch && cx.omits(x.a, v)
+}
+
+/// Whether `n` is made up of variables other than `v`.
+priv fn Cx.omits(cx: Cx, n: u32, v: u32) -> bool {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Var { return x.a != v }
+    if x.op == .Call && x.c == 0 { return cx.omits(cx.ops[x.a.to_u64()].body, v) }
+    if x.op != .Tuple { return false }
+    for i in 0..x.b.to_u64() { if !cx.omits(cx.xs[x.a.to_u64() + i], v) { return false } }
+    true
 }
 
 /// Something quantified over the set at a place, which gets one copy per element that turns up.
@@ -306,7 +360,7 @@ pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
     for e in first..n {
         let f = cx.copy_frame(fp, size)
         let v = cx.unis[u].dict.vals[e]
-        let of = Act { node: NONE, size: 0, fp: 0, place, elem: e.to_u32(), from: 0, n: 0 }
+        let of = Act { node: NONE, size: 0, fp: 0, place, elem: e.to_u32(), from: 0, n: 0, cells: NONE }
         let what = body
         let fits = try cx.bind(cx.ir[node.to_u64()].a.to_u64(), v, f)
         let bad = fits is .Err(_)
@@ -387,7 +441,7 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, of: Act, kind: u8, n
             return cx.split_and(op.body, f, op.nslots, of, kind, name, mut out)?
         }
     }
-    out.push(Act { node: n, size, fp, place: of.place, elem: of.elem, from: 0, n: 0 })
+    out.push(Act { node: n, size, fp, place: of.place, elem: of.elem, from: 0, n: 0, cells: NONE })
 }
 
 /// One conjunct of the specification formula.

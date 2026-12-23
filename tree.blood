@@ -228,6 +228,36 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
     cx.left = cx.nxt.len()
     cx.act_all_ways(a)?
+    cx.keep_leaf(root, memo)
+}
+
+/// What one entry of a function becomes, as a leaf with one successor.
+pub fn Cx.cell_leaf(mut cx: Cx, set: u64, c: u64, root: u64) -> u32 fails { Stop } {
+    cx.trees.visits += 1
+    cx.impure = false
+    let l = cx.trees.walk(root, cx.cs, mut cx.log)
+    if l != 0 { return l }
+    cx.trees.misses += 1
+    cx.fresh_eval()
+    cx.w.clear()
+    cx.out.clear()
+    cx.sink = SINK_NEXT
+    cx.given = false
+    let e = cx.sets[set].cells[c]
+    for i in 0..cx.sets[set].binds.len() {
+        let p = cx.sets[set].binds[i]
+        cx.bind_lets(cx.ir[p.node.to_u64()], p.fp)
+        if p.fp == cx.sets[set].fp { cx.bind_lets(cx.ir[p.node.to_u64()], e.fp) }
+    }
+    let y = cx.entry_value(e.node, e.fp, e.shape)?
+    cx.wstart = 0
+    cx.write(e.shape, y)?
+    cx.out.push(cx.w.len().to_u32())
+    cx.keep_leaf(root, true)
+}
+
+/// Puts the successors in `w` and `out` in a leaf, remembered for states like this one.
+priv fn Cx.keep_leaf(mut cx: Cx, root: u64, memo: bool) -> u32 {
     let at = cx.trees.lv.len().to_u32()
     cx.trees.lv.push(cx.out.len().to_u32())
     cx.trees.lv.push(0)
