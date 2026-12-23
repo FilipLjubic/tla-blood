@@ -1978,6 +1978,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.conts.clear()
     let total: u64 = 0
     let codes: Vec<u32> = []
+    let wrong: Option<Stop> = .None
     let fast_init = false
     if nv == 1 && cx.plan.init.len() == 1 && !cx.whole.contains(mix(1, 99)) {
         let in_node = cx.plan.init[0].node
@@ -2062,7 +2063,14 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
             i -= 1
             k = cx.cont(cx.plan.init[i].node, cx.plan.init[i].fp, k)
         }
-        if cx.plan.init.len() > 0 && nv > 0 { let _ = cx.act(cx.plan.init[0].node, cx.plan.init[0].fp, k)? }
+        if cx.plan.init.len() > 0 && nv > 0 {
+            let went = try cx.act(cx.plan.init[0].node, cx.plan.init[0].fp, k)
+            if went is .Err(e) {
+                // The states before the error are judged first.
+                if e.rc == RESHAPE || cx.inits.len() < nv { fail e }
+                wrong = .Some(Stop { rc: e.rc, msg: e.msg.clone() })
+            }
+        }
         if cx.plan.init.len() > 0 && nv == 0 {
             for a in cx.plan.init {
                 let r = try cx.evalb(a.node, a.fp)
@@ -2241,6 +2249,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     }
     r.rep.init_generated = total
     r.rep.init_distinct = r.s.n
+    if wrong is .Some(e) { fail Stop { rc: e.rc, msg: e.msg.clone() } }
     r.p.gen0 = r.p.gen
     r.cur = INFINITE
     cx.sprout_checks(mut r)?

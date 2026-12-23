@@ -2519,10 +2519,25 @@ pub fn Cx.entry_alone(mut cx: Cx, n: u32, fp: u64, i: u32, key: u64, nested: u64
 priv fn Cx.entry_made(mut cx: Cx, n: u32, fp: u64, i: u32, key: u64) -> u64 fails { Stop } {
     let (m, g) = cx.maker(n, fp)?
     let y = cx.ir[m.to_u64()]
-    if y.op != .Fcn { return UNDEF }
     let k = if i == NONE { cx.canon(key)? } else { cx.evalc(i, fp)? }
+    let (set, h) = (NONE, g)
+    while y.op == .Except {
+        let at = y.b.to_u64()
+        for _ in 0..y.c {
+            if set == NONE && cx.same(cx.evalc(cx.xs[at + 3], g)?, k)? {
+                if y.c != 1 || cx.xs[at] != 1 || cx.xs[at + 1] != NONE { return UNDEF }
+                set = cx.xs[at + 2]
+                h = g
+            }
+            at += 3 + cx.xs[at].to_u64()
+        }
+        let (made, at_made) = cx.maker(y.a, g)?
+        g = at_made
+        y = cx.ir[made.to_u64()]
+    }
+    if y.op != .Fcn { return UNDEF }
     if !cx.binds_key(y, k, g)? { return err("Attempted to apply a function to argument ${cx.show(k)}, which is not in its domain")? }
-    cx.evalf(y.c, g)?
+    if set == NONE { cx.evalf(y.c, g)? } else { cx.evalf(set, h)? }
 }
 
 /// The expression that makes the value of `n`, with its frame, behind names, calls, LET, IF and entries of
@@ -2546,6 +2561,17 @@ priv fn Cx.maker(mut cx: Cx, n: u32, fp: u64) -> (u32, u64) fails { Stop } {
                 f = y.c
             }
             .If => { f = if cx.evalb(y.a, g)? { y.b } else { y.c } }
+            .Case => {
+                let arm = y.c
+                for i in 0..y.b.to_u64() {
+                    if cx.evalb(cx.xs[y.a.to_u64() + 2 * i], g)? {
+                        arm = cx.xs[y.a.to_u64() + 2 * i + 1]
+                        break
+                    }
+                }
+                if arm == NONE { return (f, g) }
+                f = arm
+            }
             .Loc | .Up => {
                 let at = g
                 if y.op == .Up { for _ in 0..y.a { at = cx.st[at - 1] } }

@@ -423,7 +423,7 @@ priv fn Cx.find_module(cx: Cx, from: u32, from_ctx: u32, outer: u32, name: u32) 
 
 pub fn Cx.new_inst(mut cx: Cx, move with: Vec<Subst>, ctx: u32, scope: u32, root: bool) -> u32 {
     let at = cx.insts.len().to_u32()
-    cx.insts.push(InstCtx { with: move with, ctx, scope, root, inline: scope != NONE, mods: Map.new() })
+    cx.insts.push(InstCtx { with: move with, ctx, scope, root, inline: scope != NONE, flevel: cx.flevel, mods: Map.new() })
     at
 }
 
@@ -469,7 +469,7 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
             .Def(d) => {
                 let (dname, dinst, dlocal) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].local)
                 let b = if dinst != NONE {
-                    cx.minsts.push(ModInst { def: d, ctx: id, scope: NONE, made: NONE })
+                    cx.minsts.push(ModInst { def: d, ctx: id, scope: NONE, made: NONE, flevel: cx.flevel })
                     Bind { k: B_INST, a: cx.minsts.len().to_u32() - 1, b: 0, c: 0 }
                 } else {
                     let nat: Option<(F, u32, u32)> = if own { native_community(mname, cx.v.names.text(dname)) } else { .None }
@@ -1673,7 +1673,7 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
         let d = cx.ast.extra[(x.a + i).to_u64()]
         let (name, body, inst, fcn, selfref, is_rec) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].fcn, cx.ast.defs[d.to_u64()].selfref, cx.ast.defs[d.to_u64()].recursive)
         if inst != NONE {
-            cx.minsts.push(ModInst { def: d, ctx: cx.cur, scope: inner, made: NONE })
+            cx.minsts.push(ModInst { def: d, ctx: cx.cur, scope: inner, made: NONE, flevel: cx.flevel })
             inner = cx.push_scope(inner, name, S_INST, 0, cx.minsts.len().to_u32() - 1, 0, 0, 0)
             continue
         }
@@ -2248,7 +2248,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
         return stop(150, "$what takes $nparams arguments, not ${args.len()} (${cx.at(n)})")?
     }
     let forced = op0.ctx != NONE && op0.native == NONE && cx.insts[cx.ctxs[op0.ctx.to_u64()].inst.to_u64()].inline
-    if forced && is_rec_def && op0.state == 0 { cx.ops[o.to_u64()].frame = cx.flevel }
+    if forced && is_rec_def && op0.state == 0 { cx.ops[o.to_u64()].frame = cx.insts[cx.ctxs[op0.ctx.to_u64()].inst.to_u64()].flevel }
     if !forced || no_inline { cx.ready(o)? }
     let op = cx.ops[o.to_u64()]
     if op.state == 1 && (!forced || no_inline) {
@@ -2651,7 +2651,10 @@ pub fn Cx.enter_instance(mut cx: Cx, m: u32, args: Vec<Arg>) -> u32 fails { Stop
     if params.len() != args.len() { return stop(150, "Instance ${cx.name(cx.ast.defs[mi.def.to_u64()].name)} takes ${params.len()} arguments")? }
     for i in 0..params.len() { s = cx.push_scope(s, params[i].name, if params[i].arity > 0 { S_OPSUB } else { S_SUB }, 0, args[i].node, args[i].ctx, 0, args[i].scope) }
     let inst = cx.new_inst(cx.ast.insts[d.to_u64()].with.clone(), mi.ctx, s, false)
-    if params.len() == 0 { cx.minsts[m.to_u64()].made = inst }
+    if params.len() == 0 {
+        cx.minsts[m.to_u64()].made = inst
+        cx.insts[inst.to_u64()].flevel = mi.flevel
+    }
     cx.ctx_of(inst, target, outer)?
 }
 
@@ -2683,7 +2686,7 @@ priv fn Cx.push_let_scope(mut cx: Cx, let_node: Node, ctx: u32, s: u32) -> u32 {
         let d = cx.ast.extra[(let_node.a + i).to_u64()]
         let (dname, dbody, dinst, dself) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].selfref)
         if dinst != NONE {
-            cx.minsts.push(ModInst { def: d, ctx, scope: inner, made: NONE })
+            cx.minsts.push(ModInst { def: d, ctx, scope: inner, made: NONE, flevel: cx.flevel })
             inner = cx.push_scope(inner, dname, S_INST, 0, cx.minsts.len().to_u32() - 1, 0, 0, 0)
         } else if cx.ast.defs[d.to_u64()].params.len() > 0 || dself {
             let op = cx.new_op(d, NONE, ctx, inner, cx.flevel)
@@ -2767,9 +2770,15 @@ priv fn Cx.subexpr_step_num(mut cx: Cx, e: u32, k: u64, ctx: u32, mut s: u32) ->
         }
         .Prime => { if idx == 0 { return y.a } }
         .Bang => {
-            let first = cx.ast.nodes[cx.ast.extra[y.a.to_u64()].to_u64()]
-            if first.k == .Call && idx < first.c.to_u64() { return cx.ast.extra[first.b.to_u64() + idx] }
-            if first.k == .Name && idx == 0 { return cur }
+            // The arguments of the instances come before those of the operator.
+            let left = idx
+            for i in 0..y.b {
+                let part = cx.ast.nodes[cx.ast.extra[(y.a + i).to_u64()].to_u64()]
+                if part.k != .Call { continue }
+                if left < part.c.to_u64() { return cx.ast.extra[part.b.to_u64() + left] }
+                left -= part.c.to_u64()
+            }
+            if idx == 0 { return cur }
         }
         _ => {}
     }

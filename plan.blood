@@ -980,9 +980,11 @@ pub fn Cx.check_assumes(mut cx: Cx) fails { Stop } {
                 let n = cx.lower(dbody, NONE)?
                 let old = cx.sp
                 let fp = cx.frame(cx.nslots, 0)
-                let val = cx.evalc(n, fp)?
+                if cx.ir[n.to_u64()].lvl == 0 {
+                    let val = try cx.evalc(n, fp)
+                    if val is .Ok(v) { cx.ctxs[cx.root_ctx.to_u64()].map.insert(dname, Bind { k: B_CONST, a: cx.konst(v), b: 0, c: 0 }) }
+                }
                 cx.sp = old
-                cx.ctxs[cx.root_ctx.to_u64()].map.insert(dname, Bind { k: B_CONST, a: cx.konst(val), b: 0, c: 0 })
             }
         }
     }

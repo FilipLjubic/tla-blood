@@ -189,6 +189,8 @@ pub struct InstCtx {
     pub scope: u32
     pub root: bool
     pub inline: bool
+    /// How deep in definitions it was made, whose frames its operators can reach.
+    pub flevel: u32
     /// Modules already set up in this instantiation.
     pub mods: Map<u32, u32>
 }
@@ -199,6 +201,7 @@ pub struct ModInst {
     pub ctx: u32
     pub scope: u32
     pub made: u32
+    pub flevel: u32
 }
 
 @derive(Copy)

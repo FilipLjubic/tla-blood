@@ -542,7 +542,14 @@ priv fn Parser.subscript(mut p: Parser) -> u32 fails { SyntaxErr } {
     let parts: Vec<u32> = [e]
     while p.eat("!") {
         let n = p.ident()?
-        parts.push(p.add(.Name, loc, n, 0, 0))
+        if p.is_sym("(") && p.applied_subscript() {
+            p.pos += 1
+            let outer = p.limit
+            p.limit = 0
+            let args = p.exprs_until(")")?
+            p.limit = outer
+            parts.push(p.call(loc, n, args))
+        } else { parts.push(p.add(.Name, loc, n, 0, 0)) }
     }
     let at = p.list(parts)
     p.add(.Bang, loc, at, parts.len().to_u32(), 0)
@@ -968,7 +975,7 @@ priv fn Parser.with_arg(mut p: Parser) -> u32 fails { SyntaxErr } {
         let ends = nx.kind == .Eof || nx.kind == .ModuleEnd || nx.kind == .ModuleStart || nx.kind == .Dashes ||
             (nx.kind == .Sym && (p.names.text(nx.name) == "," || p.names.text(nx.name) == "IN" || is_unit_kw(p.names.text(nx.name)))) ||
             (nx.kind == .Ident && nx.line > t.line && (p.ahead_is(2, "==") || p.ahead_is(2, "(") || p.ahead_is(2, "[")))
-        if is_op && (ends || (!is_unary_op_sym(s) && s != "-")) {
+        if is_op && (ends || (!is_unary_op_sym(s) && s != "-" && s != "/\\" && s != "\\/")) {
             let loc = p.loc()
             p.pos += 1
             return p.add(.Name, loc, t.name, 0, 0)
