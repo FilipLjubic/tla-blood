@@ -1046,11 +1046,12 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
                 break
             }
         } else if p.eat("ASSUME") || p.eat("ASSUMPTION") || p.eat("AXIOM") {
+            let axiom = p.names.text(t.name) == "AXIOM"
             let named = p.peek().kind == .Ident && p.ahead_is(1, "==")
             let name = p.peek().name
             if named { p.pos += 2 }
             let body = p.expr(0)?
-            m.units.push(.Assume { body })
+            if !axiom { m.units.push(.Assume { body }) }
             if named { m.units.push(.Def { id: p.named_formula(name, body) }) }
         } else if p.eat("RECURSIVE") { p.skip_recursive()? } else if p.eat("INSTANCE") {
             let id = p.instance()?

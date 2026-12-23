@@ -58,11 +58,11 @@ priv fn Cx.spread_first(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails
     out
 }
 
-/// One frame per combination of the binders of `x`.
+/// One frame per combination of the binders of `x`, the first one changing fastest.
 priv fn Cx.spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop } {
     let out: Vec<u64> = [fp]
-    for i in 0..x.b.to_u64() {
-        let t = x.a.to_u64() + 3 * i
+    for back in 1..x.b.to_u64() + 1 {
+        let t = x.a.to_u64() + 3 * (x.b.to_u64() - back)
         let s = cx.evals(cx.xs[t], fp)?
         let n = cx.v.card(s)?
         let more: Vec<u64> = []
@@ -359,7 +359,7 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
         if of.place != NONE {
             let q = cx.apart(p.node, p.fp)
             if q == 0 { return }
-            if q == 1 { continue }
+            if q == 1 && !cx.forks(p.node, mut []) { continue }
         }
         done.push(p)
     }
@@ -775,8 +775,11 @@ pub fn Cx.check_assumes(mut cx: Cx) fails { Stop } {
         cx.wrap(n)
         let old = cx.sp
         let fp = cx.frame(cx.nslots, 0)
-        let ok = cx.evalb(n, fp)?
+        let r = try cx.evalb(n, fp)
         cx.sp = old
-        if !ok { return stop(10, "Assumption line ${cx.ast.nodes[body.to_u64()].loc / 256} is false")? }
+        match move r {
+            .Ok(ok) => { if !ok { return stop(10, "Assumption ${cx.at(body)} is false.")? } }
+            .Err(e) => { return stop(if e.rc == 75 { 10 } else { e.rc }, if e.rc == 75 { "Evaluating assumption ${cx.at(body)} failed.\n${e.msg}" } else { e.msg.clone() })? }
+        }
     }
 }

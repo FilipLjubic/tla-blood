@@ -1781,7 +1781,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             let v = cx.evalf(x.a, f)?
             cx.sp = old
             cx.consts.push(v)
-            cx.ir[n.to_u64()] = Ir { op: .Const, lvl: 0, fl: x.fl, a: cx.consts.len().to_u32() - 1, b: 0, c: 0 }
+            cx.ir[n.to_u64()] = Ir { op: .Const, lvl: 0, fl: x.fl, a: cx.consts.len().to_u32() - 1, b: if x.c == 0 { x.a } else { 0 }, c: x.b }
             v
         }
         .Up => {

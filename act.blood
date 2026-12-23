@@ -157,10 +157,8 @@ priv fn Cx.all_from(mut cx: Cx, n: u32, fp: u64, item: u32) -> bool fails { Stop
         sets.push(s)
     }
     for k in item.to_u64()..total {
-        let rest = k
-        let i = x.b.to_u64()
-        while i > 0 {
-            i -= 1
+        let rest = if k == 0 { 0 } else { total - k }
+        for i in 0..x.b.to_u64() {
             let size = cx.v.card(sets[i])?
             let e = cx.v.nth(sets[i], rest % size)?
             rest = rest / size
@@ -223,7 +221,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         }
         .Any => {
             let plain = cx.bound()
-            let r = cx.act_any(x, fp, 0, k)?
+            let r = cx.act_any(x, fp, x.b.to_u64() - 1, k)?
             cx.tests.plain = plain
             r
         }
@@ -250,14 +248,23 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             cx.tests.plain = plain
             r
         }
+        .Up => {
+            let f = fp
+            for _ in 0..x.a { f = cx.st[f - 1] }
+            if x.c != 0 { return cx.act(x.c, f, k)? }
+            let v = cx.st[f + x.b.to_u64()]
+            if v & 7 == T_NONE && v != UNDEF { return cx.act((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, k)? }
+            cx.guard(n, fp, k)?
+        }
         .Loc => {
+            if x.b != 0 { return cx.act(x.b, fp, k)? }
             let v = cx.st[fp + x.a.to_u64()]
             if v & 7 == T_NONE && v != UNDEF { return cx.act((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, k)? }
             cx.guard(n, fp, k)?
         }
         .Call => {
             let op = cx.ops[x.a.to_u64()]
-            if op.memo && !(cx.init && x.lvl > 0) || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
+            if op.memo && !(cx.init && (x.lvl > 0 || x.fl & FL_PARAM != 0)) && (cx.sink == SINK_ANY || !cx.op_forks(x.a)) || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
             let old = cx.sp
             let plain = cx.tests.plain
             if x.c > 0 || op.scope != NONE { cx.tests.plain = false }
@@ -288,6 +295,31 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             }
             cx.guard(n, fp, k)?
         }
+        .SubEq => {
+            let l = cx.target(x.a, fp)
+            if l != NONE && cx.nxt[l.to_u64()] == UNDEF {
+                let s = cx.evals(x.b, fp)?
+                let all = cx.v.mk1(O_SUBSET, s)
+                let n = cx.v.card(all)?
+                for j in 0..n {
+                    let e = cx.v.nth(all, j)?
+                    if cx.assign(l.to_u64(), e, k)? { return true }
+                }
+                return false
+            }
+            cx.guard(n, fp, k)?
+        }
+        .Memo | .Const => {
+            let inner = if x.op == .Const { x.b } else if x.c == 0 { x.a } else { 0 }
+            if inner == 0 || cx.sink == SINK_ANY || !cx.forks(inner, mut []) { return cx.guard(n, fp, k)? }
+            let old = cx.sp
+            let plain = cx.bound()
+            let f = cx.frame(if x.op == .Const { x.c } else { x.b }, 0)
+            let r = cx.act(inner, f, k)?
+            cx.sp = old
+            cx.tests.plain = plain
+            r
+        }
         .App => cx.act_entry(n, fp, k)?
         .Unch => cx.act_unchanged(x.a, fp, k)?
         .SqAct => cx.act(x.a, fp, k)? || cx.act_unchanged(x.b, fp, k)?
@@ -301,6 +333,45 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         .Cdot => cx.act_cdot(x.a, x.b, fp, k)?
         _ => cx.guard(n, fp, k)?
     }
+}
+
+/// Whether there can be several ways to make the state formula `n` true. `seen` has the operators that are
+/// being looked at.
+pub fn Cx.forks(cx: Cx, n: u32, mut seen: Vec<u32>) -> bool {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Or | .Any => true
+        .Loc => x.b == 0 || cx.forks(x.b, mut seen)
+        .Up => x.c == 0 || cx.forks(x.c, mut seen)
+        .And => {
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() { if cx.forks(cx.xs[i], mut seen) { return true } }
+            false
+        }
+        .All | .Let => cx.forks(x.c, mut seen)
+        .Imp => cx.forks(x.b, mut seen)
+        .If => cx.forks(x.b, mut seen) || cx.forks(x.c, mut seen)
+        .Case => {
+            for i in 0..x.b.to_u64() { if cx.forks(cx.xs[x.a.to_u64() + 2 * i + 1], mut seen) { return true } }
+            x.c != NONE && cx.forks(x.c, mut seen)
+        }
+        .Memo => x.c == 0 && cx.forks(x.a, mut seen)
+        .Const => x.b != 0 && cx.forks(x.b, mut seen)
+        .Call => {
+            for o in seen { if o == x.a { return false } }
+            seen.push(x.a)
+            let op = cx.ops[x.a.to_u64()]
+            if op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn { return false }
+            cx.forks(op.body, mut seen)
+        }
+        _ => false
+    }
+}
+
+priv fn Cx.op_forks(mut cx: Cx, o: u32) -> bool {
+    if cx.forking.get_cloned(o) is .Some(b) { return b }
+    let b = cx.forks(cx.ops[o.to_u64()].body, mut [o])
+    cx.forking.insert(o, b)
+    b
 }
 
 /// Action composition `lhs \cdot rhs`: finds complete intermediate states `u` satisfying `lhs(s, u)`,
@@ -556,6 +627,7 @@ priv fn Cx.moved_on(mut cx: Cx) {
     cx.epoch = cx.epochs
 }
 
+/// \E over binder `i` and those before it; as in TLC the first one changes fastest.
 priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { Stop } {
     let t = x.a.to_u64() + 3 * i
     if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
@@ -563,7 +635,7 @@ priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { S
     if cx.is_bits(s0) && lazy_kind(s0) < 2 {
         for e in cx.present(x, i, s0, fp)? {
             cx.bind(t, e, fp)?
-            let r = if i + 1 == x.b.to_u64() { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i + 1, k)? }
+            let r = if i == 0 { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i - 1, k)? }
             if r { return true }
         }
         return false
@@ -573,19 +645,19 @@ priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { S
     for j in 0..n {
         let e = cx.v.nth(s, j)?
         cx.bind(t, e, fp)?
-        let r = if i + 1 == x.b.to_u64() { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i + 1, k)? }
+        let r = if i == 0 { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i - 1, k)? }
         if r { return true }
     }
     false
 }
 
-/// \A as a conjunction over its elements, starting with combination number `item`.
+/// \A as a conjunction over its elements, starting with combination number `item`. They are taken as TLC
+/// takes them, the first one and then from the last to the second.
 priv fn Cx.act_all(mut cx: Cx, n: u32, fp: u64, item: u32, k: u32) -> bool fails { Stop } {
     let x = cx.ir[n.to_u64()]
     let nb = x.b.to_u64()
     let old: Vec<u64> = []
     let rest = item.to_u64()
-    let i = nb
     let sets: Vec<u64> = []
     let total: u64 = 1
     for b in 0..nb {
@@ -595,8 +667,8 @@ priv fn Cx.act_all(mut cx: Cx, n: u32, fp: u64, item: u32, k: u32) -> bool fails
         sets.push(s)
     }
     if rest >= total { return cx.run_cont(k)? }
-    while i > 0 {
-        i -= 1
+    if rest > 0 { rest = total - rest }
+    for i in 0..nb {
         let t = x.a.to_u64() + 3 * i
         let size = cx.v.card(sets[i])?
         let e = cx.v.nth(sets[i], rest % size)?
@@ -610,9 +682,7 @@ priv fn Cx.act_all(mut cx: Cx, n: u32, fp: u64, item: u32, k: u32) -> bool fails
     let r = cx.act(x.c, fp, len.to_u32())?
     cx.conts.truncate(len)
     let p: u64 = 0
-    i = nb
-    while i > 0 {
-        i -= 1
+    for i in 0..nb {
         let t = x.a.to_u64() + 3 * i
         let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
         for j in 0..width {

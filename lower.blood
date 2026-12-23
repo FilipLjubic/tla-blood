@@ -294,7 +294,8 @@ priv fn Cx.done(mut cx: Cx, op: I, a: u32, b: u32, c: u32, base: u64, lvl0: u8, 
     at
 }
 
-/// Turns a closed constant node into one that is evaluated once.
+/// Turns a closed constant node into one that is evaluated once. In an action it still counts as the
+/// formula `a` (`b` when it has a value), except as a whole definition, where `c` is 1.
 pub fn Cx.wrap(mut cx: Cx, n: u32) {
     let x = cx.ir[n.to_u64()]
     if x.fl & FL_FOLD == 0 || x.op == .Const || x.op == .Memo || x.op == .Lam { return }
@@ -1277,7 +1278,8 @@ priv fn Cx.local(mut cx: Cx, e: u32) -> u32 {
     let sc = cx.scopes[e.to_u64()]
     let up = cx.flevel - sc.frame
     let fl = if (sc.kind == S_VAL || sc.kind == S_FN) && sc.b == PARAM { FL_PARAM } else { 0 }
-    if up == 0 { cx.node(.Loc, sc.a, 0, 0, sc.lvl & 3, fl, sc.depth) } else { cx.node(.Up, up, sc.a, 0, sc.lvl & 3, fl, sc.depth) }
+    let body = if sc.kind == S_LET { cx.let_node.get_cloned(e) ?? 0 } else { 0 }
+    if up == 0 { cx.node(.Loc, sc.a, body, 0, sc.lvl & 3, fl, sc.depth) } else { cx.node(.Up, up, sc.a, body, sc.lvl & 3, fl, sc.depth) }
 }
 
 /// `f[e]`: a call when f is a recursive function definition.
@@ -1421,6 +1423,7 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
         } else {
             let slot = cx.new_slot()
             inner = cx.push_scope(inner, name, S_LET, let_level(k), slot, body, cx.cur, inner)
+            cx.let_node.insert(inner, e)
             pairs.push(slot)
             pairs.push(e)
             kids.push(e)
@@ -1788,6 +1791,7 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
         b = cx.ir[body.to_u64()]
     }
     if b.fl & FL_FOLD != 0 { cx.wrap(body) }
+    if op.nparams == 0 && op.scope == NONE && cx.ir[body.to_u64()].op == .Memo && cx.insts[cx.ctxs[op.ctx.to_u64()].inst.to_u64()].root { cx.ir[body.to_u64()].c = 1 }
     cx.ops[o.to_u64()].body = body
     cx.ops[o.to_u64()].nslots = cx.nslots
     cx.ops[o.to_u64()].lvl = b.lvl
