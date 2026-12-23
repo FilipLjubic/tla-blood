@@ -10,9 +10,13 @@ pub struct Sym {
     pub to: Vec<Vec<u32>>
     /// The variables in the order in which TLC compares states.
     pub order: Vec<u32>
+    /// True when the group is a large direct product of symmetric groups over scalar slots.
+    pub block_mode: bool
+    pub nblocks: u64
+    pub block_of: Map<u64, u64>
 }
 
-pub fn Sym.new() -> Sym { Sym { count: 0, perms: [], to: [], order: [] } }
+pub fn Sym.new() -> Sym { Sym { count: 0, perms: [], to: [], order: [], block_mode: false, nblocks: 0, block_of: Map.new() } }
 
 /// How many names standard module `s` brings along.
 priv fn exported(s: str) -> u64 {
@@ -107,6 +111,99 @@ pub fn Cx.group(mut cx: Cx, s: u64) -> Vec<Map<u64, u64>> fails { Stop } {
 priv fn has(xs: Vec<u64>, x: u64) -> bool {
     for y in xs { if x == y { return true } }
     false
+}
+
+/// Detects a large direct product of symmetric groups S_{B_0} x ... x S_{B_{r-1}} over scalar slots.
+pub fn Cx.try_blocks(mut cx: Cx, mut s: Sym) -> bool fails { Stop } {
+    let set = cx.plan.symmetry
+    let ng = cx.v.set_len(set)
+    if ng <= 24 || cx.nested_values { return false }
+    for v in 0..cx.vars.len() {
+        let sh = cx.shapes[cx.var_shape[v].to_u64()]
+        if !sh.leaf || sh.set { return false }
+        for d in cx.dicts[cx.fam[sh.slot.to_u64()].to_u64()].vals {
+            if d & 7 == T_OBJ { return false }
+        }
+    }
+    let mvs: Vec<u64> = []
+    let idx: Map<u64, u64> = Map.new()
+    for i in 0..ng {
+        let f = cx.v.set_at(set, i)
+        if !is_fcn_kind(cx.v.kind(f)) { return false }
+        let o = cx.v.obj(f)
+        for j in 0..o.n.to_u64() {
+            let k = cx.v.key_at(o, j)
+            if k & 7 != T_MV { return false }
+            if !idx.contains(k) {
+                idx.insert(k, mvs.len())
+                mvs.push(k)
+            }
+        }
+    }
+    let nm = mvs.len()
+    if nm == 0 { return false }
+    let par: Vec<u64> = Vec.from_fn(nm, { i => i })
+    let imgs: Vec<Vec<u64>> = []
+    for i in 0..ng {
+        let f = cx.v.set_at(set, i)
+        let o = cx.v.obj(f)
+        let p: Vec<u64> = Vec.from_fn(nm, { k => k })
+        for j in 0..o.n.to_u64() {
+            let k = cx.v.key_at(o, j)
+            let val = cx.v.val_at(o, j)
+            if val & 7 != T_MV { return false }
+            let .Some(ki) = idx.get_cloned(k) else { return false }
+            let .Some(vi) = idx.get_cloned(val) else { return false }
+            p[ki] = vi
+            let ra = ki
+            while par[ra] != ra { ra = par[ra] }
+            let rb = vi
+            while par[rb] != rb { rb = par[rb] }
+            if ra != rb { par[ra] = rb }
+        }
+        imgs.push(move p)
+    }
+    let root_to_blk: Map<u64, u64> = Map.new()
+    let blocks: Vec<Vec<u64>> = []
+    let blk_of: Vec<u64> = []
+    for i in 0..nm {
+        let r = i
+        while par[r] != r { r = par[r] }
+        let b: u64 = match root_to_blk.get_cloned(r) {
+            .Some(x) => x
+            .None => {
+                let id = blocks.len()
+                root_to_blk.insert(r, id)
+                blocks.push([])
+                id
+            }
+        }
+        blocks[b].push(i)
+        blk_of.push(b)
+    }
+    // Every block of size >= 2 must have transpositions (b0, bj) fixing all other elements.
+    for b in 0..blocks.len() {
+        if blocks[b].len() < 2 { continue }
+        let b0 = blocks[b][0]
+        for ti in 1..blocks[b].len() {
+            let bj = blocks[b][ti]
+            let found = false
+            for p in imgs {
+                if p[b0] != bj || p[bj] != b0 { continue }
+                let ok = true
+                for k in 0..nm {
+                    if k != b0 && k != bj && p[k] != k { ok = false; break }
+                }
+                if ok { found = true; break }
+            }
+            if !found { return false }
+        }
+    }
+    s.block_mode = true
+    s.nblocks = blocks.len()
+    s.block_of = Map.new()
+    for i in 0..nm { s.block_of.insert(mvs[i], blk_of[i]) }
+    true
 }
 
 /// Applies a permutation of model values to a value.

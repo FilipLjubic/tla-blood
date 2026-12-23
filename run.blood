@@ -1695,7 +1695,46 @@ priv fn Cx.key_here(mut cx: Cx, mut r: Run) -> (u64, u64) fails { Stop } {
         if r.sym.perms.len() > 0 { l = LEAF | r.view_vals.id(cx.least_view(r, r.view_vals.vals[(l & ~LEAF).to_u64()])?) }
         return (mix(a, l.to_u64()), mix(b, l.to_u64()) * 0x9E37_79B9_7F4A_7C15)
     }
+    if r.sym.block_mode { return cx.block_key(mut r)? }
     cx.orbit_key(mut r)?
+}
+
+@overflow(wrap)
+priv fn Cx.block_key(mut cx: Cx, mut r: Run) -> (u64, u64) fails { Stop } {
+    let a: u64 = 0x51_7c_c1_b7_27_22_0a_95
+    let b: u64 = 0x6a_09_e6_67_f3_bc_c9_08
+    let counts: Vec<u64> = Vec.filled(r.sym.nblocks, 0)
+    let seen: Vec<(u64, u64)> = []
+    for v in r.sym.order {
+        let x = cx.var_value(v.to_u64(), false)?
+        if x & 7 == T_OBJ {
+            cx.nested_values = true
+            cx.misfit = NONE
+            return stop(RESHAPE, "values")?
+        }
+        let tag = x
+        if x & 7 == T_MV {
+            if r.sym.block_of.get_cloned(x) is .Some(blk) {
+                let found = false
+                for (m, rel) in seen {
+                    if m == x {
+                        tag = rel
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    let rank = counts[blk]
+                    counts[blk] = rank + 1
+                    tag = 0xffff_0000_0000_0000 | (blk << 32) | rank
+                    seen.push((x, tag))
+                }
+            }
+        }
+        a = mix(a, tag)
+        b = mix(b, tag) * 0x9E37_79B9_7F4A_7C15
+    }
+    (a, b)
 }
 
 /// The view of the smallest permuted form of the state in `cs`, given the view of the state itself.
@@ -2013,11 +2052,15 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
         r.view_root = cx.trees.root()
         r.view_vals = Dict { vals: [], table: Vec.filled(16, 0) }
     } else if r.keyed {
-        cx.make_sym(mut r.sym)?
-        r.k.orbit = Vec.filled(2 * r.sym.count, 0)
-        r.k.tbase = Vec.filled(cx.ns, 0)
-        r.k.tcap = Vec.filled(cx.ns, 0)
-        r.symmetric = true
+        if cx.try_blocks(mut r.sym)? {
+            r.sym.order = cx.hash_order()
+        } else {
+            cx.make_sym(mut r.sym)?
+            r.k.orbit = Vec.filled(2 * r.sym.count, 0)
+            r.k.tbase = Vec.filled(cx.ns, 0)
+            r.k.tcap = Vec.filled(cx.ns, 0)
+            r.symmetric = true
+        }
     }
     r.has_possible = cx.plan.possible.len() > 0
     if r.has_possible {
