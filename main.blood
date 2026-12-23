@@ -21,7 +21,7 @@ priv struct Args {
 priv fn read_args() -> Args needs { std.sys.Env } {
     let a = Args { cfg: "", spec: "", memo: true, json: false, deadlock: true, stats: false }
     let args = std.os.args()
-    let i: u64 = 1
+    let i: u64 = 0
     while i < args.len() {
         let x = args[i].clone()
         if x == "-config" && i + 1 < args.len() {
@@ -90,7 +90,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     if rep.name.len() > 0 { out.push(",\"name\":${json_str(rep.name)}") }
     if rep.msg.len() > 0 { out.push(",\"message\":${json_str(rep.msg)}") }
     out.push(",\"generated\":${cx.generated},\"distinct\":${cx.distinct},\"queue\":${cx.queue},\"depth\":${rep.depth},\"init_generated\":${rep.init_generated},\"init_distinct\":${rep.init_distinct}}\n")
-    if a.stats { out.push("slots ${cx.ns} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}\n") }
+    if a.stats { out.push("slots ${cx.ns} visits ${cx.trees.visits} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}\n") }
     std.sys.Stdio.write_out(out)?
     std.os.exit(rep.rc.to_u8())
 }

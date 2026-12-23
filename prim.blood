@@ -290,6 +290,16 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             if n == "queue" { return vint(cx.queue.to_i64()) }
             if n == "diameter" { return vint(cx.level.to_i64()) }
             if n == "duration" { return vint(0) }
+            if n == "config" {
+                let pairs: Vec<(u32, u64)> = [
+                    (cx.v.names.id("mode"), vstr(cx.v.names.id("bfs"))), (cx.v.names.id("worker"), vint(1)), (cx.v.names.id("depth"), vint(-1)),
+                    (cx.v.names.id("deadlock"), vbool(!cx.cfg.deadlock)), (cx.v.names.id("seed"), vint(0))
+                ]
+                let base = cx.v.tmp.len()
+                for p in pairs { cx.v.tmp.push(vstr(p.0)) }
+                for p in pairs { cx.v.tmp.push(p.1) }
+                return cx.v.mk_fcn_unsorted(base)?
+            }
             err("TLCGet(\"$n\") is not supported")?
         }
         .TLCSet => {

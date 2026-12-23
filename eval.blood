@@ -651,8 +651,6 @@ priv fn Cx.with_entry(mut cx: Cx, f: u64, i: u64, y: u64) -> u64 fails { Stop } 
         return cx.v.except(f, i, z)?
     }
     let key = cx.v.canon(i)?
-    let d = cx.domain(f)?
-    if !cx.v.member(key, d)? { return f }
     cx.patches.push(Patch { base: f, key, val: y })
     lazy(2, cx.patches.len().to_u32() - 1)
 }
@@ -684,8 +682,14 @@ priv fn Cx.update(mut cx: Cx, f: u64, at: u64, k: u64, len: u64, fp: u64) -> u64
 }
 
 priv fn Cx.has_key(mut cx: Cx, d: u64, i: u64) -> bool fails { Stop } {
-    if cx.v.set_len(d) == 0 { return false }
-    if (i & 7) != (cx.v.set_at(d, 0) & 7) { return false }
+    let n = cx.v.set_len(d)
+    if n == 0 { return false }
+    if cx.v.kind(d) == O_RANGE { return i & 7 == T_INT && cx.v.member(i, d)? }
+    if n <= 32 {
+        for j in 0..n { if cx.v.set_at(d, j) == i { return true } }
+        return false
+    }
+    if (i & 7) != (cx.v.set_at(d, 0) & 7) || (i & 7) != (cx.v.set_at(d, n - 1) & 7) { return false }
     cx.v.member(i, d)?
 }
 

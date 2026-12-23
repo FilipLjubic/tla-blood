@@ -229,6 +229,13 @@ pub fn Cx.load(mut cx: Cx, spec: str) -> u32 needs { std.sys.Fs } fails { Stop }
                 let _ = cx.add_module(t, path, false)?
                 continue
             }
+            // Several modules may share one file.
+            let from = std.text.find(text.to_str() ?? "", "MODULE $name ") ?? 0
+            if from > 0 {
+                while from > 0 && text.byte(from - 1) != 10 { from -= 1 }
+                let _ = cx.add_module(text.view_of()[from..], spec, false)?
+                continue
+            }
             let src = bundled(name)
             if src.len() == 0 { return stop(150, "Cannot find module $name")? }
             let _ = cx.add_module(src, name, true)?

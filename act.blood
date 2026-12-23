@@ -131,7 +131,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         }
         .Call => {
             let op = cx.ops[x.a.to_u64()]
-            if op.memo { return cx.guard(n, fp, k)? }
+            if op.memo || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
             let old = cx.sp
             let f = cx.enter(x, op, fp)?
             let r = cx.act(op.body, f, k)?
@@ -139,21 +139,21 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             r
         }
         .Eq => {
-            let l = cx.ir[x.a.to_u64()]
-            if (l.op == .VarP || cx.init && l.op == .Var) && cx.nxt[l.a.to_u64()] == UNDEF {
+            let l = cx.target(x.a, fp)
+            if l != NONE && cx.nxt[l.to_u64()] == UNDEF {
                 let y = cx.eval(x.b, fp)?
-                return cx.assign(l.a.to_u64(), y, k)?
+                return cx.assign(l.to_u64(), y, k)?
             }
             cx.guard(n, fp, k)?
         }
         .In => {
-            let l = cx.ir[x.a.to_u64()]
-            if (l.op == .VarP || cx.init && l.op == .Var) && cx.nxt[l.a.to_u64()] == UNDEF {
+            let l = cx.target(x.a, fp)
+            if l != NONE && cx.nxt[l.to_u64()] == UNDEF {
                 let s = cx.evals(x.b, fp)?
                 let n = cx.v.card(s)?
                 for j in 0..n {
                     let e = cx.v.nth(s, j)?
-                    if cx.assign(l.a.to_u64(), e, k)? { return true }
+                    if cx.assign(l.to_u64(), e, k)? { return true }
                 }
                 return false
             }
@@ -170,6 +170,17 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         }
         _ => cx.guard(n, fp, k)?
     }
+}
+
+/// The variable that `n` stands for on the left of an assignment, or NONE.
+priv fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
+    let l = cx.ir[n.to_u64()]
+    if l.op == .VarP || cx.init && l.op == .Var { return l.a }
+    if l.op == .Loc {
+        let v = cx.st[fp + l.a.to_u64()]
+        if v & 7 == T_NONE && v != UNDEF { return cx.target((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff) }
+    }
+    NONE
 }
 
 priv fn Cx.guard(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {

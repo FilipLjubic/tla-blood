@@ -278,6 +278,8 @@ pub fn Parser.expr(mut p: Parser, min: u8) -> u32 fails { SyntaxErr } {
         let t = p.peek()
         let pr = p.infix_prec(t)
         if pr.lo == 0 || pr.lo < min { break }
+        // `<1>2.` starts a proof step.
+        if p.is_sym("<") && p.ahead(1).kind == .Num && p.ahead_is(2, ">") { break }
         // A definition starts here: `a + b == ..` never follows an expression on the same level.
         let loc = p.loc()
         p.pos += 1
