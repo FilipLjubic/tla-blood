@@ -2031,6 +2031,15 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         .SqAct | .AnAct => {
             let want = x.op == .SqAct
             let a = cx.alts()
+            if want && cx.risky(x.a) {
+                let r = cx.evalb(x.a, fp)?
+                if !r {
+                    cx.next_alt(mut a)
+                    r = cx.unchanged(x.b, fp)?
+                }
+                cx.settle_alts(mut a, r)
+                return vbool(r)
+            }
             // Mostly known from what the step writes, unlike the action.
             let r = cx.unchanged(x.b, fp) catch { e => { if cx.evalb(x.a, fp)? != want { fail e }; return vbool(want) } }
             if !r {

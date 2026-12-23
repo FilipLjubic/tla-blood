@@ -44,6 +44,7 @@ struct LAtom {
     var_slots: Vec<u32>
     all_vars: bool
     is_next: bool
+    risky: bool
     root: u64
     memo: bool
     visits: u64
@@ -1415,6 +1416,7 @@ fn Cx.make_atom(mut cx: Cx, mut p: TPool, kind: u8, act_kind: u8, node: u32, var
         var_slots,
         all_vars,
         is_next,
+        risky: act_kind == L_ACT_SQ && body_node != NONE && cx.risky(body_node),
         root: cx.trees.root(),
         memo: true,
         visits: 0,
@@ -1999,7 +2001,7 @@ fn Cx.live_edge_atom(mut cx: Cx, r: Run, mut rt: LiveRt, id: u32, s: u64, t: u64
     let ak = rt.pool.atoms[idx].act_kind
     if stutter {
         if ak == L_ACT_AN { return false }
-        if ak == L_ACT_SQ || kind == L_ATOM_UNCH { return true }
+        if kind == L_ATOM_UNCH || (ak == L_ACT_SQ && !rt.pool.atoms[idx].risky) { return true }
         cx.live_load_pair(r, mut rt, s, s, true)
         cx.fresh_eval()
         return cx.live_evalb_raw(rt.pool.atoms[idx].act, true)?
@@ -2050,7 +2052,7 @@ fn Cx.live_edge_atom(mut cx: Cx, r: Run, mut rt: LiveRt, id: u32, s: u64, t: u64
             return cx.live_evalb_raw(b, true)?
         }
         if ak == L_ACT_SQ {
-            if !chg { return true }
+            if !chg && !rt.pool.atoms[idx].risky { return true }
             cx.live_load_pair(r, mut rt, s, t, false)
             let b = rt.pool.atoms[idx].body
             let root = rt.pool.atoms[idx].root
