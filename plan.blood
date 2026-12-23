@@ -938,6 +938,7 @@ pub fn Cx.check_assumes(mut cx: Cx) fails { Stop } {
         cx.depth = 0
         cx.in_prime = false
         let n = cx.lower(body, NONE)?
+        if cx.ir[n.to_u64()].lvl > 0 { return stop(150, "Level error: assumptions must be level 0 (Constant), ${cx.at(body)}")? }
         cx.wrap(n)
         let old = cx.sp
         let fp = cx.frame(cx.nslots, 0)
