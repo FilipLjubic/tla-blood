@@ -106,6 +106,8 @@ pub struct Def {
     /// True for `f[x \in S] == e`; `selfref` when `e` mentions `f`.
     pub fcn: bool
     pub selfref: bool
+    /// Declared RECURSIVE before.
+    pub recursive: bool
     pub loc: u32
 }
 
@@ -136,8 +138,6 @@ pub struct Ast {
     pub defs: Vec<Def>
     pub insts: Vec<Inst>
     pub modules: Vec<Module>
-    /// Names declared RECURSIVE.
-    pub recursive: Vec<u32>
 }
 
 @derive(Copy)
@@ -188,7 +188,7 @@ priv const OPS: [OpRow; 88] = [
     OpRow { name: "^^", lo: 14, hi: 14 }, OpRow { name: "\\ast", lo: 13, hi: 13 }
 ]
 
-pub fn Ast.new() -> Ast { Ast { nodes: [], spans: [], extra: [], defs: [], insts: [], modules: [], recursive: [] } }
+pub fn Ast.new() -> Ast { Ast { nodes: [], spans: [], extra: [], defs: [], insts: [], modules: [] } }
 
 /// Gives every infix operator the fixed id the parser looks its precedence up with.
 pub fn intern_ops(mut names: Names) {
@@ -205,6 +205,8 @@ pub struct Parser {
     toks: Vec<Tok>
     pos: u64
     limit: u32
+    /// Names declared RECURSIVE in the module or LET at hand.
+    recursive: Vec<u32>
 }
 
 priv const END_TOK: Tok = Tok { kind: .Eof, name: 0, at: 0, line: 0, col: 0, end: 0 }
@@ -635,6 +637,7 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxErr } {
     }
     if s == "LET" {
         let ids: Vec<u32> = []
+        let outside = std.mem.replace(mut p.recursive, [])
         while !p.is_sym("IN") {
             if p.eat("RECURSIVE") {
                 p.skip_recursive()?
@@ -642,6 +645,7 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxErr } {
             }
             ids.push(p.definition(false)?)
         }
+        p.recursive = move outside
         p.pos += 1
         let body = p.expr(0)?
         let at = p.list(ids)
@@ -852,7 +856,7 @@ priv fn Parser.brackets(mut p: Parser, loc: u32) -> u32 fails { SyntaxErr } {
 priv fn Parser.skip_recursive(mut p: Parser) fails { SyntaxErr } {
     loop {
         let d = p.declared()?
-        p.ast.recursive.push(d.name)
+        p.recursive.push(d.name)
         if p.eat(",") { continue }
         break
     }
@@ -967,13 +971,13 @@ priv fn Parser.definition(mut p: Parser, local: bool) -> u32 fails { SyntaxErr }
         body = p.add(.Fcn, loc, at, binds.len().to_u32(), body)
     }
     let at = p.ast.defs.len().to_u32()
-    p.ast.defs.push(Def { name, params: move params, body, inst, local, fcn, selfref, loc })
+    p.ast.defs.push(Def { name, params: move params, body, inst, local, fcn, selfref, recursive: p.recursive.contains(name), loc })
     at
 }
 
 /// `ASSUME N == e` and `THEOREM N == e` also define N.
 priv fn Parser.named_formula(mut p: Parser, name: u32, body: u32) -> u32 {
-    p.ast.defs.push(Def { name, params: [], body, inst: NONE, local: false, fcn: false, selfref: false, loc: p.ast.nodes[body.to_u64()].loc })
+    p.ast.defs.push(Def { name, params: [], body, inst: NONE, local: false, fcn: false, selfref: false, recursive: false, loc: p.ast.nodes[body.to_u64()].loc })
     p.ast.defs.len().to_u32() - 1
 }
 
@@ -1122,7 +1126,7 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
 /// Parses one file into `ast` and returns the id of its outer module.
 pub fn parse_module(mut ast: Ast, mut names: Names, src: [u8]) -> u32 fails { SyntaxErr } {
     let toks = lex(src, mut names)?
-    let p = Parser { ast: std.mem.replace(mut ast, Ast.new()), names: std.mem.replace(mut names, Names.new()), toks: move toks, pos: 0, limit: 0 }
+    let p = Parser { ast: std.mem.replace(mut ast, Ast.new()), names: std.mem.replace(mut names, Names.new()), toks: move toks, pos: 0, limit: 0, recursive: [] }
     let r = try p.module()
     let Parser { ast: a, names: n, .. } = move p
     ast = move a

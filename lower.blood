@@ -485,7 +485,7 @@ priv fn Cx.config_bind(mut cx: Cx, name: u32, module: str) -> Option<Bind> {
         let params: Vec<Param> = []
         for k in 0..arity { params.push(Param { name: cx.v.names.id("_arg$k"), arity: 0 }) }
         let def_id = cx.ast.defs.len().to_u32()
-        cx.ast.defs.push(Def { name, params: move params, body: 0, inst: NONE, local: false, fcn: false, selfref: false, loc: 0 })
+        cx.ast.defs.push(Def { name, params: move params, body: 0, inst: NONE, local: false, fcn: false, selfref: false, recursive: false, loc: 0 })
         let o = cx.ops.len().to_u32()
         cx.ops.push(OpDef {
             def: def_id, ctx: cx.root_ctx, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: arity, nslots: arity, body, low: NONE,
@@ -1005,7 +1005,7 @@ priv fn Cx.symbol_op(mut cx: Cx, name: u32) -> Option<u32> {
     let call_node = cx.ast.nodes.len().to_u32()
     cx.ast.nodes.push(Node { k: .Call, loc: 0, a: name, b: extra_at, c: arity })
     let def_id = cx.ast.defs.len().to_u32()
-    cx.ast.defs.push(Def { name, params: move params, body: call_node, inst: NONE, local: false, fcn: false, selfref: false, loc: 0 })
+    cx.ast.defs.push(Def { name, params: move params, body: call_node, inst: NONE, local: false, fcn: false, selfref: false, recursive: false, loc: 0 })
     let o = cx.ops.len().to_u32()
     cx.ops.push(OpDef {
         def: def_id, ctx: cx.root_ctx, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: arity, nslots: arity, body: 0, low: NONE,
@@ -1850,8 +1850,7 @@ priv fn Cx.declared_cycle(cx: Cx, o: u32) -> bool {
         k -= 1
         let d = cx.ops[cx.ready_stack[k].to_u64()].def
         if d != NONE {
-            if cx.ast.defs[d.to_u64()].fcn { return true }
-            for x in cx.ast.recursive { if x == cx.ast.defs[d.to_u64()].name { return true } }
+            if cx.ast.defs[d.to_u64()].fcn || cx.ast.defs[d.to_u64()].recursive { return true }
         }
         if cx.ready_stack[k] == o { return d == NONE }
     }

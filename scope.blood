@@ -1,0 +1,146 @@
+/// Whether the operators of the standard modules that a specification uses are in sight where it uses them.
+namespace ttlab
+
+/// Bits of the standard modules whose operators `EXTENDS name` brings.
+priv fn brings(name: str) -> u32 {
+    match name {
+        "Naturals" => 1
+        "Integers" => 3
+        "Reals" => 7
+        "Sequences" => 8
+        "FiniteSets" => 16
+        "TLC" => 32
+        "Bags" => 64
+        "TLCExt" => 128
+        "Randomization" => 256
+        _ => 0
+    }
+}
+
+/// The bit of the standard module that defines `name`, or 0.
+priv fn home(name: str) -> u32 {
+    match name {
+        "Nat" | "+" | "-" | "*" | "^" | "<" | ">" | "<=" | ">=" | ".." | "%" | "\\div" => 1
+        "Int" | "-." => 2
+        "Real" | "/" | "Infinity" => 4
+        "Seq" | "Len" | "Append" | "Head" | "Tail" | "SubSeq" | "SelectSeq" | "\\o" => 8
+        "IsFiniteSet" | "Cardinality" => 16
+        "Print" | "PrintT" | "Assert" | "JavaTime" | "TLCGet" | "TLCSet" | "Permutations" | "SortSeq" | "RandomElement" | "Any" | "ToString" | "TLCEval" | ":>" | "@@" => 32
+        "EmptyBag" | "IsABag" | "BagToSet" | "SetToBag" | "BagIn" | "(+)" | "(-)" | "BagUnion" | "\\sqsubseteq" | "SubBag" | "BagOfAll" | "BagCardinality" | "CopiesIn" => 64
+        "AssertError" | "TLCGetOrDefault" | "TLCModelValue" | "TLCFP" | "TLCCache" | "TLCNoOp" | "TLCDefer" => 128
+        "RandomSubset" | "RandomSetOfSubsets" => 256
+        _ => 0
+    }
+}
+
+/// Bits of what module `name` brings.
+priv fn Cx.brought(cx: Cx, name: u32, depth: u32) -> u32 {
+    if is_std_module(cx.v.names.text(name)) { return brings(cx.v.names.text(name)) }
+    if cx.mods.get_cloned(name) is .Some(m) { cx.in_sight(m, false, depth + 1) } else {
+        // A module inside another one, which may see more than is known here.
+        std.u32.MAX
+    }
+}
+
+/// Bits of the standard modules that module `m` sees, or that it brings when it is not its `own` view.
+priv fn Cx.in_sight(cx: Cx, m: u32, own: bool, depth: u32) -> u32 {
+    if depth > 64 { return std.u32.MAX }
+    let all: u32 = 0
+    for e in cx.ast.modules[m.to_u64()].extends { all = all | cx.brought(e, depth) }
+    for u in cx.ast.modules[m.to_u64()].units {
+        if u is .Inst { id, local } { if own || !local { all = all | cx.brought(cx.ast.insts[id.to_u64()].module, depth) } }
+    }
+    all
+}
+
+/// Refuses operators that no module in sight defines.
+pub fn Cx.check_scope(cx: Cx) fails { Stop } {
+    let declared: Map<u32, bool> = Map.new()
+    for d in cx.ast.defs {
+        declared.insert(d.name, true)
+        for p in d.params { declared.insert(p.name, true) }
+    }
+    for m in cx.ast.modules {
+        for c in m.constants { declared.insert(c.name, true) }
+        for x in m.variables { declared.insert(x, true) }
+    }
+    for x in cx.ast.nodes {
+        if x.k == .Bind || x.k == .BindTup || x.k == .Lambda { for i in 0..x.b { declared.insert(cx.ast.extra[(x.a + i).to_u64()], true) } }
+    }
+    for m in cx.mods.values() {
+        if cx.own_modules.contains(m) { continue }
+        let sees = cx.in_sight(m, true, 0)
+        for u in cx.ast.modules[m.to_u64()].units {
+            match u {
+                .Def(d) => { if cx.ast.defs[d.to_u64()].inst == NONE { cx.scoped(cx.ast.defs[d.to_u64()].body, sees, declared)? } }
+                .Assume(body) => cx.scoped(body, sees, declared)?
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Cx.scoped_name(cx: Cx, name: u32, sees: u32, declared: Map<u32, bool>) fails { Stop } {
+    let need = home(cx.v.names.text(name))
+    if need & ~sees != 0 && !declared.contains(name) { return stop(150, "Operator ${cx.name(name)} is not defined (missing EXTENDS).")? }
+}
+
+priv fn Cx.scoped_list(cx: Cx, from: u32, n: u32, sees: u32, declared: Map<u32, bool>) fails { Stop } {
+    for i in 0..n { cx.scoped(cx.ast.extra[(from + i).to_u64()], sees, declared)? }
+}
+
+priv fn Cx.scoped(cx: Cx, n: u32, sees: u32, declared: Map<u32, bool>) fails { Stop } {
+    if n == NONE { return }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Name => cx.scoped_name(x.a, sees, declared)?
+        .Call => {
+            cx.scoped_name(x.a, sees, declared)?
+            cx.scoped_list(x.b, x.c, sees, declared)?
+        }
+        .Bang => {
+            for i in 0..x.b {
+                let y = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                if y.k == .Call { cx.scoped_list(y.b, y.c, sees, declared)? }
+            }
+        }
+        .And | .Or | .Set | .Tuple => cx.scoped_list(x.a, x.b, sees, declared)?
+        .Prime | .Field => cx.scoped(x.a, sees, declared)?
+        .Label => cx.scoped(x.b, sees, declared)?
+        .Index | .SqAct | .AnAct | .Wf | .Sf | .FcnSet => {
+            cx.scoped(x.a, sees, declared)?
+            cx.scoped(x.b, sees, declared)?
+        }
+        .If => {
+            cx.scoped(x.a, sees, declared)?
+            cx.scoped(x.b, sees, declared)?
+            cx.scoped(x.c, sees, declared)?
+        }
+        .Rec | .RecSet => { for i in 0..x.b { cx.scoped(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], sees, declared)? } }
+        .Except => {
+            cx.scoped(x.a, sees, declared)?
+            for i in 0..x.c {
+                let u = cx.ast.nodes[cx.ast.extra[(x.b + i).to_u64()].to_u64()]
+                cx.scoped_list(u.a, u.b, sees, declared)?
+                cx.scoped(u.c, sees, declared)?
+            }
+        }
+        .Case => {
+            cx.scoped_list(x.a, 2 * x.b, sees, declared)?
+            cx.scoped(x.c, sees, declared)?
+        }
+        .Let => {
+            for i in 0..x.b {
+                let d = cx.ast.defs[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                if d.inst == NONE { cx.scoped(d.body, sees, declared)? }
+            }
+            cx.scoped(x.c, sees, declared)?
+        }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => {
+            for i in 0..x.b { cx.scoped(cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()].c, sees, declared)? }
+            cx.scoped(x.c, sees, declared)?
+        }
+        .Lambda => cx.scoped(x.c, sees, declared)?
+        _ => {}
+    }
+}
