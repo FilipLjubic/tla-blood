@@ -89,6 +89,8 @@ pub struct Run {
     /// State whose codes are in `cs`.
     cur: u64
     pair: bool
+    /// Whether the state being judged is outside the model.
+    outside: bool
     /// Room for the sums of hash terms, see `sum_up`.
     orb: Vec<u64>
     keyed: bool
@@ -124,7 +126,7 @@ priv fn Run.new(memo: bool) -> Run {
             w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
@@ -851,7 +853,9 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for i in r.members[c].clone() {
         let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
-            Stop { rc, msg } => { fail Stop { rc: if rc == 75 && kind == INVARIANT { 76 } else { rc }, msg: msg.clone() } }
+            Stop { rc, msg } => {
+                fail Stop { rc: if rc == 75 && kind == INVARIANT && !r.outside && r.rep.depth > 0 { 76 } else { rc }, msg: msg.clone() }
+            }
         }
         if !beside { cx.note(mut r, i.to_u64()) }
         if cx.impure { keep = false }
@@ -907,6 +911,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     if r.p.o == 0 { return true }
     let from = r.b.need.len() - r.p.o
     let left: Vec<u64> = Vec.from_fn(r.p.o, { x => r.b.need[from + x] })
+    r.outside = true
     r.p.o = 0
     i = 0
     j = 0
@@ -920,6 +925,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if !cx.judge(mut r, r.k.needs[(left[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
         j += 1
     }
+    r.outside = false
     true
 }
 
@@ -1210,7 +1216,11 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             r.b.rest[2 * n] = r.p.done & others
             r.b.rest[2 * n + 1] = r.p.none & others
             r.p.n += 1
-        } else { for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return false } } }
+        } else {
+            r.outside = true
+            for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return false } }
+            r.outside = false
+        }
         for c in list { if r.kinds[c.to_u64()] == IMPLIED && !cx.passes(mut r, c.to_u64(), place)? { return false } }
     }
     true

@@ -3232,7 +3232,10 @@ pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
             }
             if violated {
                 r.rep.status = "property"
-                r.rep.msg = "Temporal properties were violated."
+                let one = cx.plan.live_names[0]
+                for x in cx.plan.live_names { if x != one { one = NONE } }
+                if one != NONE { r.rep.name = cx.name(one) }
+                r.rep.msg = if one == NONE { "Temporal properties were violated." } else { "Temporal property ${r.rep.name} was violated." }
                 r.rep.rc = 13
                 return
             }

@@ -292,6 +292,8 @@ priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
         return err("The value of $vname is not a value")?
     }
     cx.nxt[v] = y
+    cx.v.rec_max_link = 0
+    cx.v.rec_gen += 1
     cx.left -= 1
     let r = cx.run_cont(k)?
     cx.left += 1

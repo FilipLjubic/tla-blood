@@ -248,11 +248,11 @@ priv fn Cx.untouched(mut cx: Cx, n: u32, fp: u64) -> bool {
     let a = cx.alts()
     let r = cx.at_rest(n, fp)
     cx.sp = sp
+    cx.next_alt(mut a)
     if r {
         cx.undecided(a)
         return true
     }
-    cx.next_alt(mut a)
     cx.log.truncate(a.start)
     cx.undecided(a)
     false
@@ -403,6 +403,7 @@ pub fn Cx.step_equal(mut cx: Cx, a: u32, b: u32, fp: u64) -> u8 fails { Stop } {
         if cx.xs[at + 1] != NONE {
             cx.bind(g.a.to_u64(), k, fp)?
             let old = cx.eval(g.c, fp)?
+            cx.forget_calls(fp)
             cx.st[fp + cx.xs[at + 1].to_u64()] = old
         }
         let want = cx.eval(cx.xs[at + 2], fp)?

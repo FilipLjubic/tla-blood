@@ -161,6 +161,8 @@ priv fn Vals.grow(mut v: Vals) {
     v.table = Vec.filled(size, 0)
     v.mask = size - 1
     for i in 0..v.objs.len() {
+        // Scratch objects are not in the table.
+        if v.objs[i].hash == 0 { continue }
         let slot = v.objs[i].hash & v.mask
         while v.table[slot] != 0 { slot = (slot + 1) & v.mask }
         v.table[slot] = i.to_u32() + 1
@@ -980,6 +982,7 @@ pub fn Vals.canon(mut v: Vals, x: u64) -> u64 fails { Stop } {
 }
 
 /// The explicit set `x` stands for; fails when it has no finite list of elements.
+@overflow(wrap)
 pub fn Vals.explicit(mut v: Vals, x: u64) -> u64 fails { Stop } {
     if x & 7 != T_OBJ { return stop(75, "Attempted to enumerate the elements of ${v.show(x)}, which is not a set")? }
     let o = v.objs[x >> 3]
@@ -1259,7 +1262,8 @@ priv fn member_explicit_raw(objs: [Obj], data: [u64], e: u64, o: Obj) -> i32 {
     let s = data[o.at..o.at + n]
     if n <= 32 {
         for i in 0..n { if s[i] == e { return 1 } }
-        let r = eq_canon_raw(objs, data, e, s[0])
+        // Model values come first and go with anything.
+        let r = eq_canon_raw(objs, data, e, s[n - 1])
         return if r == CMP_ERR { CMP_ERR } else { 0 }
     }
     let lo: u64 = 0
@@ -1280,7 +1284,7 @@ priv fn Vals.member_explicit(v: Vals, e: u64, o: Obj) -> bool fails { Stop } {
     let n = o.n.to_u64()
     if n <= 16 || e & 7 < T_OBJ && n <= 32 {
         for i in 0..n { if v.data[o.at + i] == e { return true } }
-        if n > 0 { let _ = v.eq_canon(e, v.data[o.at])? }
+        if n > 0 { let _ = v.eq_canon(e, v.data[o.at + n - 1])? }
         return false
     }
     let lo: u64 = 0
@@ -1506,7 +1510,7 @@ pub fn Vals.diff(mut v: Vals, a: u64, b: u64) -> u64 fails { Stop } {
                     for k in hit + 1..en { v.tmp.push(se[k]) }
                     return v.mk_sorted_set(base)
                 }
-                if eq_canon_raw(v.objs.view_of(), v.data.view_of(), se[0], rem) != CMP_ERR { return e }
+                if eq_canon_raw(v.objs.view_of(), v.data.view_of(), se[en - 1], rem) != CMP_ERR { return e }
             }
         }
         let (ok, r) = v.merge_filtered(e, eb, false)
@@ -1575,7 +1579,7 @@ pub fn Vals.diff_one(mut v: Vals, a: u64, rem0: u64) -> u64 fails { Stop } {
             for k in hit + 1..n { v.tmp.push(se[k]) }
             return v.mk_sorted_set(base)
         }
-        if eq_canon_raw(v.objs.view_of(), v.data.view_of(), se[0], rem) != CMP_ERR { return a }
+        if eq_canon_raw(v.objs.view_of(), v.data.view_of(), se[n - 1], rem) != CMP_ERR { return a }
     }
     let one = v.one(rem)
     v.diff(a, one)?
@@ -1637,6 +1641,7 @@ pub fn Vals.cup_one(mut v: Vals, a: u64, add0: u64) -> u64 fails { Stop } {
 }
 
 /// UNION s
+@overflow(wrap)
 pub fn Vals.big_union(mut v: Vals, s0: u64) -> u64 fails { Stop } {
     if v.kind(s0) == O_SUBSET { return v.data[v.obj(s0).at] }
     let s = v.explicit(s0)?
@@ -1773,9 +1778,21 @@ pub fn Vals.disjoint_union_fast(v: Vals, a: u64, b: u64, skip: u64, has_skip: bo
     let bs = data[ob.at..ob.at + bn]
     if oa.kind == O_SET {
         let an = oa.n.to_u64()
-        if an == 0 || bn == 0 { return 1 }
+        if bn == 0 { return 1 }
         if oa.at + an > data.len() { return 2 }
         let as_ = data[oa.at..oa.at + an]
+        // What the slow path would refuse is left to it.
+        let last: u64 = 0
+        for j in 0..bn {
+            if bs[j] & 7 != T_OBJ { return 2 }
+            let po = objs[bs[j] >> 3]
+            if has_skip && eq_canon_raw(objs, data, bs[j], skip) == CMP_ERR { return 2 }
+            if po.kind != O_SET && po.kind != O_RANGE { return 2 }
+            if po.kind == O_SET && po.n == 0 || has_skip && bs[j] == skip { continue }
+            let e = if po.kind == O_RANGE { data[po.at] } else { data[po.at + po.n.to_u64() - 1] }
+            if last != 0 && eq_canon_raw(objs, data, e, last - 1) == CMP_ERR { return 2 }
+            last = e + 1
+        }
         for j in 0..bn {
             let part = bs[j]
             if has_skip && part == skip { continue }
@@ -1868,8 +1885,9 @@ pub fn Vals.find_key_fast(v: Vals, o: Obj, x: u64) -> u64 {
     find_key_raw(v.objs.view_of(), v.data.view_of(), o, x)
 }
 
-/// Fast canonical equality returning 0 (false), 1 (true), or 2 (error).
+/// Fast equality returning 0 (false), 1 (true), or 2 (an error, or a set that is only described).
 pub fn Vals.eq_canon_fast(v: Vals, a: u64, b: u64) -> i32 {
+    if a & 7 == T_OBJ && v.objs[a >> 3].kind >= O_SUBSET || b & 7 == T_OBJ && v.objs[b >> 3].kind >= O_SUBSET { return 2 }
     eq_canon_raw(v.objs.view_of(), v.data.view_of(), a, b)
 }
 

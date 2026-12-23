@@ -628,8 +628,9 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
 }
 
 /// One conjunct of a property.
-priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { Stop } {
+priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails { Stop } {
     let x = cx.ir[n.to_u64()]
+    let name = cx.titles.get_cloned(n) ?? outer
     if x.op == .And {
         for i in 0..x.b.to_u64() { cx.prop_part(cx.xs[x.a.to_u64() + i], fp, size, name)? }
         return
@@ -661,6 +662,7 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
         }
     }
     cx.plan.live.push(act_of(n, size, fp))
+    cx.plan.live_names.push(name)
 }
 
 /// Fills `cx.plan` from the configuration.

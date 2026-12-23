@@ -1376,6 +1376,7 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
         let params = cx.ast.defs[d].params.clone()
         for i in 0..params.len() { s = cx.bind_arg(s, params[i].name, params[i].arity, args[i], mut lets)? }
         body = cx.lower_at(cx.ast.defs[d].body, op.ctx, s)?
+        if params.len() == 0 && !cx.titles.contains(body) { cx.titles.insert(body, cx.ast.defs[d].name) }
     }
     cx.expanding -= 1
     let r = cx.close_lets(lets, body)

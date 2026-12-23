@@ -275,17 +275,17 @@ priv fn is_bound_slot(bound: Vec<u32>, slot: u32) -> bool {
     false
 }
 
+/// Whether the scan is in the body of a called operator, which has a frame of its own.
+priv fn in_callee(bound: Vec<u32>) -> bool { bound.len() > 0 && bound[0] == NONE }
+
+/// Collects in `out` the slots outside node `n` that it reads, as (frames up, slot).
 priv fn Cx.scan_node_free(cx: Cx, n: u32, shift: i32, mut bound: Vec<u32>, mut seen_ops: Vec<(u32, i32)>, mut out: Vec<(u32, u32)>) -> bool {
     if n == NONE { return true }
     let x = cx.ir[n.to_u64()]
     match x.op {
         .Const | .Memo => true
         .Loc => {
-            if shift == 0 && !is_bound_slot(bound, x.a) {
-                add_free_unique(mut out, 0, x.a)
-            } else if shift > 0 {
-                add_free_unique(mut out, shift.to_u32(), x.a)
-            }
+            if !in_callee(bound) && !is_bound_slot(bound, x.a) { add_free_unique(mut out, 0, x.a) }
             true
         }
         .Up => {
@@ -330,7 +330,7 @@ priv fn Cx.scan_node_free(cx: Cx, n: u32, shift: i32, mut bound: Vec<u32>, mut s
                     bound.truncate(mark)
                     return false
                 }
-                if shift == 0 {
+                if !in_callee(bound) {
                     let s0 = cx.xs[t + 1]
                     let w = cx.xs[t + 2]
                     let cnt = if w == 0 { 1u32 } else { w }
@@ -345,7 +345,7 @@ priv fn Cx.scan_node_free(cx: Cx, n: u32, shift: i32, mut bound: Vec<u32>, mut s
             let mark = bound.len()
             for i in 0..x.b.to_u64() {
                 let at = x.a.to_u64() + 2 * i
-                if shift == 0 { bound.push(cx.xs[at]) }
+                if !in_callee(bound) { bound.push(cx.xs[at]) }
             }
             for i in 0..x.b.to_u64() {
                 let at = x.a.to_u64() + 2 * i
@@ -403,8 +403,8 @@ priv fn Cx.scan_node_free(cx: Cx, n: u32, shift: i32, mut bound: Vec<u32>, mut s
             let key = (x.a, ns)
             for s in seen_ops { if s.0 == key.0 && s.1 == key.1 { return true } }
             seen_ops.push(key)
-            let empty_b: Vec<u32> = []
-            cx.scan_node_free(callee.body, ns, mut empty_b, mut seen_ops, mut out)
+            let inside: Vec<u32> = [NONE]
+            cx.scan_node_free(callee.body, ns, mut inside, mut seen_ops, mut out)
         }
         _ => false
     }
@@ -577,13 +577,10 @@ priv fn Cx.exists_range_fast(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
         let (ok, lo, hi) = cx.range_bounds_r(snode, fp)
         if ok == 2 { return 2 }
         if ok == 1 {
-            if cx.v.rec_max_link != 0 && fp <= cx.v.rec_max_link {
-                cx.v.rec_max_link = 0
-                cx.v.rec_gen += 1
-            }
             let slot = fp + cx.xs[t0 + 1].to_u64()
             let cur = lo
             while cur <= hi {
+                cx.forget_calls(fp)
                 cx.st[slot] = vint(cur)
                 let r = cx.leaf_bool(x.c, fp)
                 if r == 2 { return 2 }
@@ -612,10 +609,6 @@ priv fn Cx.exists_range_fast(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
         let (ok1, lo1, hi1) = cx.range_bounds_r(sn1, fp)
         if ok1 == 2 { return 2 }
         if ok1 != 1 { return -1 }
-        if cx.v.rec_max_link != 0 && fp <= cx.v.rec_max_link {
-            cx.v.rec_max_link = 0
-            cx.v.rec_gen += 1
-        }
         let f0 = fp + slot0.to_u64()
         let f1 = fp + cx.xs[t0 + 4].to_u64()
         // Fast path for \A i, j \in lo..hi : (i < j) => (s[i] <op> s[j]).
@@ -722,6 +715,7 @@ priv fn Cx.exists_range_fast(mut cx: Cx, x: Ir, fp: u64, want: bool) -> i32 {
             cx.st[f0] = vint(i)
             let j = lo1
             while j <= hi1 {
+                cx.forget_calls(fp)
                 cx.st[f1] = vint(j)
                 let r = cx.leaf_bool(x.c, fp)
                 if r == 2 { return 2 }
@@ -749,10 +743,6 @@ priv fn Cx.exists_fast_r(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> i32 
     if cx.xs[t + 2] == 0 && s0 & 7 == T_OBJ {
         let so = cx.v.objs[s0 >> 3]
         if so.kind == O_SET || so.kind == O_RANGE {
-            if cx.v.rec_max_link != 0 && fp <= cx.v.rec_max_link {
-                cx.v.rec_max_link = 0
-                cx.v.rec_gen += 1
-            }
             let slot = fp + cx.xs[t + 1].to_u64()
             let last = i + 1 == x.b.to_u64()
             let is_r = so.kind == O_RANGE
@@ -760,6 +750,7 @@ priv fn Cx.exists_fast_r(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> i32 
             let lo: u64 = if is_r { cx.v.data[at] } else { 0 }
             let n = if is_r { (int_of(cx.v.data[at + 1]) - int_of(lo) + 1).to_u64() } else { so.n.to_u64() }
             for j in 0..n {
+                cx.forget_calls(fp)
                 cx.st[slot] = if is_r { lo + (j << 3) } else { cx.v.data[at + j] }
                 if last {
                     let r = cx.evalb_r(x.c, fp)
@@ -1001,11 +992,7 @@ priv fn Cx.filter_one_fcnset(mut cx: Cx, fset: u64, slot_off: u64, pred: u32, fp
     let (scratch_val, scratch_at) = cx.v.alloc_temp_seq(n)
     let first_r = if r_is_range { r_lo } else { cx.v.data[r_at] }
     for k in 0..n { cx.v.data[scratch_at + k] = first_r }
-    let saved_rec = cx.v.rec_max_link
-    if saved_rec != 0 && fp <= saved_rec {
-        cx.v.rec_max_link = 0
-        cx.v.rec_gen += 1
-    }
+    cx.forget_calls(fp)
     if use_scratch {
         cx.v.in_scratch += 1
         cx.st[fp + slot_off] = scratch_val
@@ -1115,6 +1102,7 @@ priv fn Cx.filter_one_fcnset(mut cx: Cx, fset: u64, slot_off: u64, pred: u32, fp
     loop {
         if !use_scratch {
             let elem = cx.v.intern_data_seq(scratch_at, n)
+            cx.forget_calls(fp)
             cx.st[fp + slot_off] = elem
         }
         let b: i32 = if pred_quant == 1 {
@@ -1227,10 +1215,7 @@ priv fn Cx.filter_fast_r(mut cx: Cx, _n: u32, x: Ir, fp: u64) -> u64 {
                     let all_ok = true
                     for k in 0..mn {
                         let mv = cx.v.set_at(mset, k)
-                        if cx.v.rec_max_link != 0 && cfp <= cx.v.rec_max_link {
-                            cx.v.rec_max_link = 0
-                            cx.v.rec_gen += 1
-                        }
+                        cx.forget_calls(cfp)
                         cx.st[mslot] = mv
                         let part = cx.eval_r(my.c, cfp)
                         if part == UNDEF { cx.v.tmp.truncate(base); cx.sp = old_sp; return UNDEF }
@@ -1338,6 +1323,13 @@ priv fn Cx.cap_union_empty_r(mut cx: Cx, cap_node: Ir, fp: u64) -> i32 {
                 skip = cx.force_r(skip)
                 if skip == UNDEF { return 2 }
             }
+            if skip & 7 == T_OBJ && cx.v.objs[skip >> 3].kind >= O_SUBSET {
+                let c = try cx.v.canon(skip)
+                skip = match move c {
+                    .Ok(val) => val
+                    .Err(e) => { let _ = cx.v.capture_err(move e); return 2 }
+                }
+            }
             let r = cx.v.disjoint_union_fast(a, b0, skip, true)
             if r != 2 { return r }
             if b0 & 7 == T_OBJ && (cx.v.objs[b0 >> 3].kind == O_SET || cx.v.objs[b0 >> 3].kind == O_RANGE) {
@@ -1410,7 +1402,7 @@ priv fn Cx.choose_fast_r(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 {
     let cy = cx.ir[x.c.to_u64()]
     if cy.op == .Const && cx.consts[cy.a.to_u64()] == TRUE {
         let sn = cx.xs[x.a.to_u64()]
-        if sn != NONE {
+        if sn != NONE && cx.xs[x.a.to_u64() + 2] == 0 {
             let s0 = cx.arg_r(sn, fp)
             if s0 == UNDEF { return UNDEF }
             if s0 & 7 == T_OBJ {
@@ -2055,6 +2047,7 @@ priv fn Cx.described(mut cx: Cx, kind: u8, base: u64, skip: u64) -> u64 fails { 
 }
 
 pub fn Cx.bind_lets(mut cx: Cx, x: Ir, fp: u64) {
+    cx.forget_calls(fp)
     for i in 0..x.b.to_u64() {
         let at = x.a.to_u64() + 2 * i
         cx.st[fp + cx.xs[at].to_u64()] = thunk(cx.xs[at + 1], fp)
@@ -2356,12 +2349,19 @@ pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
 
 // ---------------------------------------------------------------- binders
 
-/// Puts element `e` in the slots of the binder at `xs[t..]`.
-pub fn Cx.bind(mut cx: Cx, t: u64, e: u64, fp: u64) fails { Stop } {
+/// Before a slot in frame `fp` gets another value: drops the results of recursive calls that may depend on it.
+@inline(always)
+@overflow(wrap)
+pub fn Cx.forget_calls(mut cx: Cx, fp: u64) {
     if cx.v.rec_max_link != 0 && fp <= cx.v.rec_max_link {
         cx.v.rec_max_link = 0
         cx.v.rec_gen += 1
     }
+}
+
+/// Puts element `e` in the slots of the binder at `xs[t..]`.
+pub fn Cx.bind(mut cx: Cx, t: u64, e: u64, fp: u64) fails { Stop } {
+    cx.forget_calls(fp)
     let slot = fp + cx.xs[t + 1].to_u64()
     let width = cx.xs[t + 2].to_u64()
     if width == 0 {
@@ -2476,11 +2476,7 @@ priv fn Cx.filter_one_recset(mut cx: Cx, rset: u64, slot_off: u64, pred: u32, fp
     for k in 0..m {
         cx.v.data[vals_at + k] = if p_range[k] { p_lo[k] } else { cx.v.data[p_at[k]] }
     }
-    let saved_rec = cx.v.rec_max_link
-    if saved_rec != 0 && fp <= saved_rec {
-        cx.v.rec_max_link = 0
-        cx.v.rec_gen += 1
-    }
+    cx.forget_calls(fp)
     if use_scratch {
         cx.v.in_scratch += 1
         cx.st[fp + slot_off] = scratch_val
@@ -2489,6 +2485,7 @@ priv fn Cx.filter_one_recset(mut cx: Cx, rset: u64, slot_off: u64, pred: u32, fp
     loop {
         if !use_scratch {
             let elem = cx.v.intern_rec_kv(h_pre, keys.view_of(), vals_at)
+            cx.forget_calls(fp)
             cx.st[fp + slot_off] = elem
         }
         let b = cx.evalb_r(pred, fp)
@@ -2581,7 +2578,7 @@ priv fn Cx.choose(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     }
     let s = if cx.v.kind(s0) == O_SUBSET { cx.v.explicit(s0)? } else { s0 }
     let n = cx.v.card(s)?
-    if n > 0 && cx.ir[x.c.to_u64()].op == .Const && cx.consts[cx.ir[x.c.to_u64()].a.to_u64()] == TRUE {
+    if n > 0 && cx.xs[t + 2] == 0 && cx.ir[x.c.to_u64()].op == .Const && cx.consts[cx.ir[x.c.to_u64()].a.to_u64()] == TRUE {
         return cx.v.nth(s, 0)?
     }
     for j in 0..n {
@@ -2763,7 +2760,10 @@ priv fn Cx.except(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
 /// Applies the update at `xs[at..]` to `f` from path step `k` on.
 priv fn Cx.update(mut cx: Cx, f: u64, at: u64, k: u64, len: u64, fp: u64) -> u64 fails { Stop } {
     if k == len {
-        if cx.xs[at + 1] != NONE { cx.st[fp + cx.xs[at + 1].to_u64()] = f }
+        if cx.xs[at + 1] != NONE {
+            cx.forget_calls(fp)
+            cx.st[fp + cx.xs[at + 1].to_u64()] = f
+        }
         return cx.eval(cx.xs[at + 2], fp)?
     }
     let i = cx.evalc(cx.xs[at + 3 + k], fp)?
