@@ -297,8 +297,82 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             cx.conts.truncate(len)
             r
         }
+        .Cdot => cx.act_cdot(x.a, x.b, fp, k)?
         _ => cx.guard(n, fp, k)?
     }
+}
+
+/// Action composition `lhs \cdot rhs`: finds complete intermediate states `u` satisfying `lhs(s, u)`,
+/// then runs `rhs(u, t)` for each `u`.
+priv fn Cx.act_cdot(mut cx: Cx, lhs: u32, rhs: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    cx.impure = true
+    let nv = cx.vars.len()
+    let old_inits = std.mem.replace(mut cx.inits, [])
+    let old_nxt = std.mem.replace(mut cx.nxt, Vec.filled(nv, UNDEF))
+    let old_conts = std.mem.replace(mut cx.conts, [])
+    let (old_left, old_sink, old_init, old_primed, old_given) = (cx.left, cx.sink, cx.init, cx.primed, cx.given)
+    cx.left = nv
+    cx.sink = SINK_INIT
+    cx.init = false
+    cx.primed = false
+    cx.given = false
+    let r_lhs = try cx.act(lhs, fp, NONE)
+    let mids = std.mem.replace(mut cx.inits, old_inits)
+    cx.nxt = move old_nxt
+    cx.conts = move old_conts
+    cx.left = old_left
+    cx.sink = old_sink
+    cx.init = old_init
+    cx.primed = old_primed
+    cx.given = old_given
+    let _ = r_lhs?
+    let count = if nv == 0 { 0 } else { mids.len() / nv }
+    if count == 0 { return false }
+    let old_cs = cx.cs.clone()
+    let old_w = cx.w.clone()
+    let old_wstart = cx.wstart
+    let old_wpos = cx.wpos.clone()
+    for m in 0..count {
+        cx.w.clear()
+        cx.wstart = 0
+        for i in 0..nv {
+            let wr = try cx.write(cx.var_shape[i], mids[m * nv + i])
+            match move wr {
+                .Ok(()) => {}
+                .Err(e) => {
+                    cx.cs = move old_cs
+                    cx.w = move old_w
+                    cx.wstart = old_wstart
+                    cx.wpos = move old_wpos
+                    fail Stop { rc: e.rc, msg: e.msg.clone() }
+                }
+            }
+        }
+        let enc_w = std.mem.replace(mut cx.w, old_w.clone())
+        cx.wstart = old_wstart
+        cx.wpos = old_wpos.clone()
+        for i in 0..cx.ns { cx.cs[3 * i] = 0 }
+        for p in enc_w { cx.cs[3 * p.0.to_u64()] = cx.cs[3 * p.0.to_u64()] & p.1 | p.2 }
+        cx.moved_on()
+        let r_rhs = try cx.act(rhs, fp, k)
+        cx.moved_on()
+        old_w = cx.w.clone()
+        old_wstart = cx.wstart
+        old_wpos = cx.wpos.clone()
+        match move r_rhs {
+            .Ok(true) => {
+                cx.cs = move old_cs
+                return true
+            }
+            .Ok(false) => {}
+            .Err(e) => {
+                cx.cs = move old_cs
+                fail Stop { rc: e.rc, msg: e.msg.clone() }
+            }
+        }
+    }
+    cx.cs = move old_cs
+    false
 }
 
 /// What `n` makes the next value of variable `v`; entries of a function that stay as they are are not
@@ -603,7 +677,7 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.init = init
     match move r {
         .Ok(b) => b
-        .Err(e) => { fail e }
+        .Err(e) => { fail Stop { rc: e.rc, msg: e.msg.clone() } }
     }
 }
 

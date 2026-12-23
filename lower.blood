@@ -1061,6 +1061,7 @@ priv fn Cx.symbol(mut cx: Cx, t: str, xs: Vec<u32>, n: u32) -> u32 fails { Stop 
         ">=" => .Ge
         ".." => .Range
         "~>" => .Leads
+        "\\cdot" => .Cdot
         _ => return stop(150, "Unknown operator $t at ${cx.at(n)}")?
     }
     if op == .Leads {
@@ -1068,6 +1069,12 @@ priv fn Cx.symbol(mut cx: Cx, t: str, xs: Vec<u32>, n: u32) -> u32 fails { Stop 
         cx.kids.push(xs[0])
         cx.kids.push(xs[1])
         return cx.done(op, xs[0], xs[1], 0, base, 3, FL_PRIME)
+    }
+    if op == .Cdot {
+        let base = cx.kids.len()
+        cx.kids.push(xs[0])
+        cx.kids.push(xs[1])
+        return cx.done(op, xs[0], xs[1], 0, base, 2, FL_PRIME | FL_IMPURE)
     }
     cx.op2(op, xs[0], xs[1])
 }

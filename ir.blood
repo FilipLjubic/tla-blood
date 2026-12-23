@@ -80,6 +80,7 @@ pub enum I {
     Unch
     SqAct
     AnAct
+    Cdot
     En
     Always
     Event
