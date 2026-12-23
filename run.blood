@@ -1462,6 +1462,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     }
     r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0
     r.record = cx.plan.live.len() > 0
+    r.s.record = r.record
     cx.layout(mut r)
     r.s.clear_table(total)
     cx.grows = []

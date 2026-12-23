@@ -1271,13 +1271,14 @@ pub struct Space {
     /// Exact: state | TOP. Otherwise two words: hash, more hash above the state number + 1.
     pub table: Vec<u64>
     pub shift: u64
+    pub record: bool
     pub word: Vec<u32>
     pub off: Vec<u32>
     pub width: Vec<u32>
 }
 
 pub fn Space.new() -> Space {
-    Space { w: 0, data: [], n: 0, parent: [], nap: false, rest: [], exact: false, table: [], shift: 0, word: [], off: [], width: [] }
+    Space { w: 0, data: [], n: 0, parent: [], nap: false, rest: [], exact: false, table: [], shift: 0, record: false, word: [], off: [], width: [] }
 }
 
 @inline(always)
@@ -1328,19 +1329,33 @@ priv fn add1(
 @inline(never)
 @overflow(wrap)
 priv fn add_n(
-    mut table: [u64], mask: u64, shift: u64, w: u64,
+    mut table: [u64], mask: u64, shift: u64, w: u64, record: bool,
     bv: [u64], blo: [u64], bhi: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64], mut bids: [u32],
     n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool, old: u64,
 ) -> u64 requires table.len > 1 && 2 * mask + 1 < table.len && n <= blo.len && n <= bhi.len && n <= bat.len && n <= bids.len && n <= bneed.len && n <= bpar.len {
-    for i in 0..n {
-        let lo = blo[i]
-        let hi_raw = bhi[i]
-        let h = (place(lo, hi_raw) >> shift) & mask
-        let k = table[2 * h]
-        let e = table[2 * h + 1]
-        let hit = e != 0 && k == lo && (e ^ hi_raw) >> 32 == 0
-        bids[i] = (e & 0xffff_ffff).to_u32() - 1
-        bat[i] = if hit { std.u64.MAX } else { h }
+    if !record {
+        for i in 0..n {
+            let lo = blo[i]
+            let hi_raw = bhi[i]
+            let h = (place(lo, hi_raw) >> shift) & mask
+            let k = table[2 * h]
+            let e = table[2 * h + 1]
+            let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
+            let hit = if e == 0 { false } else { diff == 0 }
+            bat[i] = if hit { std.u64.MAX } else { h }
+        }
+    } else {
+        for i in 0..n {
+            let lo = blo[i]
+            let hi_raw = bhi[i]
+            let h = (place(lo, hi_raw) >> shift) & mask
+            let k = table[2 * h]
+            let e = table[2 * h + 1]
+            let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
+            let hit = if e == 0 { false } else { diff == 0 }
+            bids[i] = (e & 0xffff_ffff).to_u32() - 1
+            bat[i] = if hit { std.u64.MAX } else { h }
+        }
     }
     let have = old
     for i in 0..n {
@@ -1354,18 +1369,23 @@ priv fn add_n(
                 have += 1
                 table[2 * h] = lo
                 table[2 * h + 1] = hi | have
-                for j in 0..w { data.push(bv[i * w + j]) }
+                if w == 2 {
+                    data.push(bv[2 * i])
+                    data.push(bv[2 * i + 1])
+                } else {
+                    for j in 0..w { data.push(bv[i * w + j]) }
+                }
                 parent.push(bpar[i])
                 fresh.push(bneed[i])
                 if nap {
                     rest.push(brest[2 * i])
                     rest.push(brest[2 * i + 1])
                 }
-                bids[i] = have.to_u32() - 1
+                if record { bids[i] = have.to_u32() - 1 }
                 break
             }
             if table[2 * h] == lo && (e ^ hi) >> 32 == 0 {
-                bids[i] = (e & 0xffff_ffff).to_u32() - 1
+                if record { bids[i] = (e & 0xffff_ffff).to_u32() - 1 }
                 break
             }
             h = (h + 1) & mask
@@ -1384,7 +1404,7 @@ pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
         add1(mut s.table, mask, s.shift, b.v, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
     } else {
         let mask = s.table.len() / 2 - 1
-        add_n(mut s.table, mask, s.shift, s.w, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, mut b.ids, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap, s.n)
+        add_n(mut s.table, mask, s.shift, s.w, s.record, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, mut b.ids, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap, s.n)
     }
     s.n += more
 }
@@ -1478,13 +1498,38 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
         }
         return (fresh.len(), 0)
     }
+    let pw = k.ok.pw.view_of()
+    let pm = k.ok.pm.view_of()
+    let vw: u64 = if k.ok.set_only { 0 } else { 1 }
     for i in i0..fresh.len() {
         let at = fresh[i] & 0xffff_ffff
         let n = needs[at].to_u64()
-        while j < n {
-            let c = needs[at + 2 + j].to_u64()
-            if k.ok.find(c, data[i * w..(i + 1) * w]) == 0 { return (i, j) }
-            j += 1
+        if j < n {
+            let s = data[i * w..(i + 1) * w]
+            while j < n {
+                let c = needs[at + 2 + j].to_u64()
+                let np = hot[4 * c + 3]
+                let hat = hot[4 * c]
+                let hit = false
+                if np == 1 {
+                    let y0 = s[pw[hat].to_u64()] & pm[hat]
+                    let cell = hot[4 * c + 1] + (1 + vw) * (spread(stir(TOP, y0)) >> hot[4 * c + 2])
+                    hit = cells[cell] == (y0 | TOP)
+                } else if np == 2 {
+                    let y0 = s[pw[hat].to_u64()] & pm[hat]
+                    let y1 = s[pw[hat + 1].to_u64()] & pm[hat + 1]
+                    let cell = hot[4 * c + 1] + (2 + vw) * (spread(stir(stir(TOP, y0), y1)) >> hot[4 * c + 2])
+                    hit = cells[cell] == (y0 | TOP) && cells[cell + 1] == y1
+                } else {
+                    let h = TOP
+                    for x in 0..np { h = stir(h, s[pw[hat + x].to_u64()] & pm[hat + x]) }
+                    let cell = hot[4 * c + 1] + (np + vw) * (spread(h) >> hot[4 * c + 2])
+                    hit = cells[cell] == (s[pw[hat].to_u64()] & pm[hat] | TOP)
+                    for x in 1..np { if cells[cell + x] != (s[pw[hat + x].to_u64()] & pm[hat + x]) { hit = false } }
+                }
+                if !hit { return (i, j) }
+                j += 1
+            }
         }
         j = 0
     }
