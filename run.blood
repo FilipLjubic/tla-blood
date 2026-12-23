@@ -53,6 +53,12 @@ pub struct Run {
     /// Instances that are split as far as possible, and those that are not worth remembering.
     split: Vec<bool>
     direct: Vec<bool>
+    /// Bits of each slot that each instance has looked at and changed so far, and what of that counted when
+    /// the last look at the instances was taken: leaves that go beyond are left out of `Kern.nap`.
+    looks: Vec<Vec<u32>>
+    puts: Vec<Vec<u32>>
+    looks0: Vec<Vec<u32>>
+    puts0: Vec<Vec<u32>>
     /// The cells that instances leave parts of their successors to: which, their roots, and where those of
     /// each set in `Cx.sets` begin. What they all write for the current state.
     cells: Vec<(u32, u32)>
@@ -113,10 +119,10 @@ priv fn bits_for(n: u64) -> u32 {
 priv fn Run.new(memo: bool) -> Run {
     Run {
         k: Kern {
-            w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], needs: [0, 0], f1: [], f2: [], g: 0,
+            w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
@@ -255,8 +261,12 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     r.cur = INFINITE
     r.k.ok = Spots.new(r.s.exact)
     for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
-    // Paths that listed a set do not know of its new chunk.
-    if short { cx.forget(mut r) }
+    // Paths that listed a set do not know of its new chunk, nor does what is known about steps.
+    if short {
+        cx.forget(mut r)
+        for i in 0..r.k.mask.len() { r.k.mask[i] = 0 }
+        for i in 0..r.s.rest.len() { r.s.rest[i] = 0 }
+    }
     cx.regroup(mut r)
     cx.restart(mut r)
     r.epoch += 1
@@ -340,6 +350,8 @@ priv fn Cx.add_inst(mut cx: Cx, mut r: Run, a: Act, split: bool) {
     r.evals.push(0)
     r.split.push(split)
     r.direct.push(false)
+    r.looks.push([])
+    r.puts.push([])
     if a.cells == NONE || r.cfrom.contains(a.cells) { return }
     r.cfrom.insert(a.cells, r.cells.len().to_u32())
     for i in 0..cx.sets[a.cells.to_u64()].cells.len() {
@@ -384,6 +396,7 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
     r.k.gbase = []
     r.k.disp = []
     r.k.lists = [0]
+    r.k.bit = []
     r.gslot = []
     r.gat = []
     r.gi = []
@@ -418,7 +431,7 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
         r.gat.push(r.gi.len())
         r.k.disp.push(r.k.lists.len().to_u32())
         r.k.lists.push(loose.len().to_u32())
-        for i in loose { r.k.lists.push(r.k.go.add(i)) }
+        for i in loose { r.ask(i) }
     }
     r.k.nv = r.gslot.len()
     for i in bits {
@@ -428,6 +441,51 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
         r.gi[r.gat[g] + a.elem.to_u64() % CHUNK].push(i)
     }
 }
+
+/// Adds instance `i` with a cache of its own to the list being made.
+priv fn Run.ask(mut r: Run, i: u32) {
+    r.k.lists.push(r.k.go.add(i))
+    r.k.bit.push(if r.k.nap && i < 64 { 1u64 << i } else { 0 })
+}
+
+/// Decides whether steps to known states are worth leaving out, and takes what the instances have looked at
+/// and changed so far as all they do. `moved` tells that they have new numbers.
+priv fn Cx.nap(mut cx: Cx, mut r: Run, lo: u64, hi: u64, moved: bool) {
+    let old = r.k.nap
+    r.k.nap = r.memo && cx.plan.view.node == NONE && !r.record && r.insts.len() > 1 && r.p.gen > 2 * r.s.n
+    r.s.nap = r.k.nap
+    r.looks0 = []
+    r.puts0 = []
+    for i in 0..r.insts.len() {
+        if i >= 64 { break }
+        r.looks0.push(r.looks[i].clone())
+        r.puts0.push(r.puts[i].clone())
+    }
+    if !r.k.nap || old && !moved { return }
+    r.k.from = lo
+    r.k.mask = Vec.filled(2 * (hi - lo), 0)
+    r.s.rest = Vec.filled(2 * (r.s.n - hi), 0)
+}
+
+/// The instances that do not notice when the slots in `fix` are looked at and those in `wr` are changed.
+priv fn Cx.unaware(cx: Cx, r: Run) -> u64 {
+    let out: u64 = 0
+    for i in 0..r.looks0.len() {
+        let free = true
+        for s in 0..r.puts0[i].len() { if r.puts0[i][s] & (r.fix[s] | r.wr[s]) != 0 { free = false } }
+        for s in 0..r.looks0[i].len() { if r.looks0[i][s] & r.wr[s] != 0 { free = false } }
+        if free { out = out | 1u64 << i.to_u32() }
+    }
+    out
+}
+
+/// Adds `m` to entry `s` of `v`.
+priv fn mark(mut v: Vec<u32>, s: u64, m: u32) {
+    while v.len() <= s { v.push(0) }
+    v[s] = v[s] | m
+}
+
+priv fn known(v: Vec<Vec<u32>>, i: u64, s: u64) -> u32 { if i < v.len() && s < v[i].len() { v[i][s] } else { 0 } }
 
 /// The group for `slot`, added when there is none.
 priv fn Run.group(mut r: Run, slot: u32, bits: bool) -> u64 {
@@ -477,6 +535,8 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
         r.evals[to] = 0
         r.split[to] = r.split[i]
         r.direct[to] = r.direct[i]
+        r.looks[to] = r.looks[i].clone()
+        r.puts[to] = r.puts[i].clone()
         to += 1
     }
     r.insts.truncate(to)
@@ -484,6 +544,8 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
     r.evals.truncate(to)
     r.split.truncate(to)
     r.direct.truncate(to)
+    r.looks.truncate(to)
+    r.puts.truncate(to)
     true
 }
 
@@ -509,7 +571,7 @@ priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     if cx.outgrown(mut r)? { return 1 }
     r.k.disp[r.k.gbase[g] + c.to_u64()] = r.k.lists.len().to_u32()
     r.k.lists.push(picked.len().to_u32())
-    for i in picked { r.k.lists.push(r.k.go.add(i)) }
+    for i in picked { r.ask(i) }
     0
 }
 
@@ -852,17 +914,26 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 
 /// Turns the successors of a leaf of the current state into masks on packed words. What the leaf
 /// depends on is in `log`.
-priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, cells: u32) -> u64 fails { Stop } {
+priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, inst: u64) -> u64 fails { Stop } {
+    let cells = r.insts[inst].cells
     let at = (leaf ^ LEAF).to_u64()
     if !once && cx.trees.lv[at + 2] == r.epoch { return cx.trees.lv[at + 1].to_u64() }
     let path = cx.log.clone()
-    for (e, m) in path { if e % 3 == 0 { r.fix[e.to_u64() / 3] = r.fix[e.to_u64() / 3] | m } }
+    // Whether the instance does no more here than was known when that was last taken stock of.
+    let usual = r.k.nap && !once && cells == NONE && inst < 64
+    let inside = true
+    for (e, m) in path {
+        if e % 3 != 0 { continue }
+        let s = e.to_u64() / 3
+        r.fix[s] = r.fix[s] | m
+        mark(mut r.looks[inst], s, m)
+        if m & ~known(r.looks0, inst, s) != 0 { usual = false }
+    }
     let one = r.s.exact
     let start = r.k.rec.len()
     let count = cx.trees.lv[at].to_u64()
     r.k.rec.push(count)
-    r.k.rec.push(0)
-    r.k.rec.push(0)
+    for _ in 1..FRONT { r.k.rec.push(0) }
     let m: u64 = 0
     let o: u64 = 0
     let care = r.keyed && !r.symmetric || cells != NONE
@@ -884,6 +955,8 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, cells: u32) ->
             let keep = cx.trees.lv[p + 3 * j + 1]
             let set = cx.trees.lv[p + 3 * j + 2]
             r.wr[s] = ~keep
+            mark(mut r.puts[inst], s, ~keep)
+            if ~keep & ~known(r.puts0, inst, s) != 0 { usual = false }
             if ~keep & ~r.fix[s] != 0 || (cx.cs[3 * s] & keep | set) != cx.cs[3 * s] { same = false }
             let w = r.s.word[s].to_u64()
             kw[w] = kw[w] & ~(((~keep).to_u64() & field(r, s)) << r.s.off[s])
@@ -894,16 +967,20 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, cells: u32) ->
             let need = if once && r.memo || cells != NONE { cx.needs_all(mut r, p, n, cells) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
             let outside = need & OUT != 0 && need & STEP == 0
+            let others = if r.k.nap && pure && cells == NONE { cx.unaware(r) } else { 0u64 }
+            if need & OUT != 0 { inside = false }
             if outside { need = need & 0xffff_ffff } else if need & (OUT | EDGE) != 0 { care = true }
             let from = r.k.rec.len()
             r.k.rec.push(need)
             if one {
                 r.k.rec.push(kw[0])
                 r.k.rec.push(sw[0])
+                r.k.rec.push(others)
                 places.push(p - 1)
             } else {
                 r.k.rec.push(p - 1)
                 r.k.rec.push(0)
+                r.k.rec.push(others)
                 for i in 0..r.s.w {
                     if kw[i] == INFINITE { continue }
                     r.k.rec.push(i)
@@ -929,6 +1006,8 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, cells: u32) ->
     if care { for x in places { r.k.rec.push(x) } }
     r.k.rec[start + 1] = if care && m + o > 0 { m | CARE } else { m }
     r.k.rec[start + 2] = o
+    if usual && count == 0 { r.k.rec[start + 4] = 1u64 << inst.to_u32() }
+    if usual && count == 1 && inside && !care { r.k.rec[start + 3] = 1u64 << inst.to_u32() }
     for (e, _) in path { if e % 3 == 0 { r.fix[e.to_u64() / 3] = 0 } }
     cx.trees.lv[at + 1] = start.to_u32()
     cx.trees.lv[at + 2] = r.epoch
@@ -1055,19 +1134,20 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
     let base = r.p.id * r.s.w
     r.p.gen += r.k.rec[a]
     r.p.any = r.p.any | r.k.rec[a]
-    let q = a + 3
+    let q = a + FRONT
     for i in 0..m + o {
         let need = r.k.rec[q]
+        let others = r.k.rec[q + 3]
         for j in 0..r.s.w { r.next[j] = r.s.data[base + j] }
         let place: u64 = 0
         if one {
             r.next[0] = r.next[0] & r.k.rec[q + 1] | r.k.rec[q + 2]
-            if care && i < m { place = r.k.rec[a + 3 + 3 * (m + o) + i] }
-            q += 3
+            if care && i < m { place = r.k.rec[a + FRONT + 4 * (m + o) + i] }
+            q += 4
         } else {
             place = r.k.rec[q + 1]
             let nw = r.k.rec[q + 2]
-            q += 3
+            q += 4
             for _ in 0..nw {
                 let x = r.k.rec[q]
                 r.next[x] = r.next[x] & r.k.rec[q + 1] | r.k.rec[q + 2]
@@ -1107,6 +1187,8 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             r.b.hi[n] = hi
             r.b.need[n] = at
             r.b.par[n] = r.p.id.to_u32()
+            r.b.rest[2 * n] = r.p.done & others
+            r.b.rest[2 * n + 1] = r.p.none & others
             r.p.n += 1
         } else { for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return false } } }
         for c in list { if r.kinds[c.to_u64()] == IMPLIED && !cx.passes(mut r, c.to_u64(), place)? { return false } }
@@ -1243,10 +1325,11 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let leaf = cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])?
     r.evals[i] += cx.trees.misses - before
     if cx.outgrown(mut r)? { return 1 }
-    let once = cx.impure || !r.memo || r.direct[i]
+    let pure = !cx.impure
+    let once = !pure || !r.memo || r.direct[i]
     cx.masks(mut r, true)
     let rm = r.rm.clone()
-    let a = cx.compile(mut r, leaf, once, r.insts[i].cells)?
+    let a = cx.compile(mut r, leaf, once, pure, i)?
     // Trying the checks may have brought up new elements.
     if cx.outgrown(mut r)? { return 1 }
     if once {
@@ -1428,10 +1511,14 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     r.rep.depth = if hi > 0 { 1 } else { 0 }
     while lo < hi {
         cx.level = r.rep.depth
+        if r.k.nap {
+            r.k.mask = std.mem.replace(mut r.s.rest, [])
+            r.k.from = lo
+        }
         r.p.id = lo
         r.p.end = if mark > lo && mark < hi { mark } else { hi }
         loop {
-            let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut orbit) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b.v, mut r.b.need, mut r.b.par) } else {
+            let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut orbit) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b) } else {
                 gen_n(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b)
             }
             if code == GO_DONE {
@@ -1443,6 +1530,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                             changed = cx.adapt(mut r, mark - expanded)?
                             r.learned = r.memo && mark > 256
                             cx.recluster(mut r, r.s.n - since)
+                            cx.nap(mut r, lo, hi, changed)
                             since = r.s.n
                         }
                         expanded = mark

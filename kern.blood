@@ -206,9 +206,18 @@ pub struct Kern {
     pub disp: Vec<u32>
     pub lists: Vec<u32>
     /// Compiled leaves: successors generated, different ones | CARE, how many more are outside the model
-    /// but still need checks, and for each of all those (checks, keep, set) with one-word states,
-    /// otherwise (checks, leaf place, words, (word, keep, set)..).
+    /// but still need checks, the instance's bit if its one successor is sure to be reached, its bit if it
+    /// has none, and for each of all those successors (checks, keep, set, instances that do not notice this
+    /// step) with one-word states, otherwise (checks, leaf place, words, the same, (word, keep, set)..).
     pub rec: Vec<u64>
+    /// Whether steps that are sure to lead to known states are left out: when instance j was taken before i
+    /// and neither looks at or changes what the other does, j after i leads to where i after j does. Bit of
+    /// the instance behind each cache; for the states of the current level from number `from` on, the
+    /// instances to leave out, and those without successors.
+    pub nap: bool
+    pub bit: Vec<u64>
+    pub mask: Vec<u64>
+    pub from: u64
     /// Lists of check groups: how many invariants, how many in all, then the groups, invariants first.
     pub needs: Vec<u32>
     /// Factors of the state hash, two per word.
@@ -241,7 +250,13 @@ pub struct Pos {
     /// States in the batch, and states outside the model at its far end.
     pub n: u64
     pub o: u64
+    /// Instances whose only successor of the current state is known or in the batch, and those that have none.
+    pub done: u64
+    pub none: u64
 }
+
+/// Words of a compiled leaf before its successors.
+pub const FRONT: u64 = 5
 
 /// Successors waiting to be looked up.
 pub struct Batch {
@@ -252,6 +267,8 @@ pub struct Batch {
     pub hi: Vec<u64>
     pub at: Vec<u64>
     pub ids: Vec<u32>
+    /// `Pos.done` and `Pos.none` for each, as far as they still hold there.
+    pub rest: Vec<u64>
     /// Checks for the states that turned out to be new.
     pub fresh: Vec<u64>
 }
@@ -259,14 +276,23 @@ pub struct Batch {
 pub fn Batch.new(cap: u64, w: u64) -> Batch {
     Batch {
         v: Vec.filled(cap * w, 0), need: Vec.filled(cap, 0), par: Vec.filled(cap, 0), lo: Vec.filled(cap, 0), hi: Vec.filled(cap, 0),
-        at: Vec.filled(cap, 0), ids: Vec.filled(cap, 0), fresh: []
+        at: Vec.filled(cap, 0), ids: Vec.filled(cap, 0), rest: Vec.filled(2 * cap, 0), fresh: []
     }
 }
 
 /// Expands one-word states until something needs attention.
 @inline(never)
+pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
+    if k.nap { gen1_as(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.rest, true) } else { gen1_as(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.rest, false) }
+}
+
+@inline(always)
 @overflow(wrap)
-pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32]) -> u32 {
+priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32], mut bs: [u64], nap: bool) -> u32 {
+    let bit = k.bit.view_of()
+    let mask = k.mask.view_of()
+    let done = p.done
+    let none = p.none
     let gs = k.gshift.view_of()
     let gm = k.gmask.view_of()
     let gb = k.gbase.view_of()
@@ -289,6 +315,12 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
     let code = GO_DONE
     while id < end {
         let s = data[id]
+        if nap && g == 0 && x == 0 && j == 0 {
+            done = mask[2 * (id - k.from)]
+            none = mask[2 * (id - k.from) + 1]
+            gen += done.popcount()
+            any = done
+        }
         while g < ng {
             if x == 0 { x = if g < nv { 1 } else { (s >> gs[g]) & gm[g] } }
             while x != 0 {
@@ -299,7 +331,12 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
                 }
                 let ln = lists[l].to_u64()
                 while j < ln {
-                    let sp = lists[l + 1 + j].to_u64() * 4
+                    let sp = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp] != 0 {
+                        j += 1
+                        continue
+                    }
+                    sp *= 4
                     let key = (s & hot[sp]) | TOP
                     let at = hot[sp + 1] + 2 * (spread(key) >> hot[sp + 2])
                     if cells[at] != key {
@@ -315,19 +352,27 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
                     }
                     gen += rec[r]
                     any = any | rec[r]
-                    let q = r + 3
+                    let q = r + FRONT
                     for _ in 0..m {
                         bn[n] = rec[q]
                         bv[n] = (s & rec[q + 1]) | rec[q + 2]
                         bp[n] = id.to_u32()
+                        if nap {
+                            bs[2 * n] = done & rec[q + 3]
+                            bs[2 * n + 1] = none & rec[q + 3]
+                        }
                         n += 1
-                        q += 3
+                        q += 4
                     }
                     for _ in 0..o {
                         cap -= 1
                         bn[cap] = rec[q]
                         bv[cap] = (s & rec[q + 1]) | rec[q + 2]
-                        q += 3
+                        q += 4
+                    }
+                    if nap {
+                        done = done | rec[r + 3]
+                        none = none | rec[r + 4]
                     }
                     j += 1
                 }
@@ -356,13 +401,30 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
     p.x = x
     p.j = j
     p.id = id
+    p.done = done
+    p.none = none
     code
 }
 
 /// Expands states of several words until something needs attention.
 @inline(never)
-@overflow(wrap)
 pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
+    if k.nap { gen_n_as(k, data, dead, mut p, mut b, true) } else { gen_n_as(k, data, dead, mut p, mut b, false) }
+}
+
+/// Takes over what is known about the steps of the state that comes next.
+@inline(always)
+priv fn wake(k: Kern, mut p: Pos) {
+    if p.g != 0 || p.x != 0 || p.j != 0 { return }
+    p.done = k.mask[2 * (p.id - k.from)]
+    p.none = k.mask[2 * (p.id - k.from) + 1]
+    p.gen += p.done.popcount()
+    p.any = p.done
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap: bool) -> u32 {
     let w = k.w
     let gw = k.gword.view_of()
     let gs = k.gshift.view_of()
@@ -388,6 +450,7 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
             lo += s[i] * f1[i]
             hi += s[i].rotate_left(32) * f2[i]
         }
+        if nap { wake(k, mut p) }
         while p.g < ng {
             let g = p.g
             if p.x == 0 { p.x = if g < k.nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
@@ -399,7 +462,12 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
             if l == 0 { return GO_GROUP }
             let ln = lists[l].to_u64()
             while p.j < ln {
-                let sp = lists[l + 1 + p.j].to_u64() * 4
+                let sp = lists[l + 1 + p.j].to_u64()
+                if nap && (p.done | p.none) & k.bit[sp] != 0 {
+                    p.j += 1
+                    continue
+                }
+                sp *= 4
                 let np = hot[sp + 3]
                 let at = hot[sp]
                 let h = TOP
@@ -414,13 +482,17 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
                 if p.n + p.o + m + o > cap { return GO_FULL }
                 p.gen += rec[r]
                 p.any = p.any | rec[r]
-                let q = r + 3
+                let q = r + FRONT
                 for i in 0..m + o {
                     let n = if i < m { p.n } else { cap - 1 - p.o }
                     b.need[n] = rec[q]
                     b.par[n] = p.id.to_u32()
                     let nw = rec[q + 2]
-                    q += 3
+                    if nap {
+                        b.rest[2 * n] = p.done & rec[q + 3]
+                        b.rest[2 * n + 1] = p.none & rec[q + 3]
+                    }
+                    q += 4
                     for i in 0..w { b.v[n * w + i] = s[i] }
                     let lo2 = lo
                     let hi2 = hi
@@ -436,6 +508,10 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
                     b.lo[n] = lo2
                     b.hi[n] = hi2
                     if i < m { p.n += 1 } else { p.o += 1 }
+                }
+                if nap {
+                    p.done = p.done | rec[r + 3]
+                    p.none = p.none | rec[r + 4]
                 }
                 p.j += 1
             }
@@ -471,6 +547,7 @@ pub fn least(h: [u64], g: u64) -> (u64, u64) {
 @inline(never)
 @overflow(wrap)
 pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h: [u64]) -> u32 {
+    let nap = k.nap
     let w = k.w
     let gw = k.gword.view_of()
     let gs = k.gshift.view_of()
@@ -490,6 +567,7 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
         let base = p.id * w
         let s = data[base..base + w]
         let ready = false
+        if nap { wake(k, mut p) }
         while p.g < ng {
             let g = p.g
             if p.x == 0 { p.x = if g < k.nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
@@ -501,7 +579,12 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
             if l == 0 { return GO_GROUP }
             let ln = lists[l].to_u64()
             while p.j < ln {
-                let r = k.go.find(lists[l + 1 + p.j].to_u64(), s)
+                let sp = lists[l + 1 + p.j].to_u64()
+                if nap && (p.done | p.none) & k.bit[sp] != 0 {
+                    p.j += 1
+                    continue
+                }
+                let r = k.go.find(sp, s)
                 if r == 0 { return GO_SPOT }
                 let m = rec[r + 1]
                 let o = rec[r + 2]
@@ -527,13 +610,17 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
                         for i in 0..g2 { h[i] += t[i] }
                     }
                 }
-                let q = r + 3
+                let q = r + FRONT
                 for i in 0..m + o {
                     let n = if i < m { p.n } else { cap - 1 - p.o }
                     b.need[n] = rec[q]
                     b.par[n] = p.id.to_u32()
                     let nw = rec[q + 2]
-                    q += 3
+                    if nap {
+                        b.rest[2 * n] = p.done & rec[q + 3]
+                        b.rest[2 * n + 1] = p.none & rec[q + 3]
+                    }
+                    q += 4
                     for x in 0..w { b.v[n * w + x] = s[x] }
                     for _ in 0..nw {
                         let x = rec[q]
@@ -570,6 +657,10 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
                     }
                     q = from + g2
                     if i < m { p.n += 1 } else { p.o += 1 }
+                }
+                if nap {
+                    p.done = p.done | rec[r + 3]
+                    p.none = p.none | rec[r + 4]
                 }
                 p.j += 1
             }
@@ -609,6 +700,9 @@ pub struct Space {
     pub data: Vec<u64>
     pub n: u64
     pub parent: Vec<u32>
+    /// `Batch.rest` of the states of the next level, while `nap`.
+    pub nap: bool
+    pub rest: Vec<u64>
     /// States are their own keys: one word each, compared as they are.
     pub exact: bool
     /// Exact: state | TOP. Otherwise two words: hash, more hash above the state number + 1.
@@ -620,7 +714,7 @@ pub struct Space {
 }
 
 pub fn Space.new() -> Space {
-    Space { w: 0, data: [], n: 0, parent: [], exact: false, table: [], shift: 0, word: [], off: [], width: [] }
+    Space { w: 0, data: [], n: 0, parent: [], nap: false, rest: [], exact: false, table: [], shift: 0, word: [], off: [], width: [] }
 }
 
 @inline(always)
@@ -630,7 +724,7 @@ priv fn place(lo: u64, hi: u64) -> u64 { (lo ^ (hi >> 32)) * K1 }
 /// Adds the first `n` states of the batch that are new.
 @inline(never)
 @overflow(wrap)
-priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>) -> u64 {
+priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, nap: bool) -> u64 {
     let mask = table.len() - 1
     let sum: u64 = 0
     for i in 0..n {
@@ -650,6 +744,10 @@ priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u
                 data.push(b.v[i])
                 parent.push(b.par[i])
                 b.fresh.push(b.need[i])
+                if nap {
+                    rest.push(b.rest[2 * i])
+                    rest.push(b.rest[2 * i + 1])
+                }
                 more += 1
                 break
             }
@@ -661,7 +759,7 @@ priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u
 
 @inline(never)
 @overflow(wrap)
-priv fn add_n(mut table: [u64], shift: u64, w: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, old: u64) -> u64 {
+priv fn add_n(mut table: [u64], shift: u64, w: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, nap: bool, old: u64) -> u64 {
     let mask = table.len() / 2 - 1
     let sum: u64 = 0
     for i in 0..n {
@@ -683,6 +781,10 @@ priv fn add_n(mut table: [u64], shift: u64, w: u64, mut b: Batch, n: u64, mut da
                 for j in 0..w { data.push(b.v[i * w + j]) }
                 parent.push(b.par[i])
                 b.fresh.push(b.need[i])
+                if nap {
+                    rest.push(b.rest[2 * i])
+                    rest.push(b.rest[2 * i + 1])
+                }
                 b.ids[i] = have.to_u32() - 1
                 break
             }
@@ -701,8 +803,8 @@ pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
     b.fresh.clear()
     let unit: u64 = if s.exact { 1 } else { 2 }
     while (s.n + n) * 2 * unit > s.table.len() { s.grow() }
-    let more = if s.exact { add1(mut s.table, s.shift, mut b, n, mut s.data, mut s.parent) } else {
-        add_n(mut s.table, s.shift, s.w, mut b, n, mut s.data, mut s.parent, s.n)
+    let more = if s.exact { add1(mut s.table, s.shift, mut b, n, mut s.data, mut s.parent, mut s.rest, s.nap) } else {
+        add_n(mut s.table, s.shift, s.w, mut b, n, mut s.data, mut s.parent, mut s.rest, s.nap, s.n)
     }
     s.n += more
 }
