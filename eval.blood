@@ -985,7 +985,7 @@ pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
         cx.sighted()?
         let x = cx.nxt[v]
         if x == UNDEF { return err("In evaluation, the variable ${cx.name(cx.vars[v])}${if cx.init { "" } else { "'" }} is undefined")? }
-        if x & 7 == T_LAZY && lazy_kind(x) != 2 {
+        if x & 7 == T_LAZY && lazy_kind(x) < 2 {
             // An unchanged variable that lives in one slot.
             if cx.shapes[lazy_id(x)].leaf { return cx.shape_value(lazy_id(x).to_u32(), false)? }
         }
