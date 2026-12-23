@@ -101,6 +101,7 @@ pub struct Vals {
     pub nm_cache: Vec<Memo4>
     pub cm_cache: Vec<Memo4>
     pub fold_cache: Vec<Memo4>
+    pub set_cache: Vec<Memo4>
     pub rec_cache: Vec<RecMemo>
     pub rec_reads: Vec<(u32, u32)>
     pub rec_reads_gen: u32
@@ -137,7 +138,7 @@ pub fn Vals.new() -> Vals {
         names: Names.new(), tmp: Vec.with_capacity(1024), aux: [], empty_set: 0, empty_seq: 0, booleans: 0,
         err_rc: 0, err_msg: "",
         nm_meta: [], nm_from: [], nm_len: [], nm_free: [], nm_cache: [],
-        cm_cache: [], fold_cache: [], rec_cache: [], rec_reads: [], rec_reads_gen: 1, rec_gen: 1, rec_epoch: 0, rec_flags: 0, rec_max_link: 0, in_scratch: 0
+        cm_cache: [], fold_cache: [], set_cache: [], rec_cache: [], rec_reads: [], rec_reads_gen: 1, rec_gen: 1, rec_epoch: 0, rec_flags: 0, rec_max_link: 0, in_scratch: 0
     }
     v.empty_set = v.mk(O_SET, 0)
     v.empty_seq = v.mk(O_SEQ, 0)
@@ -851,6 +852,13 @@ pub fn Vals.eq(mut v: Vals, a0: u64, b0: u64) -> bool fails { Stop } {
     v.eq_canon(a, b)?
 }
 
+@inline(always)
+priv fn is_int_pair(objs: [Obj], data: [u64], x: u64) -> bool {
+    if x & 7 != T_OBJ { return false }
+    let o = objs[x >> 3]
+    o.kind == O_SEQ && o.n == 2 && o.at + 2 <= data.len() && (data[o.at] | data[o.at + 1]) & 7 == 0
+}
+
 @overflow(wrap)
 priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     if a == b { return 1 }
@@ -873,6 +881,7 @@ priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
             let eb = sb[i]
             if ea == eb { continue }
             if (ea | eb) & 7 == 0 { return 0 }
+            if is_int_pair(objs, data, ea) && is_int_pair(objs, data, eb) { return 0 }
             let r = eq_canon_raw(objs, data, ea, eb)
             if r != 1 { return r }
         }
@@ -885,6 +894,7 @@ priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
         if oa.at + words > data.len() || ob.at + words > data.len() { return CMP_ERR }
         let sa = data[oa.at..oa.at + words]
         let sb = data[ob.at..ob.at + words]
+        if ka == O_SEQ && n == 2 && (sa[0] | sb[0] | sa[1] | sb[1]) & 7 == 0 { return 0 }
         if ka == O_REC {
             for i in 0..n { if sa[i] != sb[i] { return 0 } }
         }
@@ -1267,8 +1277,11 @@ priv fn member_explicit_raw(objs: [Obj], data: [u64], e: u64, o: Obj) -> i32 {
     let s = data[o.at..o.at + n]
     if n <= 32 {
         for i in 0..n { if s[i] == e { return 1 } }
+        let last = s[n - 1]
+        if (e | last) & 7 == 0 { return 0 }
+        if is_int_pair(objs, data, e) && is_int_pair(objs, data, last) { return 0 }
         // Model values come first and go with anything.
-        let r = eq_canon_raw(objs, data, e, s[n - 1])
+        let r = eq_canon_raw(objs, data, e, last)
         return if r == CMP_ERR { CMP_ERR } else { 0 }
     }
     let lo: u64 = 0
@@ -1786,6 +1799,58 @@ pub fn Vals.disjoint_union_fast(v: Vals, a: u64, b: u64, skip: u64, has_skip: bo
         if bn == 0 { return 1 }
         if oa.at + an > data.len() { return 2 }
         let as_ = data[oa.at..oa.at + an]
+        let all_pairs = an > 0
+        for i in 0..an {
+            if !is_int_pair(objs, data, as_[i]) {
+                all_pairs = false
+                break
+            }
+        }
+        if all_pairs {
+            let skip_is_pair_set = false
+            if has_skip && skip & 7 == T_OBJ {
+                let so = objs[skip >> 3]
+                if so.kind == O_SET {
+                    if so.n == 0 {
+                        skip_is_pair_set = true
+                    } else if so.at + so.n.to_u64() <= data.len() {
+                        skip_is_pair_set = is_int_pair(objs, data, data[so.at + so.n.to_u64() - 1])
+                    }
+                }
+            }
+            let fast_ok = !has_skip || skip_is_pair_set
+            if fast_ok {
+                for j in 0..bn {
+                    let part = bs[j]
+                    if part & 7 != T_OBJ { fast_ok = false; break }
+                    let po = objs[part >> 3]
+                    if po.kind != O_SET { fast_ok = false; break }
+                    let pn = po.n.to_u64()
+                    if pn == 0 { continue }
+                    if po.at + pn > data.len() || !is_int_pair(objs, data, data[po.at + pn - 1]) {
+                        fast_ok = false
+                        break
+                    }
+                }
+            }
+            if fast_ok {
+                for j in 0..bn {
+                    let part = bs[j]
+                    if has_skip && part == skip { continue }
+                    let po = objs[part >> 3]
+                    let pn = po.n.to_u64()
+                    if pn == 0 { continue }
+                    let ps = data[po.at..po.at + pn]
+                    for i in 0..an {
+                        let ai = as_[i]
+                        for k in 0..pn {
+                            if ps[k] == ai { return 0 }
+                        }
+                    }
+                }
+                return 1
+            }
+        }
         // What the slow path would refuse is left to it.
         let last: u64 = 0
         for j in 0..bn {

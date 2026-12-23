@@ -155,6 +155,17 @@ priv fn Cx.read_known(mut cx: Cx, p: u64, part: u64, mask: Vec<u32>) {
     }
 }
 
+/// Notes the bits `mask` per chunk of `cx.cands[c]`, and that no element unknown so far is there.
+priv fn Cx.read_known_cand(mut cx: Cx, p: u64, part: u64, c: u64) {
+    let u = cx.places[p].uni.to_u64()
+    for ch in 0..cx.places[p].slots.len() {
+        let n = cx.known(u, ch)
+        let open = if n >= 31 { 0u32 } else { ~((1u32 << n) - 1) }
+        let m = open | if ch < cx.cands[c].mask.len() { cx.cands[c].mask[ch] } else { 0u32 }
+        if m != 0 { cx.touch_bits(3 * cx.places[p].slots[ch].to_u64() + part, m) }
+    }
+}
+
 priv fn Cx.read_all(mut cx: Cx, p: u64, part: u64) { for c in 0..cx.places[p].slots.len() { cx.touch_bits(3 * cx.places[p].slots[c].to_u64() + part, ALL) } }
 
 /// Builds the set kept at shape `s`.
@@ -165,12 +176,69 @@ pub fn Cx.build_set(mut cx: Cx, s: u64, part: u64) -> u64 {
 }
 
 /// The set at place `p`, without noting anything.
+@overflow(wrap)
 pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
     let u = cx.places[p].uni.to_u64()
+    let ord_len = cx.unis[u].order.len()
+    if ord_len == 0 { return cx.v.empty_set }
+    let nslots = cx.places[p].slots.len()
+    if nslots <= 3 && cx.v.in_scratch == 0 {
+        let w0 = cx.cs[3 * cx.places[p].slots[0].to_u64() + part].to_u64()
+        let w1 = if nslots > 1 { cx.cs[3 * cx.places[p].slots[1].to_u64() + part].to_u64() } else { 0u64 }
+        let w2 = if nslots > 2 { cx.cs[3 * cx.places[p].slots[2].to_u64() + part].to_u64() } else { 0u64 }
+        if (w0 | w1 | w2) == 0 { return cx.v.empty_set }
+        if cx.v.set_cache.len() == 0 {
+            cx.v.set_cache = Vec.filled(16384, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+        }
+        let tag = (u << 1) | 0x8000_0000_0000_0000
+        let k0 = ord_len
+        let h = mix(mix(mix(mix(tag, k0), w0), w1), w2) & 16383
+        let e = cx.v.set_cache[h]
+        if e.tag == tag && e.k0 == k0 && e.k1 == w0 && e.k2 == w1 && e.k3 == w2 { return e.val }
+        let base = cx.v.tmp.len()
+        let ord = cx.unis[u].order.view_of()
+        let vals = cx.unis[u].dict.vals.view_of()
+        if ord_len <= 31 {
+            let b0 = w0.to_u32()
+            for i in 0..ord_len {
+                let id = ord[i]
+                if (b0 >> id) & 1 != 0 { cx.v.tmp.push(vals[id.to_u64()]) }
+            }
+        } else if ord_len <= 62 {
+            let b0 = w0.to_u32()
+            let b1 = w1.to_u32()
+            for i in 0..ord_len {
+                let id = ord[i]
+                let hit = if id < 31 { (b0 >> id) & 1 != 0 } else { (b1 >> (id - 31)) & 1 != 0 }
+                if hit { cx.v.tmp.push(vals[id.to_u64()]) }
+            }
+        } else {
+            let b0 = w0.to_u32()
+            let b1 = w1.to_u32()
+            let b2 = w2.to_u32()
+            for i in 0..ord_len {
+                let id = ord[i]
+                let hit = if id < 31 { (b0 >> id) & 1 != 0 } else if id < 62 { (b1 >> (id - 31)) & 1 != 0 } else { (b2 >> (id - 62)) & 1 != 0 }
+                if hit { cx.v.tmp.push(vals[id.to_u64()]) }
+            }
+        }
+        let r = cx.v.mk_sorted_set(base)
+        cx.v.set_cache[h] = Memo4 { tag, k0, k1: w0, k2: w1, k3: w2, val: r }
+        return r
+    }
+    let slots = cx.places[p].slots.view_of()
+    let cs = cx.cs.view_of()
+    let any = false
+    for ch in 0..nslots { if cs[3 * slots[ch].to_u64() + part] != 0 { any = true; break } }
+    if !any { return cx.v.empty_set }
     let base = cx.v.tmp.len()
-    for i in 0..cx.unis[u].order.len() {
-        let e = cx.unis[u].order[i]
-        if cx.peek(p, e, part) { cx.v.tmp.push(cx.unis[u].dict.vals[e.to_u64()]) }
+    let ord = cx.unis[u].order.view_of()
+    let vals = cx.unis[u].dict.vals.view_of()
+    for i in 0..ord_len {
+        let id = ord[i]
+        if (cs[3 * slots[id.to_u64() / CHUNK].to_u64() + part] >> (id % 31)) & 1 != 0 {
+            cx.v.tmp.push(vals[id.to_u64()])
+        }
     }
     cx.v.mk_sorted_set(base)
 }
@@ -775,17 +843,19 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64, mo
     let part = part_of(s)
     let last = i + 1 == x.b.to_u64()
     sifts.push(under(x, i, fp, want))
-    let c = cx.matter(sifts, u)?
+    let c = if sifts.len() == 1 { cx.matter1(sifts[0], u)? } else { cx.matter(sifts, u)? }
     if cx.cands[c].all_sure {
         for j in 0..cx.cands[c].list.len() {
             let e = cx.cands[c].list[j]
             if cx.peek(p, e, part) { return cx.has_elem(p, e, part) }
         }
-        let mask = cx.cands[c].mask.clone()
-        cx.read_known(p, part, mask)
+        cx.read_known_cand(p, part, c)
         return false
     }
-    let mask = cx.cands[c].mask.clone()
+    if cx.cands[c].list.len() == 0 {
+        cx.read_known_cand(p, part, c)
+        return false
+    }
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
     let a = cx.alts()
@@ -815,7 +885,7 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64, mo
         cx.next_alt(mut a)
     }
     cx.undecided(a)
-    cx.read_known(p, part, mask)
+    cx.read_known_cand(p, part, c)
     false
 }
 
@@ -898,12 +968,21 @@ pub fn Cx.filter_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     cx.v.mk_sorted_set(base)
 }
 
+/// Fast single-formula `matter` avoiding `Vec<Under>` allocation.
+priv fn Cx.matter1(mut cx: Cx, w: Under, u: u64) -> u64 fails { Stop } {
+    cx.matter([w], u)?
+}
+
 /// The first element of the unbuilt set `s` that satisfies the body of `x`, or UNDEF.
 pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } {
     cx.sighted()?
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
-    let c = cx.matter([under(x, 0, fp, true)], u)?
+    let c = cx.matter1(under(x, 0, fp, true), u)?
+    if cx.cands[c].list.len() == 0 {
+        cx.read_known(p, part_of(s), [])
+        return UNDEF
+    }
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
     // One that is unknown so far could come before the others.
