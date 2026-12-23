@@ -471,6 +471,50 @@ pub fn Cx.find(cx: Cx, ctx: u32, name: u32, outside: bool) -> Option<Bind> {
     .None
 }
 
+priv fn Cx.symbol_op(mut cx: Cx, name: u32) -> Option<u32> {
+    let text = cx.name(name)
+    let is_un = text == "~" || text == "-." || text == "SUBSET" || text == "UNION" || text == "DOMAIN" || text == "ENABLED" || text == "UNCHANGED" || text == "[]" || text == "<>" || text == "'"
+    let is_bin = text == "/\\" || text == "\\/" || text == "=" || text == "#" || text == "\\in" || text == "\\notin" || text == "\\subseteq" || text == "=>" || text == "<=>" || text == "\\cup" || text == "\\cap" || text == "\\" || text == "+" || text == "-" || text == "*" || text == "\\div" || text == "%" || text == "^" || text == "<" || text == "<=" || text == ">" || text == ">=" || text == ".." || text == "~>" || text == "\\X"
+    if !is_un && !is_bin { return .None }
+    let arity: u32 = if is_un { 1 } else { 2 }
+    let params: Vec<Param> = []
+    let pnodes: Vec<u32> = []
+    let p0 = cx.v.names.id("_a")
+    let p1 = cx.v.names.id("_b")
+    for i in 0..arity {
+        let pn = if i == 0 { p0 } else { p1 }
+        params.push(Param { name: pn, arity: 0 })
+        let idx = cx.ast.nodes.len().to_u32()
+        cx.ast.nodes.push(Node { k: .Name, loc: 0, a: pn, b: 0, c: 0 })
+        pnodes.push(idx)
+    }
+    let extra_at = cx.ast.extra.len().to_u32()
+    for pn in pnodes { cx.ast.extra.push(pn) }
+    let call_node = cx.ast.nodes.len().to_u32()
+    cx.ast.nodes.push(Node { k: .Call, loc: 0, a: name, b: extra_at, c: arity })
+    let def_id = cx.ast.defs.len().to_u32()
+    cx.ast.defs.push(Def { name, params: move params, body: call_node, inst: NONE, local: false, fcn: false, selfref: false, loc: 0 })
+    let o = cx.ops.len().to_u32()
+    cx.ops.push(OpDef {
+        def: def_id, ctx: cx.root_ctx, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: arity, nslots: arity, body: 0, low: NONE,
+        state: 2, lvl: 0, fl: 0, dom: NONE, memo: false
+    })
+    let saved = cx.save()
+    cx.nslots = arity
+    cx.depth = arity
+    let nodes: Vec<u32> = []
+    for i in 0..arity { nodes.push(cx.node(.Loc, i, 0, 0, 0, 0, i + 1)) }
+    let body = try cx.symbol(text, nodes, 0)
+    cx.restore(saved)
+    match move body {
+        .Ok(b) => {
+            cx.ops[o.to_u64()].body = b
+            .Some(o)
+        }
+        .Err(_) => .None
+    }
+}
+
 /// Follows aliases until a real binding; the second part is the context it was found in.
 pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
     let at = ctx
@@ -488,7 +532,12 @@ pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
             continue
         }
         let text = cx.name(n)
-        if n != from || cx.cfg.consts.len() == 0 { return .None }
+        if n != from {
+            if native(text) is .Some(t) { return .Some(Bind { k: B_NATIVE, a: cx.native_op(t), b: 0, c: 0 }) }
+            if cx.symbol_op(n) is .Some(o) { return .Some(Bind { k: B_OP, a: o, b: 0, c: 0 }) }
+            return .None
+        }
+        if cx.cfg.consts.len() == 0 { return .None }
         // A native operator may be replaced by the configuration.
         let module = cx.name(cx.ast.modules[cx.ctxs[at.to_u64()].module.to_u64()].name)
         if native(text) is .None { return .None }
@@ -1011,11 +1060,12 @@ priv fn Cx.symbol(mut cx: Cx, t: str, xs: Vec<u32>, n: u32) -> u32 fails { Stop 
             "ENABLED" => .En
             "[]" => .Always
             "<>" => .Event
+            "'" => .Prime
             _ => return stop(150, "Unknown operator $t at ${cx.at(n)}")?
         }
         let base = cx.kids.len()
         cx.kids.push(xs[0])
-        if op == .Unch { return cx.done(op, xs[0], 0, 0, base, 2, FL_PRIME) }
+        if op == .Unch || op == .Prime { return cx.done(op, xs[0], 0, 0, base, 2, FL_PRIME) }
         if op == .En {
             let a = cx.done(op, xs[0], 0, 0, base, 1, FL_PRIME)
             cx.ir[a.to_u64()].lvl = 1
@@ -1333,7 +1383,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
                 let text = cx.name(x.a)
                 if native(text) is .Some(t) { o = cx.native_op(t) } else {
                     // A language operator such as + or \cup.
-                    let two: u32 = if text == "~" || text == "-." || text == "SUBSET" || text == "UNION" || text == "DOMAIN" { 1 } else { 2 }
+                    let two: u32 = if text == "~" || text == "-." || text == "SUBSET" || text == "UNION" || text == "DOMAIN" || text == "ENABLED" || text == "UNCHANGED" || text == "[]" || text == "<>" || text == "'" || text == "^+" || text == "^*" || text == "^#" { 1 } else { 2 }
                     o = cx.ops.len().to_u32()
                     cx.ops.push(OpDef {
                         def: NONE, ctx: 0, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: two, nslots: two, body: 0, low: NONE,
