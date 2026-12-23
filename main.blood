@@ -54,7 +54,10 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
         cx.trees = Trees.new()
         let r = try cx.explore(a.memo)
         match move r {
-            .Ok(x) => { return x.rep.clone() }
+            .Ok(x) => {
+                cx.printed = cx.stats(x)
+                return x.rep.clone()
+            }
             .Err(e) => {
                 if e.rc != RESHAPE { fail e }
                 cx.whole.insert(cx.shapes[cx.misfit.to_u64()].path, true)
@@ -90,7 +93,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     if rep.name.len() > 0 { out.push(",\"name\":${json_str(rep.name)}") }
     if rep.msg.len() > 0 { out.push(",\"message\":${json_str(rep.msg)}") }
     out.push(",\"generated\":${cx.generated},\"distinct\":${cx.distinct},\"queue\":${cx.queue},\"depth\":${rep.depth},\"init_generated\":${rep.init_generated},\"init_distinct\":${rep.init_distinct}}\n")
-    if a.stats { out.push("slots ${cx.ns} visits ${cx.trees.visits} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}\n") }
+    if a.stats { out.push(cx.printed) }
     std.sys.Stdio.write_out(out)?
     std.os.exit(rep.rc.to_u8())
 }

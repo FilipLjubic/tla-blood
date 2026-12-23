@@ -33,6 +33,10 @@ struct Check {
     /// Bits of each slot it has ever looked at.
     reads: Vec<u32>
     grown: u32
+    /// Never skipped for not looking at what changed.
+    wide: bool
+    /// Depends on too much to be answered together with others.
+    solo: bool
 }
 
 /// One run of the search.
@@ -52,6 +56,7 @@ pub struct Run {
     kinds: Vec<u8>
     edge: u64
     inv: u64
+    implied: u64
     /// The reads of the checks are known well enough to skip those a step does not touch.
     learned: bool
     stale: bool
@@ -72,6 +77,10 @@ pub struct Run {
     view_root: u64
     view_vals: Dict
     canon: Vec<u32>
+    /// Slow answers per group of checks, compiled leaves voided, edges taken one at a time.
+    judged: Vec<u64>
+    renewed: u64
+    singly: u64
     pub rep: Report
 }
 
@@ -86,10 +95,10 @@ priv fn Run.new(memo: bool) -> Run {
         k: Kern {
             w: 1, go: Spots.new(true), ok: Spots.new(true), gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], f1: [], f2: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0 }, memo, insts: [], roots: [],
-        gslot: [], gi: [], checks: [], members: [], kinds: [], edge: 0, inv: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [],
+        gslot: [], gi: [], checks: [], members: [], kinds: [], edge: 0, inv: 0, implied: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
-        view_vals: Dict { vals: [], table: [] }, canon: [], rep: Report.new()
+        view_vals: Dict { vals: [], table: [] }, canon: [], judged: [], renewed: 0, singly: 0, rep: Report.new()
     }
 }
 
@@ -150,6 +159,12 @@ priv fn Cx.visit(mut cx: Cx, mut r: Run, id: u64) {
         }
     }
     r.cur = id
+}
+
+/// Codes of the state in `next` into `cs`.
+priv fn Cx.unpack(mut cx: Cx, mut r: Run) {
+    for i in 0..cx.ns { cx.cs[i] = ((r.next[r.s.word[i].to_u64()] >> r.s.off[i]) & field(r, i)).to_u32() }
+    r.cur = INFINITE
 }
 
 /// Packs the codes in `cs` into `next`.
@@ -286,25 +301,28 @@ priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     0
 }
 
-/// Puts checks that look at the same slots together.
-priv fn Cx.recluster(mut cx: Cx, mut r: Run) {
+/// Puts checks that look at the same slots together. `since` states were added since the last time.
+priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
+    for c in 0..r.members.len() {
+        if c >= r.judged.len() || r.judged[c] * 8 < since || r.members[c].len() == 1 { continue }
+        // Rarely seen before: its largest check goes alone.
+        let top = r.members[c][0]
+        for i in r.members[c] { if cx.breadth(r, i.to_u64()) > cx.breadth(r, top.to_u64()) { top = i } }
+        r.checks[top.to_u64()].solo = true
+    }
+    r.judged = []
     r.members = []
     r.kinds = []
     let order: Vec<u32> = Vec.from_fn(r.checks.len(), { i => i.to_u32() })
-    let size: Vec<u32> = []
-    for c in r.checks {
-        let n: u32 = 0
-        for m in c.reads { if m != 0 { n += 1 } }
-        size.push(n)
-    }
+    let size: Vec<u32> = Vec.from_fn(r.checks.len(), { i => cx.breadth(r, i) })
     if r.learned { order.sort_by({ a, b => if size[a.to_u64()] > size[b.to_u64()] { .Less } else if size[a.to_u64()] < size[b.to_u64()] { .Greater } else { .Equal } }) }
     let sums: Vec<Vec<u32>> = []
     for i in order {
         let kind = r.checks[i.to_u64()].kind
         let to = INFINITE
-        if r.learned && (kind == INVARIANT || kind == CONSTRAINT) {
+        if r.learned && (kind == INVARIANT || kind == CONSTRAINT) && !r.checks[i.to_u64()].solo {
             for c in 0..r.members.len() {
-                if to != INFINITE || r.kinds[c] != kind { continue }
+                if to != INFINITE || r.kinds[c] != kind || r.checks[r.members[c][0].to_u64()].solo { continue }
                 let inside = true
                 for s in 0..cx.ns { if r.checks[i.to_u64()].reads[s] & ~sums[c][s] != 0 { inside = false } }
                 if inside { to = c }
@@ -325,9 +343,11 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run) {
     }
     r.edge = 0
     r.inv = 0
+    r.implied = 0
     r.k.ok = Spots.new(r.s.exact)
     for c in 0..r.members.len() {
         if r.kinds[c] == INVARIANT { r.inv = r.inv | 1u64 << c } else { r.edge = r.edge | 1u64 << c }
+        if r.kinds[c] == IMPLIED { r.implied = r.implied | 1u64 << c }
         // The first violated invariant is the one to report.
         r.members[c].sort()
         let _ = r.k.ok.add(c.to_u32())
@@ -335,8 +355,16 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run) {
     r.stale = true
 }
 
+/// How many bits check `i` looks at.
+priv fn Cx.breadth(cx: Cx, r: Run, i: u64) -> u32 {
+    let n: u32 = 0
+    for s in 0..cx.ns { if r.checks[i].reads[s] != 0 { n += r.s.width[s] } }
+    n
+}
+
 /// Voids all compiled leaves.
 priv fn Run.renew(mut r: Run) {
+    r.renewed += 1
     r.stale = false
     r.epoch += 1
     r.k.rec.truncate(1)
@@ -367,11 +395,11 @@ priv fn Cx.note(mut cx: Cx, mut r: Run, i: u64) {
             grown = true
         }
     }
-    if grown && r.learned {
+    if grown && r.learned && !r.checks[i].wide {
         r.stale = true
         r.checks[i].grown += 1
         // Give up on a check that keeps finding new places to look.
-        if r.checks[i].grown > 4 { for s in 0..cx.ns { r.checks[i].reads[s] = ALL } }
+        if r.checks[i].grown > 4 { r.checks[i].wide = true }
     }
 }
 
@@ -420,7 +448,7 @@ priv fn Cx.settled(cx: Cx, r: Run, beside: bool) -> bool {
 priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool) -> u8 {
     let res: u8 = 0
     for i in r.members[c].clone() {
-        if !beside && r.learned {
+        if !beside && r.learned && !r.checks[i.to_u64()].wide {
             let touched = false
             for j in 0..n {
                 let s = cx.trees.lv[p + 3 * j].to_u64()
@@ -470,6 +498,8 @@ priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
 priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { Stop } {
     let keep = r.memo && !beside
     let kind = r.kinds[c]
+    while r.judged.len() <= c { r.judged.push(0) }
+    r.judged[c] += 1
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for i in r.members[c].clone() {
         let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
@@ -500,17 +530,32 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
 /// Adds the batch to the reached states and checks the new ones. False: a violation was found.
 priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let first = r.s.n
+    let w = r.s.w
     r.s.take(mut r.b, r.p.n)
     r.p.n = 0
     let at: u64 = 0
     while at < r.b.fresh.len() {
-        let (i, c) = settle(r.k, r.s.data, first, mut r.b.fresh, at)
+        let (i, c) = settle(r.k, r.s.data[first * w..r.s.data.len()], mut r.b.fresh, at)
         if i >= r.b.fresh.len() { break }
         at = i
         cx.visit(mut r, first + i)
-        for j in 0..r.s.w { r.next[j] = r.s.data[(first + i) * r.s.w + j] }
+        for j in 0..w { r.next[j] = r.s.data[(first + i) * w + j] }
         if !cx.judge(mut r, c, false)? { return false }
         r.b.fresh[i] = r.b.fresh[i] & (r.b.fresh[i] - 1)
+    }
+    if r.p.o == 0 { return true }
+    let from = r.b.need.len() - r.p.o
+    let left: Vec<u64> = Vec.from_fn(r.p.o, { i => r.b.need[from + i] })
+    r.p.o = 0
+    at = 0
+    while at < left.len() {
+        let (i, c) = settle(r.k, r.b.v[from * w..r.b.v.len()], mut left, at)
+        if i >= left.len() { break }
+        at = i
+        for j in 0..w { r.next[j] = r.b.v[(from + i) * w + j] }
+        cx.unpack(mut r)
+        if !cx.judge(mut r, c, false)? { return false }
+        left[i] = left[i] & (left[i] - 1)
     }
     true
 }
@@ -529,9 +574,12 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 {
     let count = cx.trees.lv[at].to_u64()
     r.k.rec.push(count)
     r.k.rec.push(0)
+    r.k.rec.push(0)
     let m: u64 = 0
+    let o: u64 = 0
     let care = r.keyed
     let places: Vec<u64> = []
+    let outer: Vec<u64> = []
     let p = at + LEAD
     let kw: Vec<u64> = Vec.filled(r.s.w, 0)
     let sw: Vec<u64> = Vec.filled(r.s.w, 0)
@@ -557,7 +605,9 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 {
         // A step to the state itself is found already.
         if !same || r.pair {
             let need = cx.needs(mut r, p, n)
-            if need & (OUT | r.edge) != 0 { care = true }
+            // Outside the model and no action property to look at: only invariants matter.
+            let outside = need & OUT != 0 && need & r.implied == 0
+            if outside { need = need & r.inv } else if need & (OUT | r.edge) != 0 { care = true }
             let from = r.k.rec.len()
             r.k.rec.push(need)
             if one {
@@ -575,13 +625,22 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 {
                     r.k.rec[from + 2] += 1
                 }
             }
-            m += 1
+            if !outside { m += 1 } else {
+                if need != 0 {
+                    for i in from..r.k.rec.len() { outer.push(r.k.rec[i]) }
+                    o += 1
+                }
+                r.k.rec.truncate(from)
+                if one { let _ = places.pop() ?? 0 }
+            }
         }
         for j in 0..n { r.wr[cx.trees.lv[p + 3 * j].to_u64()] = 0 }
         p += 3 * n
     }
+    for x in outer { r.k.rec.push(x) }
     if care { for x in places { r.k.rec.push(x) } }
     r.k.rec[start + 1] = if care { m | CARE } else { m }
+    r.k.rec[start + 2] = o
     for (e, _) in path { if e.to_u64() < cx.ns { r.fix[e.to_u64()] = 0 } }
     cx.trees.lv[at + 1] = start.to_u32()
     cx.trees.lv[at + 2] = r.epoch
@@ -591,19 +650,21 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 {
 /// Takes the successors in compiled leaf `a` one at a time. False: a violation was found.
 priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
     let one = r.s.exact
+    r.singly += 1
     let m = r.k.rec[a + 1] & ~CARE
+    let o = r.k.rec[a + 2]
     let care = r.k.rec[a + 1] & CARE != 0
     let base = r.p.id * r.s.w
     r.p.gen += r.k.rec[a]
     r.p.any = r.p.any | r.k.rec[a]
-    let q = a + 2
-    for i in 0..m {
+    let q = a + 3
+    for i in 0..m + o {
         let need = r.k.rec[q]
         for j in 0..r.s.w { r.next[j] = r.s.data[base + j] }
         let place: u64 = 0
         if one {
             r.next[0] = r.next[0] & r.k.rec[q + 1] | r.k.rec[q + 2]
-            if care { place = r.k.rec[a + 2 + 3 * m + i] }
+            if care && i < m { place = r.k.rec[a + 3 + 3 * (m + o) + i] }
             q += 3
         } else {
             place = r.k.rec[q + 1]
@@ -615,17 +676,24 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
                 q += 3
             }
         }
+        if (i >= m || need & OUT == 0) && r.p.n + r.p.o == r.b.need.len() {
+            let next = r.next.clone()
+            if !cx.flush(mut r)? { return false }
+            r.next = move next
+        }
+        if i >= m {
+            r.p.o += 1
+            let n = r.b.need.len() - r.p.o
+            for j in 0..r.s.w { r.b.v[n * r.s.w + j] = r.next[j] }
+            r.b.need[n] = need
+            continue
+        }
         let ok = need & OUT == 0
         for c in 0..r.members.len() {
             if !ok { break }
             if need >> c & 1 != 0 && (r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == CONSTRAINT) { ok = cx.passes(mut r, c, place)? }
         }
         if ok {
-            if r.p.n == r.b.need.len() {
-                let next = r.next.clone()
-                if !cx.flush(mut r)? { return false }
-                r.next = move next
-            }
             let (lo, hi) = if r.keyed { cx.key(mut r, place)? } else if r.s.exact { (0u64, 0u64) } else { r.hash_next() }
             let n = r.p.n
             for j in 0..r.s.w { r.b.v[n * r.s.w + j] = r.next[j] }
@@ -767,7 +835,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.sp0 = cx.sp
     r.insts = cx.plan.next.clone()
     r.roots = Vec.from_fn(r.insts.len(), { _ => cx.trees.root() })
-    cx.recluster(mut r)
+    cx.recluster(mut r, INFINITE)
     cx.level = 1
     for i in 0..total {
         for j in 0..cx.ns { cx.cs[j] = codes[i * cx.ns + j] }
@@ -804,7 +872,7 @@ priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     }
     for a in cx.plan.implied { all.push((IMPLIED, NONE, a)) }
     for (kind, name, act) in all {
-        r.checks.push(Check { act, root: cx.trees.root(), kind, name, reads: Vec.filled(cx.ns, 0), grown: 0 })
+        r.checks.push(Check { act, root: cx.trees.root(), kind, name, reads: Vec.filled(cx.ns, 0), grown: 0, wide: false, solo: false })
     }
 }
 
@@ -822,7 +890,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     }
     cx.pack(mut r)
     let ok = true
-    for c in 0..r.members.len() { if ok && r.kinds[c] == CONSTRAINT { ok = cx.judge(mut r, c, false)? } }
+    for c in 0..r.members.len() { if ok && r.kinds[c] == CONSTRAINT { ok = r.k.ok.find(c, r.next) != 0 || cx.judge(mut r, c, false)? } }
     let new = true
     if ok {
         let (lo, hi) = if r.keyed { cx.key_here(mut r)? } else if r.s.exact { (0u64, 0u64) } else { r.hash_next() }
@@ -836,7 +904,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     }
     if !new { return true }
     for c in 0..r.members.len() {
-        if r.kinds[c] == INVARIANT && !cx.judge(mut r, c, false)? {
+        if r.kinds[c] == INVARIANT && r.k.ok.find(c, r.next) == 0 && !cx.judge(mut r, c, false)? {
             r.rep.msg = "Invariant ${r.rep.name} is violated by the initial state"
             r.rep.init_generated = cx.generated
             cx.distinct = r.s.n
@@ -851,6 +919,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let lo: u64 = 0
     let hi = r.s.n
     let mark: u64 = 1
+    let since: u64 = 0
     r.rep.depth = if hi > 0 { 1 } else { 0 }
     while lo < hi {
         cx.level = r.rep.depth
@@ -865,9 +934,10 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 if r.p.id == mark {
                     if mark == 1 { cx.regroup(mut r) } else {
                         r.learned = r.memo
-                        cx.recluster(mut r)
+                        cx.recluster(mut r, r.s.n - since)
+                        since = r.s.n
                     }
-                    mark *= 64
+                    mark = if mark == 1 { 2048 } else { mark * 8 }
                 }
                 if r.stale { r.renew() }
                 if r.p.id == hi { break }
@@ -884,7 +954,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             if code == GO_FULL {
                 let spot = r.spot()
                 let a = r.k.go.find(spot, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w])
-                if r.k.rec[a + 1] > r.b.need.len() {
+                if r.k.rec[a + 1] + r.k.rec[a + 2] > r.b.need.len() {
                     let fine = try cx.edges(mut r, a)
                     if !cx.outcome(mut r, fine)? { return cx.stopped(mut r) }
                     r.p.j += 1
@@ -930,4 +1000,21 @@ priv fn Cx.outcome(mut cx: Cx, mut r: Run, move x: Result<bool, Stop>) -> bool f
 priv fn Cx.stopped(mut cx: Cx, mut r: Run) -> bool {
     r.rep.depth += 1
     false
+}
+
+/// Counters for tuning.
+pub fn Cx.stats(cx: Cx, r: Run) -> str {
+    let out: str = "slots ${cx.ns} words ${r.s.w} visits ${cx.trees.visits} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}"
+    out.push(" caches ${r.k.go.of.len()} (${r.k.go.cells.len()} cells) renewed ${r.renewed} singly ${r.singly} groups ${r.gslot.len()} of ${r.insts.len()}; checks")
+    for c in 0..r.members.len() {
+        let bits: u32 = 0
+        for s in 0..cx.ns {
+            let all: u32 = 0
+            for i in r.members[c] { all = all | r.checks[i.to_u64()].reads[s] }
+            if all != 0 { bits += r.s.width[s] }
+        }
+        out.push(" ${r.kinds[c]}:${r.members[c].len()}x${bits}b=${if c < r.judged.len() { r.judged[c] } else { 0u64 }}")
+    }
+    out.push("\n")
+    out
 }

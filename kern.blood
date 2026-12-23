@@ -202,8 +202,9 @@ pub struct Kern {
     pub gbase: Vec<u64>
     pub disp: Vec<u32>
     pub lists: Vec<u32>
-    /// Compiled leaves: successors generated, different ones | CARE, and for each of those
-    /// (checks, keep, set) with one-word states, otherwise (checks, leaf place, words, (word, keep, set)..).
+    /// Compiled leaves: successors generated, different ones | CARE, how many more are outside the model
+    /// but still need checks, and for each of all those (checks, keep, set) with one-word states,
+    /// otherwise (checks, leaf place, words, (word, keep, set)..).
     pub rec: Vec<u64>
     /// Factors of the state hash, two per word.
     pub f1: Vec<u64>
@@ -220,8 +221,9 @@ pub struct Pos {
     pub gen: u64
     /// `gen` when the current state was started.
     pub gen0: u64
-    /// States in the batch.
+    /// States in the batch, and states outside the model at its far end.
     pub n: u64
+    pub o: u64
 }
 
 /// Successors waiting to be looked up.
@@ -257,7 +259,7 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
     let cells = k.go.cells.view_of()
     let rec = k.rec.view_of()
     let ng = gs.len()
-    let cap = bn.len()
+    let cap = bn.len() - p.o
     let n = p.n
     let gen = p.gen
     let any = p.any
@@ -285,18 +287,25 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
                 }
                 let r = cells[at + 1]
                 let m = rec[r + 1]
-                if n + m > cap {
+                let o = rec[r + 2]
+                if n + m + o > cap {
                     code = GO_FULL
                     break
                 }
                 gen += rec[r]
                 any = any | rec[r]
-                let q = r + 2
+                let q = r + 3
                 for _ in 0..m {
                     bn[n] = rec[q]
                     bv[n] = (s & rec[q + 1]) | rec[q + 2]
                     bp[n] = id.to_u32()
                     n += 1
+                    q += 3
+                }
+                for _ in 0..o {
+                    cap -= 1
+                    bn[cap] = rec[q]
+                    bv[cap] = (s & rec[q + 1]) | rec[q + 2]
                     q += 3
                 }
                 j += 1
@@ -316,6 +325,7 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
         p.gen0 = gen
     }
     p.n = n
+    p.o = bn.len() - cap
     p.gen = gen
     p.any = any
     p.g = g
@@ -370,12 +380,13 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
                 if !same { return GO_SPOT }
                 let r = cells[c + np]
                 let m = rec[r + 1]
-                if p.n + m > cap { return GO_FULL }
+                let o = rec[r + 2]
+                if p.n + p.o + m + o > cap { return GO_FULL }
                 p.gen += rec[r]
                 p.any = p.any | rec[r]
-                let q = r + 2
-                for _ in 0..m {
-                    let n = p.n
+                let q = r + 3
+                for i in 0..m + o {
+                    let n = if i < m { p.n } else { cap - 1 - p.o }
                     b.need[n] = rec[q]
                     b.par[n] = p.id.to_u32()
                     let nw = rec[q + 2]
@@ -394,7 +405,7 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
                     }
                     b.lo[n] = lo2
                     b.hi[n] = hi2
-                    p.n += 1
+                    if i < m { p.n += 1 } else { p.o += 1 }
                 }
                 p.j += 1
             }
@@ -566,11 +577,11 @@ pub fn Space.clear_table(mut s: Space, n: u64) {
     s.table = Vec.filled(if s.exact { size } else { 2 * size }, 0)
 }
 
-/// Looks up the checks of new states from number `from` of `fresh` on. Stops at the first one whose
+/// Looks up the checks of the states in `data` from number `from` on. Stops at the first one whose
 /// cache has no answer: (index, check).
 @inline(never)
 @overflow(wrap)
-pub fn settle(k: Kern, data: [u64], first: u64, mut fresh: [u64], from: u64) -> (u64, u64) {
+pub fn settle(k: Kern, data: [u64], mut fresh: [u64], from: u64) -> (u64, u64) {
     let w = k.w
     let hot = k.ok.hot.view_of()
     let cells = k.ok.cells.view_of()
@@ -579,12 +590,12 @@ pub fn settle(k: Kern, data: [u64], first: u64, mut fresh: [u64], from: u64) -> 
         while need != 0 {
             let c = need.trailing_zeros()
             if k.ok.one {
-                let key = data[first + i] & hot[4 * c] | TOP
+                let key = data[i] & hot[4 * c] | TOP
                 if cells[hot[4 * c + 1] + 2 * (spread(key) >> hot[4 * c + 2])] != key {
                     fresh[i] = need
                     return (i, c)
                 }
-            } else if k.ok.find(c, data[(first + i) * w..(first + i + 1) * w]) == 0 {
+            } else if k.ok.find(c, data[i * w..(i + 1) * w]) == 0 {
                 fresh[i] = need
                 return (i, c)
             }
