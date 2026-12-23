@@ -302,16 +302,30 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
             }
             return
         }
-        if x.op == .Any && x.lvl > 1 {
+        if x.op == .If && x.lvl > 1 && cx.ir[x.a.to_u64()].lvl <= 1 && cx.ir[x.a.to_u64()].fl & (FL_IMPURE | FL_RAND) == 0 && out.len() + 2 <= most {
+            let more = left.clone()
+            more.push(Part { node: x.b, size: p.size, fp: p.fp, item: NONE })
+            cx.push_tests(x.a, p.size, p.fp, mut more)
+            cx.split_parts(done, more, most, of, mut out)?
+            left.push(Part { node: x.c, size: p.size, fp: p.fp, item: NONE })
+            cx.ir.push(Ir { op: .Not, lvl: cx.ir[x.a.to_u64()].lvl, fl: cx.ir[x.a.to_u64()].fl, a: x.a, b: 0, c: 0 })
+            cx.low.push(0)
+            left.push(Part { node: cx.ir.len().to_u32() - 1, size: p.size, fp: p.fp, item: NONE })
+            continue
+        }
+        // With a view the instances cannot be grouped, so that many small ones are not worth it.
+        if x.op == .Any && x.lvl > 1 && (cx.plan.view.node == NONE) {
             if cx.fixed_binder(x, p.fp)? {
                 let frames = cx.spread_first(x, p.fp, p.size)?
                 if out.len() + frames.len() <= most {
                     let n = cx.fewer(p.node)
+                    cx.within_any += 1
                     for f in frames {
                         let more = left.clone()
                         more.push(Part { node: n, size: p.size, fp: f, item: NONE })
                         cx.split_parts(rebound(done, p.fp, f), more, most, of, mut out)?
                     }
+                    cx.within_any -= 1
                     return
                 }
             }
@@ -559,6 +573,19 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, of: Act, kind: u8, n
     out.push(Act { node: n, size, fp, place: of.place, elem: of.elem, from: 0, n: 0, cells: NONE })
 }
 
+/// Whether `n` is nothing but a tuple of variables, which go into `out`.
+priv fn Cx.just_vars(cx: Cx, n: u32, mut out: Vec<u32>) -> bool {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Var {
+        out.push(x.a)
+        return true
+    }
+    if x.op == .Call && x.c == 0 { return cx.just_vars(cx.ops[x.a.to_u64()].body, mut out) }
+    if x.op != .Tuple { return false }
+    for i in 0..x.b.to_u64() { if !cx.just_vars(cx.xs[x.a.to_u64() + i], mut out) { return false } }
+    true
+}
+
 /// One conjunct of the specification formula.
 priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
     let x = cx.ir[n.to_u64()]
@@ -667,7 +694,11 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     for i in cons { cx.plan.constraints.push(cx.root(i)?.0) }
     let acons = cx.cfg.act_constraints.clone()
     for i in acons { cx.plan.act_constraints.push(cx.root(i)?.0) }
-    if cx.cfg.view != NONE { cx.plan.view = cx.root(cx.cfg.view)?.0 }
+    if cx.cfg.view != NONE {
+        cx.plan.view = cx.root(cx.cfg.view)?.0
+        let vars: Vec<u32> = []
+        if cx.just_vars(cx.plan.view.node, mut vars) { cx.plan.view_vars = move vars }
+    }
     if cx.cfg.symmetry != NONE {
         let (a, _) = cx.root(cx.cfg.symmetry)?
         let v = cx.evalf(a.node, a.fp)?

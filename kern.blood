@@ -220,6 +220,9 @@ pub struct Kern {
     pub from: u64
     /// Lists of check groups: how many invariants, how many in all, then the groups, invariants first.
     pub needs: Vec<u32>
+    /// The bits of each word that tell states apart, when that is not all of them.
+    pub viewed: bool
+    pub vm: Vec<u64>
     /// Factors of the state hash, two per word.
     pub f1: Vec<u64>
     pub f2: Vec<u64>
@@ -409,7 +412,7 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
 /// Expands states of several words until something needs attention.
 @inline(never)
 pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
-    if k.nap { gen_n_as(k, data, dead, mut p, mut b, true) } else { gen_n_as(k, data, dead, mut p, mut b, false) }
+    if k.nap { gen_n_as(k, data, dead, mut p, mut b, true, false) } else if k.viewed { gen_n_as(k, data, dead, mut p, mut b, false, true) } else { gen_n_as(k, data, dead, mut p, mut b, false, false) }
 }
 
 /// Takes over what is known about the steps of the state that comes next.
@@ -424,8 +427,9 @@ priv fn wake(k: Kern, mut p: Pos) {
 
 @inline(always)
 @overflow(wrap)
-priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap: bool) -> u32 {
+priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap: bool, view: bool) -> u32 {
     let w = k.w
+    let vm = k.vm.view_of()
     let gw = k.gword.view_of()
     let gs = k.gshift.view_of()
     let gm = k.gmask.view_of()
@@ -447,8 +451,9 @@ priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap
         let lo: u64 = 0
         let hi: u64 = 0
         for i in 0..w {
-            lo += s[i] * f1[i]
-            hi += s[i].rotate_left(32) * f2[i]
+            let x = if view { s[i] & vm[i] } else { s[i] }
+            lo += x * f1[i]
+            hi += x.rotate_left(32) * f2[i]
         }
         if nap { wake(k, mut p) }
         while p.g < ng {
@@ -501,6 +506,10 @@ priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap
                         let old = s[x]
                         let new = (old & rec[q + 1]) | rec[q + 2]
                         b.v[n * w + x] = new
+                        if view {
+                            old = old & vm[x]
+                            new = new & vm[x]
+                        }
                         lo2 += (new - old) * f1[x]
                         hi2 += (new.rotate_left(32) - old.rotate_left(32)) * f2[x]
                         q += 3
