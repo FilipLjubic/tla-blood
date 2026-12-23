@@ -114,6 +114,7 @@ pub struct Run {
     has_possible: bool
     pub possible_hits: Vec<u64>
     possible_roots: Vec<u64>
+    pub safety: SafetyMon
     pub rep: Report
 }
 
@@ -133,7 +134,7 @@ priv fn Run.new(memo: bool) -> Run {
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
-        has_possible: false, possible_hits: [], possible_roots: [], rep: Report.new()
+        has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), rep: Report.new()
     }
 }
 
@@ -911,8 +912,9 @@ priv fn note_edges(b: Batch, n: u64, mut first: Vec<u32>, mut to: Vec<u32>) {
 priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let first = r.s.n
     let w = r.s.w
-    r.s.take(mut r.b, r.p.n)
-    if r.record { note_edges(r.b, r.p.n, mut r.first, mut r.to) }
+    let n_batch = r.p.n
+    r.s.take(mut r.b, n_batch)
+    if r.record { note_edges(r.b, n_batch, mut r.first, mut r.to) }
     r.p.n = 0
     let i: u64 = 0
     let j: u64 = 0
@@ -926,6 +928,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if !cx.judge(mut r, r.k.needs[(r.b.fresh[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
         j += 1
     }
+    if r.safety.active && !cx.safety_batch(mut r, n_batch)? { return false }
     if r.p.o == 0 { return true }
     let from = r.b.need.len() - r.p.o
     let left: Vec<u64> = Vec.from_fn(r.p.o, { x => r.b.need[from + x] })
@@ -1536,6 +1539,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     }
     r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0 || r.has_possible
     r.record = cx.plan.live.len() > 0
+    cx.init_safety(mut r)?
     cx.layout(mut r)
     r.s.clear_table(total)
     cx.grows = []
@@ -1629,6 +1633,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             return false
         }
     }
+    if r.safety.active && !cx.safety_init(mut r, r.s.n - 1)? { return false }
     true
 }
 
