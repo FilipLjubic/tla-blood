@@ -10,7 +10,7 @@ const LOT_BITS: u32 = 6
 
 /// States that a round has for each worker, at least and at most; pieces that makes; states of a piece at least.
 const LEAST: u64 = 256
-const MOST: u64 = 16384
+const MOST: u64 = 4096
 const SHARE: u64 = 6
 const PIECE: u64 = 64
 
