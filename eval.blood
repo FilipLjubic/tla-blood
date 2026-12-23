@@ -2928,7 +2928,7 @@ priv fn Cx.with_entry(mut cx: Cx, f: u64, i: u64, y: u64) -> u64 fails { Stop } 
         let z = cx.canon(y)?
         return cx.v.except(f, i, z)?
     }
-    let key = cx.v.canon(i)?
+    let key = if i & 7 < T_OBJ || (i & 7 == T_OBJ && cx.v.objs[i >> 3].kind < O_SUBSET) { i } else { cx.v.canon(i)? }
     cx.patches.push(Patch { base: f, key, val: y })
     lazy(2, cx.patches.len().to_u32() - 1)
 }
@@ -2953,7 +2953,27 @@ priv fn Cx.update(mut cx: Cx, f: u64, at: u64, k: u64, len: u64, fp: u64) -> u64
         }
         return cx.eval(cx.xs[at + 2], fp)?
     }
-    let i = cx.evalc(cx.xs[at + 3 + k], fp)?
+    let kn = cx.xs[at + 3 + k]
+    let i = cx.evalc_r(kn, fp)
+    if i == UNDEF { fail cx.v.take_err() }
+    if f & 7 == T_LAZY && lazy_kind(f) < 2 && !cx.is_bits(f) {
+        let sh = cx.shapes[lazy_id(f)]
+        if !sh.leaf {
+            let idx = cx.v.find_key_fast(cx.v.objs[sh.proto >> 3], i)
+            if idx < 0xffff_ffff_ffff_fffe {
+                if idx == INFINITE { return f }
+                let needs_old = k + 1 < len || cx.xs[at + 1] != NONE
+                let old = if needs_old {
+                    let r = cx.shape_value_r(sh.first + idx.to_u32(), lazy_kind(f) == 1)
+                    if r == UNDEF { fail cx.v.take_err() }
+                    r
+                } else { UNDEF }
+                let y = cx.update(old, at, k + 1, len, fp)?
+                cx.patches.push(Patch { base: f, key: i, val: y })
+                return lazy(2, cx.patches.len().to_u32() - 1)
+            }
+        }
+    }
     let d = cx.domain(f)?
     if !cx.has_key(d, i)? { return f }
     let needs_old = k + 1 < len || cx.xs[at + 1] != NONE

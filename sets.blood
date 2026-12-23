@@ -191,19 +191,27 @@ pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
     let ord_len = cx.unis[u].order.len()
     if ord_len == 0 { return cx.v.empty_set }
     let nslots = cx.places[p].slots.len()
-    if nslots <= 3 && cx.v.in_scratch == 0 {
-        let w0 = cx.cs[3 * cx.places[p].slots[0].to_u64() + part].to_u64()
-        let w1 = if nslots > 1 { cx.cs[3 * cx.places[p].slots[1].to_u64() + part].to_u64() } else { 0u64 }
-        let w2 = if nslots > 2 { cx.cs[3 * cx.places[p].slots[2].to_u64() + part].to_u64() } else { 0u64 }
-        if (w0 | w1 | w2) == 0 { return cx.v.empty_set }
+    if nslots <= 6 && cx.v.in_scratch == 0 {
+        let slots = cx.places[p].slots.view_of()
+        let cs = cx.cs.view_of()
+        let w0 = cs[3 * slots[0].to_u64() + part].to_u64()
+        let w1 = if nslots > 1 { cs[3 * slots[1].to_u64() + part].to_u64() } else { 0u64 }
+        let w2 = if nslots > 2 { cs[3 * slots[2].to_u64() + part].to_u64() } else { 0u64 }
+        let w3 = if nslots > 3 { cs[3 * slots[3].to_u64() + part].to_u64() } else { 0u64 }
+        let w4 = if nslots > 4 { cs[3 * slots[4].to_u64() + part].to_u64() } else { 0u64 }
+        let w5 = if nslots > 5 { cs[3 * slots[5].to_u64() + part].to_u64() } else { 0u64 }
+        let k1 = w0 | (w1 << 32)
+        let k2 = w2 | (w3 << 32)
+        let k3 = w4 | (w5 << 32)
+        if (k1 | k2 | k3) == 0 { return cx.v.empty_set }
         if cx.v.set_cache.len() == 0 {
-            cx.v.set_cache = Vec.filled(16384, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+            cx.v.set_cache = Vec.filled(4096, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
         }
         let tag = (u << 1) | 0x8000_0000_0000_0000
         let k0 = ord_len
-        let h = mix(mix(mix(mix(tag, k0), w0), w1), w2) & 16383
+        let h = mix(mix(mix(mix(tag, k0), k1), k2), k3) & 4095
         let e = cx.v.set_cache[h]
-        if e.tag == tag && e.k0 == k0 && e.k1 == w0 && e.k2 == w1 && e.k3 == w2 { return e.val }
+        if e.tag == tag && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 && e.k3 == k3 { return e.val }
         let base = cx.v.tmp.len()
         let ord = cx.unis[u].order.view_of()
         let vals = cx.unis[u].dict.vals.view_of()
@@ -222,17 +230,16 @@ pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
                 if hit { cx.v.tmp.push(vals[id.to_u64()]) }
             }
         } else {
-            let b0 = w0.to_u32()
-            let b1 = w1.to_u32()
-            let b2 = w2.to_u32()
+            let ws: [u32; 6] = [w0.to_u32(), w1.to_u32(), w2.to_u32(), w3.to_u32(), w4.to_u32(), w5.to_u32()]
             for i in 0..ord_len {
                 let id = ord[i]
-                let hit = if id < 31 { (b0 >> id) & 1 != 0 } else if id < 62 { (b1 >> (id - 31)) & 1 != 0 } else { (b2 >> (id - 62)) & 1 != 0 }
-                if hit { cx.v.tmp.push(vals[id.to_u64()]) }
+                let ch = id / 31
+                let sh = id - ch * 31
+                if (ws[ch.to_u64()] >> sh) & 1 != 0 { cx.v.tmp.push(vals[id.to_u64()]) }
             }
         }
         let r = cx.v.mk_sorted_set(base)
-        cx.v.set_cache[h] = Memo4 { tag, k0, k1: w0, k2: w1, k3: w2, val: r }
+        cx.v.set_cache[h] = Memo4 { tag, k0, k1, k2, k3, val: r }
         return r
     }
     let slots = cx.places[p].slots.view_of()
@@ -245,7 +252,9 @@ pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
     let vals = cx.unis[u].dict.vals.view_of()
     for i in 0..ord_len {
         let id = ord[i]
-        if (cs[3 * slots[id.to_u64() / CHUNK].to_u64() + part] >> (id % 31)) & 1 != 0 {
+        let ch = id / 31
+        let sh = id - ch * 31
+        if (cs[3 * slots[ch.to_u64()].to_u64() + part] >> sh) & 1 != 0 {
             cx.v.tmp.push(vals[id.to_u64()])
         }
     }
