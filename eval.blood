@@ -1818,7 +1818,22 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         .Lam => closure_val(x.a, cx.frame_up(x.b, fp))
         .SubEq => {
             let a = cx.eval(x.a, fp)?
-            let b = cx.eval(x.b, fp)?
+            let (sp, base) = (cx.sp, cx.v.tmp.len())
+            let whole = try cx.eval(x.b, fp)
+            let b = match move whole {
+                .Ok(s) => s
+                .Err(e) => {
+                    // The set on the right cannot be listed, for example {n \in Nat : n > 0}.
+                    if e.rc != 75 { fail e }
+                    cx.sp = sp
+                    cx.v.tmp.truncate(base)
+                    let s = cx.as_set(a)?
+                    let c = cx.v.explicit(s)?
+                    if cx.v.set_len(c) == 0 && !cx.is_in_structural(x.b, fp) { fail e }
+                    for i in 0..cx.v.set_len(c) { if !cx.is_in_node(cx.v.set_at(c, i), x.b, fp)? { return vbool(false) } }
+                    return vbool(true)
+                }
+            }
             if cx.is_bits(a) || cx.is_bits(b) { return vbool(cx.within(a, b)?) }
             let c = cx.as_set(a)?
             let d = cx.as_set(b)?

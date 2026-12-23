@@ -21,6 +21,9 @@ pub struct Uni {
     pub chunks: u64
     /// Some shape that uses it.
     pub shape: u32
+    /// How often a set was compared with another one, and with how many different ones.
+    asked: u64
+    made: u64
 }
 
 /// Where one set is kept.
@@ -115,7 +118,7 @@ pub fn Cx.new_place(mut cx: Cx, shape: u32, path: u64) -> u32 {
     let u = cx.uni_at.get_cloned(path) ?? NONE
     if u == NONE {
         u = cx.unis.len().to_u32()
-        cx.unis.push(Uni { dict: Dict { vals: [], table: Vec.filled(16, 0) }, order: [], places: [], chunks: 2, shape })
+        cx.unis.push(Uni { dict: Dict { vals: [], table: Vec.filled(16, 0) }, order: [], places: [], chunks: 2, shape, asked: 0, made: 0 })
         cx.uni_at.insert(path, u)
     }
     let p = cx.places.len().to_u32()
@@ -396,6 +399,7 @@ pub fn Cx.within(mut cx: Cx, a: u64, b: u64) -> bool fails { Stop } {
         return true
     }
     let r = cx.as_set(b)?
+    if cx.unis[u].made > 64 && cx.unis[u].made * 2 > cx.unis[u].asked && r & 7 == T_OBJ && cx.v.objs[r >> 3].kind == O_SET { return cx.within_once(p, u, part_of(a), r)? }
     let c = cx.outside(u, r)?
     for i in 0..cx.cands[c].list.len() {
         let e = cx.cands[c].list[i]
@@ -406,6 +410,28 @@ pub fn Cx.within(mut cx: Cx, a: u64, b: u64) -> bool fails { Stop } {
     }
     let mask = cx.cands[c].mask.clone()
     cx.read_known(p, part_of(a), mask)
+    true
+}
+
+/// Whether the set at place `p` is within the listed set `r`, which is not likely to come back.
+priv fn Cx.within_once(mut cx: Cx, p: u64, u: u64, part: u64, r: u64) -> bool fails { Stop } {
+    let mask: Vec<u32> = Vec.filled(cx.unis[u].chunks, 0)
+    for c in 0..mask.len() {
+        let n = cx.known(u, c)
+        mask[c] = if n >= 31 { 0x7fff_ffff } else { (1u32 << n) - 1 }
+    }
+    for i in 0..cx.v.set_len(r) {
+        let e = cx.unis[u].dict.find(cx.v.set_at(r, i))
+        if e != NONE { mask[e.to_u64() / CHUNK] = mask[e.to_u64() / CHUNK] & ~(1u32 << (e % 31)) }
+    }
+    for i in 0..cx.unis[u].order.len() {
+        let e = cx.unis[u].order[i]
+        if mask[e.to_u64() / CHUNK] >> (e % 31) & 1 != 0 && cx.peek(p, e, part) {
+            let _ = cx.has_elem(p, e, part)
+            if !cx.v.member(cx.elem_value(u, e), r)? { return false }
+        }
+    }
+    cx.read_known(p, part, mask)
     true
 }
 
@@ -653,7 +679,9 @@ priv fn Cx.sort_out(mut cx: Cx, c: u64, how: Vec<u8>) {
 priv fn Cx.outside(mut cx: Cx, u: u64, b: u64) -> u64 fails { Stop } {
     let c = cx.cands_at([1, b, u], u)
     let n = cx.unis[u].dict.vals.len()
+    cx.unis[u].asked += 1
     if cx.cands[c].seen == n { return c }
+    if cx.cands[c].seen == 0 { cx.unis[u].made += 1 }
     let how: Vec<u8> = []
     for i in cx.cands[c].seen..n {
         let r = try cx.v.member(cx.unis[u].dict.vals[i], b)

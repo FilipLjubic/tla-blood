@@ -1358,7 +1358,7 @@ priv fn add_n(
 pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
     b.fresh.clear()
     let unit: u64 = if s.exact { 1 } else { 2 }
-    while (s.n + n) * 2 * unit > s.table.len() { s.grow() }
+    while s.crowded(n) { s.grow() }
     let more = if s.exact {
         let mask = s.table.len() - 1
         add1(mut s.table, mask, s.shift, b.v, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
@@ -1369,12 +1369,22 @@ pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
     s.n += more
 }
 
-/// Four times the table.
+/// Words from which on a table takes less room at the price of longer searches.
+const ROOMY: u64 = 1 << 24
+
+/// Whether `n` more states would fill more than half of the table, or two thirds of a big one.
+priv fn Space.crowded(s: Space, n: u64) -> bool {
+    let size = if s.exact { s.table.len() } else { s.table.len() / 2 }
+    if s.table.len() < ROOMY { (s.n + n) * 2 > size } else { (s.n + n) * 3 > size * 2 }
+}
+
+/// A table of four times the size, or twice when it is big.
 @overflow(wrap)
 priv fn Space.grow(mut s: Space) {
     let old = std.mem.replace(mut s.table, [])
-    s.table = Vec.filled(old.len() * 4, 0)
-    s.shift -= 2
+    let by: u64 = if old.len() < ROOMY { 2 } else { 1 }
+    s.table = Vec.filled(old.len() << by.to_u32(), 0)
+    s.shift -= by
     if s.exact {
         let mask = s.table.len() - 1
         refill1(mut s.table, mask, s.shift, old, false)
