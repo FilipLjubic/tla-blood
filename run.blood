@@ -18,11 +18,11 @@ const CONSTRAINT: u8 = 1
 const IMPLIED: u8 = 2
 const INVARIANT: u8 = 3
 
-/// In the checks of a successor: it is outside the model.
+/// What a successor needs is a list in `Kern.needs`, with these marks: it is outside the model; it has
+/// more to look at than invariants; an action property is among that.
 const OUT: u64 = 0x8000_0000_0000_0000
-
-/// Most groups of checks, one bit each.
-const GROUPS: u64 = 60
+const EDGE: u64 = 0x4000_0000_0000_0000
+const STEP: u64 = 0x2000_0000_0000_0000
 
 /// One conjunct of an invariant, constraint or action property.
 struct Check {
@@ -53,15 +53,18 @@ pub struct Run {
     /// Instances that are split as far as possible, and those that are not worth remembering.
     split: Vec<bool>
     direct: Vec<bool>
+    /// Slot of each group, and where its lists of instances begin in `gi`: one, or one per bit.
     gslot: Vec<u32>
+    gat: Vec<u64>
     gi: Vec<Vec<u32>>
     checks: Vec<Check>
     /// Checks answered together, one bit of a need each.
     members: Vec<Vec<u32>>
     kinds: Vec<u8>
-    edge: u64
-    inv: u64
-    implied: u64
+    /// Lists in `k.needs` by their hash.
+    lists: Map<u64, u32>
+    /// Elements that the universes had when everything learned was last forgotten.
+    known: u64
     /// The reads of the checks are known well enough to skip those a step does not touch.
     learned: bool
     stale: bool
@@ -103,10 +106,11 @@ priv fn bits_for(n: u64) -> u32 {
 priv fn Run.new(memo: bool) -> Run {
     Run {
         k: Kern {
-            w: 1, go: Spots.new(true), ok: Spots.new(true), gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], f1: [], f2: [], g: 0, orbit: [], terms: [], tbase: [], tcap: [], sslot: []
+            w: 1, go: Spots.new(true), ok: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], needs: [0, 0], f1: [], f2: [], g: 0,
+            orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [],
-        gslot: [], gi: [], checks: [], members: [], kinds: [], edge: 0, inv: 0, implied: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [],
+        gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
     }
@@ -114,35 +118,48 @@ priv fn Run.new(memo: bool) -> Run {
 
 // ---------------------------------------------------------------- packing
 
-/// Gives every slot a field wide enough for its dictionary, with room to grow when that costs nothing.
+/// Bits that the codes of slot `i` need now.
+priv fn Cx.code_bits(cx: Cx, i: u64) -> u32 {
+    if cx.chunk[i] == NONE { return bits_for(cx.dicts[cx.fam[i].to_u64()].vals.len()) }
+    cx.known(cx.places[cx.home[i].to_u64()].uni.to_u64(), cx.chunk[i].to_u64())
+}
+
+/// Puts the slots one after the other with `extra` bits to spare in each; the number of words.
+priv fn Cx.fields(cx: Cx, mut r: Run, extra: u32) -> u64 {
+    let w: u32 = 0
+    let used: u32 = 0
+    for i in 0..cx.ns {
+        let b = cx.code_bits(i)
+        // An empty chunk gets room when it is taken into use.
+        if b > 0 { b += extra }
+        if cx.chunk[i] != NONE && b > 31 { b = 31 }
+        if used + b > 63 {
+            w += 1
+            used = 0
+        }
+        r.s.word[i] = w
+        r.s.off[i] = used
+        r.s.width[i] = b
+        used += b
+    }
+    w.to_u64() + 1
+}
+
+/// Gives every slot a field wide enough for its codes, with room to grow when that costs nothing.
 priv fn Cx.layout(mut cx: Cx, mut r: Run) {
     r.s.word = Vec.filled(cx.ns, 0)
     r.s.off = Vec.filled(cx.ns, 0)
     r.s.width = Vec.filled(cx.ns, 0)
-    let extra: u32 = 2
-    loop {
-        let w: u32 = 0
-        let used: u32 = 0
-        for i in 0..cx.ns {
-            let b = bits_for(cx.dicts[cx.fam[i].to_u64()].vals.len()) + extra
-            if used + b > 63 {
-                w += 1
-                used = 0
-            }
-            r.s.word[i] = w
-            r.s.off[i] = used
-            r.s.width[i] = b
-            used += b
-        }
-        if extra == 0 || w == 0 { break }
-        extra -= 1
-    }
-    let w = r.s.word[cx.ns - 1].to_u64() + 1
+    let least = cx.fields(mut r, 0)
+    let extra: u32 = 4
+    while cx.fields(mut r, extra) > least { extra -= 1 }
+    let w = least
     r.s.w = w
     r.s.exact = w == 1 && !r.keyed && !r.record
     r.k.w = w
     r.k.g = r.sym.count
     r.k.sslot = Vec.from_fn(cx.ns, { i => r.s.word[i].to_u64() << 32 | r.s.off[i].to_u64() << 8 | r.s.width[i].to_u64() })
+    r.k.bitted = Vec.from_fn(cx.ns, { i => cx.chunk[i] != NONE })
     r.k.f1 = Vec.from_fn(w, { i => mix(i + 11, 0x5851_f42d_4c95_7f2d) | 1 })
     r.k.f2 = Vec.from_fn(w, { i => mix(i + 77, 0x1405_7b7e_f767_814f) | 1 })
     r.b = Batch.new(1024, w)
@@ -150,10 +167,19 @@ priv fn Cx.layout(mut cx: Cx, mut r: Run) {
     r.rm = Vec.filled(w, 0)
     r.fix = Vec.filled(cx.ns, 0)
     r.wr = Vec.filled(cx.ns, 0)
+    if r.symmetric {
+        while r.k.tbase.len() < cx.ns {
+            r.k.tbase.push(0)
+            r.k.tcap.push(0)
+        }
+    }
+    for c in 0..r.checks.len() { while r.checks[c].reads.len() < cx.ns { r.checks[c].reads.push(0) } }
 }
 
 priv fn Cx.fits(cx: Cx, r: Run) -> bool {
-    for i in 0..cx.ns { if cx.dicts[cx.fam[i].to_u64()].vals.len() > 1u64 << r.s.width[i] { return false } }
+    for i in 0..cx.ns {
+        if cx.chunk[i] == NONE { if cx.dicts[cx.fam[i].to_u64()].vals.len() > 1u64 << r.s.width[i] { return false } } else if cx.code_bits(i) > r.s.width[i] { return false }
+    }
     true
 }
 
@@ -163,19 +189,18 @@ priv fn field(r: Run, slot: u64) -> u64 { (1u64 << r.s.width[slot]) - 1 }
 priv fn Cx.visit(mut cx: Cx, mut r: Run, id: u64) {
     if r.cur == id { return }
     let base = id * r.s.w
-    for i in 0..cx.ns { cx.cs[i] = ((r.s.data[base + r.s.word[i].to_u64()] >> r.s.off[i]) & field(r, i)).to_u32() }
-    if r.pair {
-        for i in 0..cx.ns {
-            cx.cs[cx.ns + i] = cx.cs[i]
-            cx.cs[2 * cx.ns + i] = 0
-        }
+    for i in 0..cx.ns {
+        let c = ((r.s.data[base + r.s.word[i].to_u64()] >> r.s.off[i]) & field(r, i)).to_u32()
+        cx.cs[3 * i] = c
+        cx.cs[3 * i + 1] = c
+        cx.cs[3 * i + 2] = 0
     }
     r.cur = id
 }
 
 /// Codes of the state in `next` into `cs`.
 priv fn Cx.unpack(mut cx: Cx, mut r: Run) {
-    for i in 0..cx.ns { cx.cs[i] = ((r.next[r.s.word[i].to_u64()] >> r.s.off[i]) & field(r, i)).to_u32() }
+    for i in 0..cx.ns { cx.cs[3 * i] = ((r.next[r.s.word[i].to_u64()] >> r.s.off[i]) & field(r, i)).to_u32() }
     r.cur = INFINITE
 }
 
@@ -184,7 +209,7 @@ priv fn Cx.pack(cx: Cx, mut r: Run) {
     for i in 0..r.s.w { r.next[i] = 0 }
     for i in 0..cx.ns {
         let w = r.s.word[i].to_u64()
-        r.next[w] = r.next[w] | cx.cs[i].to_u64() << r.s.off[i]
+        r.next[w] = r.next[w] | cx.cs[3 * i].to_u64() << r.s.off[i]
     }
 }
 
@@ -200,14 +225,17 @@ priv fn Run.hash_next(mut r: Run) -> (u64, u64) {
 }
 
 /// A code outgrew its field: packs every state again. The current state starts over.
-priv fn Cx.refit(mut cx: Cx, mut r: Run) {
+priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     let old = std.mem.replace(mut r.s.data, [])
     let (w, word, off, width) = (r.s.w, r.s.word.clone(), r.s.off.clone(), r.s.width.clone())
+    let short = cx.short()
+    if short { cx.stretch() }
+    if short && r.symmetric { cx.map_slots(mut r.sym)? }
     cx.layout(mut r)
     r.s.data = Vec.with_capacity((r.s.n + 1024) * r.s.w)
     for id in 0..r.s.n {
         for i in 0..r.s.w { r.next[i] = 0 }
-        for i in 0..cx.ns {
+        for i in 0..word.len() {
             let c = (old[id * w + word[i].to_u64()] >> off[i]) & ((1u64 << width[i]) - 1)
             let to = r.s.word[i].to_u64()
             r.next[to] = r.next[to] | c << r.s.off[i]
@@ -216,12 +244,92 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) {
     }
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
+    r.k.ok = Spots.new(r.s.exact)
+    for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
+    // Paths that listed a set do not know of its new chunk.
+    if short { cx.forget(mut r) }
     cx.regroup(mut r)
     cx.restart(mut r)
     r.epoch += 1
     r.k.rec.truncate(1)
-    r.k.ok = Spots.new(r.s.exact)
-    for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
+}
+
+/// Clears everything that was learned about the state parts that instances and checks depend on.
+priv fn Cx.forget(mut cx: Cx, mut r: Run) {
+    let roots = r.roots.clone()
+    for c in 0..r.checks.len() { roots.push(r.checks[c].root) }
+    if r.view_root != 0 { roots.push(r.view_root) }
+    cx.trees.clear(roots)
+    r.epoch += 1
+    r.k.rec.truncate(1)
+    r.known = cx.population()
+}
+
+/// Elements in all universes.
+priv fn Cx.population(cx: Cx) -> u64 {
+    let n: u64 = 0
+    for u in cx.unis { n += u.dict.vals.len() }
+    n
+}
+
+/// After an evaluation: whether new codes make another layout necessary.
+priv fn Cx.outgrown(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
+    if cx.fresh == r.fresh { return false }
+    cx.sprout_checks(mut r)?
+    r.fresh = cx.fresh
+    cx.short() || !cx.fits(r)
+}
+
+/// Checks for elements that have appeared since the last time.
+priv fn Cx.sprout_checks(mut cx: Cx, mut r: Run) fails { Stop } {
+    for g in 0..cx.grows.len() {
+        if cx.grows[g].kind == GROW_ACT || !cx.waiting(g) { continue }
+        let more: Vec<Act> = []
+        cx.sp = cx.sp0
+        cx.sprout(g, mut more)?
+        cx.sp0 = cx.sp
+        for a in more {
+            cx.add_check(mut r, cx.grows[g].kind, cx.grows[g].name, a)
+            r.members.push([r.checks.len().to_u32() - 1])
+            r.kinds.push(cx.grows[g].kind)
+            let _ = r.k.ok.add(r.members.len().to_u32() - 1)
+            r.stale = true
+        }
+    }
+}
+
+priv fn Cx.add_check(mut cx: Cx, mut r: Run, kind: u8, name: u32, act: Act) {
+    let reads: Vec<u32> = Vec.filled(cx.ns, 0)
+    if act.place != NONE {
+        let slot = cx.places[cx.shapes[act.place.to_u64()].slot.to_u64()].slots[act.elem.to_u64() / CHUNK].to_u64()
+        reads[slot] = 1u32 << (act.elem % 31)
+    }
+    r.checks.push(Check { act, root: cx.trees.root(), kind, name, reads: move reads, grown: 0, wide: false, solo: false })
+}
+
+/// Copies of actions for elements that have appeared. Whether there were any.
+priv fn Cx.sprout_acts(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
+    let any = false
+    for g in 0..cx.grows.len() {
+        if cx.grows[g].kind != GROW_ACT || !cx.waiting(g) { continue }
+        let more: Vec<Act> = []
+        cx.sp = cx.sp0
+        cx.sprout(g, mut more)?
+        cx.sp0 = cx.sp
+        for a in more {
+            cx.add_inst(mut r, a, true)
+            any = true
+        }
+    }
+    any
+}
+
+priv fn Cx.add_inst(mut cx: Cx, mut r: Run, a: Act, split: bool) {
+    r.insts.push(a)
+    r.roots.push(cx.trees.root())
+    r.evals.push(0)
+    r.split.push(split)
+    r.direct.push(false)
 }
 
 /// Builds the table anew from the states.
@@ -241,6 +349,7 @@ priv fn Cx.reindex(mut cx: Cx, mut r: Run) {
 /// The current state is expanded from its first group again.
 priv fn Cx.restart(mut cx: Cx, mut r: Run) {
     r.p.g = 0
+    r.p.x = 0
     r.p.j = 0
     r.p.any = 0
     r.p.gen = r.p.gen0
@@ -248,7 +357,7 @@ priv fn Cx.restart(mut cx: Cx, mut r: Run) {
 
 // ---------------------------------------------------------------- grouping
 
-/// Sorts the instances by the slot they look at first.
+/// Sorts the instances by the slot they look at first, those for an element of a set by its bit.
 priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
     r.k.go = Spots.new(r.s.exact)
     r.k.gword = []
@@ -258,39 +367,62 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
     r.k.disp = []
     r.k.lists = [0]
     r.gslot = []
+    r.gat = []
     r.gi = []
     let loose: Vec<u32> = []
+    let bits: Vec<u32> = []
     for i in 0..r.insts.len() {
+        if r.memo && r.insts[i].place != NONE {
+            bits.push(i.to_u32())
+            continue
+        }
         let slot = NONE
         // A view makes the outcome depend on the order in which states are found.
         if r.memo && cx.plan.view.node == NONE && !r.direct[i] {
-            if cx.trees.branch(r.roots[i]) is .Some(b) { if b.0.to_u64() < cx.ns && r.s.width[b.0.to_u64()] <= 10 { slot = b.0 } }
+            if cx.trees.branch(r.roots[i]) is .Some(b) {
+                let s = b.0 / 3
+                if b.1 == ALL && b.0 % 3 == 0 && r.s.width[s.to_u64()] <= 10 { slot = s }
+            }
         }
         if slot == NONE {
             loose.push(i.to_u32())
             continue
         }
-        let g: u64 = 0
-        while g < r.gslot.len() && r.gslot[g] != slot { g += 1 }
-        if g == r.gslot.len() {
-            r.gslot.push(slot)
-            r.gi.push([])
-            r.k.gword.push(r.s.word[slot.to_u64()].to_u64())
-            r.k.gshift.push(r.s.off[slot.to_u64()].to_u64())
-            r.k.gmask.push(field(r, slot.to_u64()))
-            r.k.gbase.push(r.k.disp.len())
-            for _ in 0..1u64 << r.s.width[slot.to_u64()] { r.k.disp.push(0) }
-        }
-        r.gi[g].push(i.to_u32())
+        let g = r.group(slot, false)
+        r.gi[r.gat[g]].push(i.to_u32())
     }
-    if loose.len() == 0 { return }
-    r.k.gword.push(0)
-    r.k.gshift.push(0)
-    r.k.gmask.push(0)
+    if loose.len() > 0 {
+        r.k.gword.push(0)
+        r.k.gshift.push(0)
+        r.k.gmask.push(0)
+        r.k.gbase.push(r.k.disp.len())
+        r.gslot.push(NONE)
+        r.gat.push(r.gi.len())
+        r.k.disp.push(r.k.lists.len().to_u32())
+        r.k.lists.push(loose.len().to_u32())
+        for i in loose { r.k.lists.push(r.k.go.add(i)) }
+    }
+    r.k.nv = r.gslot.len()
+    for i in bits {
+        let a = r.insts[i.to_u64()]
+        let slot = cx.places[cx.shapes[a.place.to_u64()].slot.to_u64()].slots[a.elem.to_u64() / CHUNK]
+        let g = r.group(slot, true)
+        r.gi[r.gat[g] + a.elem.to_u64() % CHUNK].push(i)
+    }
+}
+
+/// The group for `slot`, added when there is none.
+priv fn Run.group(mut r: Run, slot: u32, bits: bool) -> u64 {
+    for g in 0..r.gslot.len() { if r.gslot[g] == slot { return g } }
+    r.gslot.push(slot)
+    r.gat.push(r.gi.len())
+    for _ in 0..if bits { CHUNK } else { 1 } { r.gi.push([]) }
+    r.k.gword.push(r.s.word[slot.to_u64()].to_u64())
+    r.k.gshift.push(r.s.off[slot.to_u64()].to_u64())
+    r.k.gmask.push(field(r, slot.to_u64()))
     r.k.gbase.push(r.k.disp.len())
-    r.k.disp.push(r.k.lists.len().to_u32())
-    r.k.lists.push(loose.len().to_u32())
-    for i in loose { r.k.lists.push(r.k.go.add(i)) }
+    for _ in 0..if bits { CHUNK } else { 1u64 << r.s.width[slot.to_u64()] } { r.k.disp.push(0) }
+    r.gslot.len() - 1
 }
 
 /// Looks at the instances that keep being evaluated: splits them, or stops remembering what they did.
@@ -312,13 +444,7 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
             if more.len() < 2 { continue }
             gone[i] = true
             changed = true
-            for a in more {
-                r.insts.push(a)
-                r.roots.push(cx.trees.root())
-                r.evals.push(0)
-                r.split.push(true)
-                r.direct.push(false)
-            }
+            for a in more { cx.add_inst(mut r, a, true) }
         } else if evals * 10 > since * 7 && since >= 10000 {
             r.direct[i] = true
             changed = true
@@ -343,22 +469,26 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
     true
 }
 
-/// Makes the list of instances to ask when group `p.g` has the code it has now; answers like `fill`.
+/// Makes the list of instances to ask when group `p.g` has the code it has now, or for its bit `p.x` is at;
+/// answers like `fill`.
 priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let g = r.p.g
     cx.visit(mut r, r.p.id)
-    let c = cx.cs[r.gslot[g].to_u64()]
+    let bits = g >= r.k.nv
+    let c = if bits { r.p.x.trailing_zeros().to_u32() } else { cx.cs[3 * r.gslot[g].to_u64()] }
+    let key = if bits { 1u32 << c } else { c }
     let picked: Vec<u32> = []
-    for i in r.gi[g] {
+    for i in r.gi[r.gat[g] + if bits { c.to_u64() } else { 0 }].clone() {
+        if r.direct[i.to_u64()] {
+            picked.push(i)
+            continue
+        }
         let before = cx.trees.misses
         let _ = cx.act_leaf(r.insts[i.to_u64()], r.roots[i.to_u64()], true)?
         r.evals[i.to_u64()] += cx.trees.misses - before
-        if cx.impure || !cx.trees.dead(r.roots[i.to_u64()], c) { picked.push(i) }
+        if cx.impure || !cx.trees.dead(r.roots[i.to_u64()], key) { picked.push(i) }
     }
-    if cx.fresh != r.fresh {
-        r.fresh = cx.fresh
-        if !cx.fits(r) { return 1 }
-    }
+    if cx.outgrown(mut r)? { return 1 }
     r.k.disp[r.k.gbase[g] + c.to_u64()] = r.k.lists.len().to_u32()
     r.k.lists.push(picked.len().to_u32())
     for i in picked { r.k.lists.push(r.k.go.add(i)) }
@@ -381,42 +511,73 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
     let size: Vec<u32> = Vec.from_fn(r.checks.len(), { i => cx.breadth(r, i) })
     if r.learned { order.sort_by({ a, b => if size[a.to_u64()] > size[b.to_u64()] { .Less } else if size[a.to_u64()] < size[b.to_u64()] { .Greater } else { .Equal } }) }
     let sums: Vec<Vec<u32>> = []
+    // Groups by the element they are for.
+    let near: Map<u64, Vec<u32>> = Map.new()
     for i in order {
         let kind = r.checks[i.to_u64()].kind
+        let a = r.checks[i.to_u64()].act
+        let who = a.place.to_u64() << 32 | a.elem.to_u64()
         let to = INFINITE
+        let some = near.get_cloned(who) ?? []
         if r.learned && (kind == INVARIANT || kind == CONSTRAINT) && !r.checks[i.to_u64()].solo {
-            for c in 0..r.members.len() {
+            for c0 in some {
+                let c = c0.to_u64()
                 if to != INFINITE || r.kinds[c] != kind || r.checks[r.members[c][0].to_u64()].solo { continue }
                 let inside = true
                 for s in 0..cx.ns { if r.checks[i.to_u64()].reads[s] & ~sums[c][s] != 0 { inside = false } }
                 if inside { to = c }
             }
         }
-        if to == INFINITE && r.members.len() >= GROUPS {
-            // No bits left: join the last group of the same kind.
-            for c in 0..r.members.len() { if r.kinds[c] == kind { to = c } }
-        }
         if to == INFINITE {
             r.members.push([])
             r.kinds.push(kind)
             sums.push(Vec.filled(cx.ns, 0))
             to = r.members.len() - 1
+            some.push(to.to_u32())
+            near.insert(who, some)
         }
         r.members[to].push(i)
         for s in 0..cx.ns { sums[to][s] = sums[to][s] | r.checks[i.to_u64()].reads[s] }
     }
-    r.edge = 0
-    r.inv = 0
-    r.implied = 0
     r.k.ok = Spots.new(r.s.exact)
+    r.k.needs = [0, 0]
+    r.lists = Map.new()
     for c in 0..r.members.len() {
-        if r.kinds[c] == INVARIANT { r.inv = r.inv | 1u64 << c } else { r.edge = r.edge | 1u64 << c }
-        if r.kinds[c] == IMPLIED { r.implied = r.implied | 1u64 << c }
         // The first violated invariant is the one to report.
         r.members[c].sort()
         let _ = r.k.ok.add(c.to_u32())
     }
     r.stale = true
+}
+
+/// The need for the check groups in `list`, and `marks`.
+priv fn Run.need_of(mut r: Run, list: Vec<u32>, marks: u64) -> u64 {
+    if list.len() == 0 { return marks }
+    let ids: Vec<u32> = []
+    for c in list { if r.kinds[c.to_u64()] == INVARIANT { ids.push(c) } }
+    let n = ids.len().to_u32()
+    for c in list { if r.kinds[c.to_u64()] != INVARIANT { ids.push(c) } }
+    let extra: u64 = 0
+    for c in list {
+        if r.kinds[c.to_u64()] != INVARIANT { extra = extra | EDGE }
+        if r.kinds[c.to_u64()] == IMPLIED { extra = extra | STEP }
+    }
+    let h: u64 = n.to_u64()
+    for c in ids { h = mix(h, c.to_u64() + 1) }
+    loop {
+        let at = r.lists.get_cloned(h) ?? 0
+        if at == 0 { break }
+        let same = r.k.needs[at.to_u64()] == n && r.k.needs[at.to_u64() + 1].to_u64() == ids.len()
+        if same { for i in 0..ids.len() { if r.k.needs[at.to_u64() + 2 + i] != ids[i] { same = false } } }
+        if same { return at.to_u64() | marks | extra }
+        h = mix(h, 7)
+    }
+    let at = r.k.needs.len().to_u32()
+    r.lists.insert(h, at)
+    r.k.needs.push(n)
+    r.k.needs.push(ids.len().to_u32())
+    for c in ids { r.k.needs.push(c) }
+    at.to_u64() | marks | extra
 }
 
 /// How many bits check `i` looks at.
@@ -441,8 +602,8 @@ priv fn Run.renew(mut r: Run) {
 priv fn Cx.masks(mut cx: Cx, mut r: Run, clear: bool) {
     if clear { for i in 0..r.rm.len() { r.rm[i] = 0 } }
     for (e, m) in cx.log {
-        let s = e.to_u64()
-        if s >= cx.ns { continue }
+        if e % 3 != 0 { continue }
+        let s = e.to_u64() / 3
         let w = r.s.word[s].to_u64()
         r.rm[w] = r.rm[w] | (m.to_u64() & field(r, s)) << r.s.off[s]
     }
@@ -452,8 +613,8 @@ priv fn Cx.masks(mut cx: Cx, mut r: Run, clear: bool) {
 priv fn Cx.note(mut cx: Cx, mut r: Run, i: u64) {
     let grown = false
     for (e, m) in cx.log {
-        let s = e.to_u64()
-        if s >= cx.ns { continue }
+        if e % 3 != 0 { continue }
+        let s = e.to_u64() / 3
         if m & ~r.checks[i].reads[s] != 0 {
             r.checks[i].reads[s] = r.checks[i].reads[s] | m
             grown = true
@@ -472,14 +633,14 @@ priv fn Cx.swap_in(mut cx: Cx, mut r: Run, p: u64, n: u64, beside: bool) {
     r.saved.clear()
     for j in 0..n {
         let s = cx.trees.lv[p + 3 * j].to_u64()
-        let old = cx.cs[s]
+        let old = cx.cs[3 * s]
         let new = old & cx.trees.lv[p + 3 * j + 1] | cx.trees.lv[p + 3 * j + 2]
         if beside {
-            cx.cs[cx.ns + s] = new
-            cx.cs[2 * cx.ns + s] = if new == old { 0 } else { 1 }
+            cx.cs[3 * s + 1] = new
+            cx.cs[3 * s + 2] = if cx.chunk[s] != NONE { old ^ new } else if new == old { 0 } else { 1 }
         } else {
             r.saved.push(old)
-            cx.cs[s] = new
+            cx.cs[3 * s] = new
         }
     }
 }
@@ -488,19 +649,19 @@ priv fn Cx.swap_out(mut cx: Cx, mut r: Run, p: u64, n: u64, beside: bool) {
     for j in 0..n {
         let s = cx.trees.lv[p + 3 * j].to_u64()
         if beside {
-            cx.cs[cx.ns + s] = cx.cs[s]
-            cx.cs[2 * cx.ns + s] = 0
-        } else { cx.cs[s] = r.saved[j] }
+            cx.cs[3 * s + 1] = cx.cs[3 * s]
+            cx.cs[3 * s + 2] = 0
+        } else { cx.cs[3 * s] = r.saved[j] }
     }
 }
 
 /// Whether what was just looked at is settled by the leaf being compiled and what it writes.
 priv fn Cx.settled(cx: Cx, r: Run, beside: bool) -> bool {
     for (e, m) in cx.log {
-        let s = e.to_u64() % cx.ns
-        let part = e.to_u64() / cx.ns
+        let s = e.to_u64() / 3
+        let part = e % 3
         let known = if part == 2 {
-            if r.wr[s] & ~r.fix[s] == 0 { ALL } else { 0 }
+            if cx.chunk[s] != NONE { ~r.wr[s] | r.fix[s] } else if r.wr[s] & ~r.fix[s] == 0 { ALL } else { 0 }
         } else if part == 1 || !beside { r.wr[s] | r.fix[s] } else { r.fix[s] }
         if m & ~known != 0 { return false }
     }
@@ -533,32 +694,34 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
 }
 
 /// Checks that may turn out differently after the writes at `lv[p..]`, without trying them.
-priv fn Cx.needs_all(cx: Cx, r: Run, p: u64, n: u64) -> u64 {
-    if !r.learned { return r.edge | r.inv }
-    let need = r.edge
+priv fn Cx.needs_all(cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
+    let list: Vec<u32> = []
     for c in 0..r.members.len() {
-        if r.kinds[c] != INVARIANT { continue }
+        let hit = r.kinds[c] != INVARIANT || !r.learned
         for i in r.members[c] {
-            if r.checks[i.to_u64()].wide { need = need | 1u64 << c }
+            if hit { break }
+            if r.checks[i.to_u64()].wide { hit = true }
             for j in 0..n {
                 let s = cx.trees.lv[p + 3 * j].to_u64()
-                if ~cx.trees.lv[p + 3 * j + 1] & r.checks[i.to_u64()].reads[s] != 0 { need = need | 1u64 << c }
+                if ~cx.trees.lv[p + 3 * j + 1] & r.checks[i.to_u64()].reads[s] != 0 { hit = true }
             }
         }
+        if hit { list.push(c.to_u32()) }
     }
-    need
+    r.need_of(list, 0)
 }
 
 /// Checks that the successor written at `lv[p..]` still needs each time this leaf applies.
 priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
-    if !r.memo { return r.edge | r.inv }
-    let need: u64 = 0
+    if !r.memo { return cx.needs_all(mut r, p, n) }
+    let list: Vec<u32> = []
+    let marks: u64 = 0
     if r.pair {
         cx.swap_in(mut r, p, n, true)
         for c in 0..r.members.len() {
             if r.kinds[c] != ACT_CONSTRAINT && r.kinds[c] != IMPLIED { continue }
             let v = cx.verdict(mut r, c, p, n, true)
-            if v == 2 && r.kinds[c] == ACT_CONSTRAINT { need = need | OUT } else if v != 0 { need = need | 1u64 << c }
+            if v == 2 && r.kinds[c] == ACT_CONSTRAINT { marks = marks | OUT } else if v != 0 { list.push(c.to_u32()) }
         }
         cx.swap_out(mut r, p, n, true)
     }
@@ -567,11 +730,11 @@ priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
     for c in 0..r.members.len() {
         if r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == IMPLIED { continue }
         let v = cx.verdict(mut r, c, p, n, false)
-        if v == 2 && r.kinds[c] == CONSTRAINT { need = need | OUT } else if v != 0 { need = need | 1u64 << c }
+        if v == 2 && r.kinds[c] == CONSTRAINT { marks = marks | OUT } else if v != 0 { list.push(c.to_u32()) }
     }
     r.saved = move saved
     cx.swap_out(mut r, p, n, false)
-    need
+    r.need_of(list, marks)
 }
 
 /// Whether the checks of group `c` hold for the state in `next`, whose codes are in `cs`. The failing
@@ -623,29 +786,33 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     r.s.take(mut r.b, r.p.n)
     if r.record { note_edges(r.b, r.p.n, mut r.first, mut r.to) }
     r.p.n = 0
-    let at: u64 = 0
-    while at < r.b.fresh.len() {
-        let (i, c) = settle(r.k, r.s.data[first * w..r.s.data.len()], mut r.b.fresh, at)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < r.b.fresh.len() {
+        let at = settle(r.k, r.s.data[first * w..r.s.data.len()], r.b.fresh, i, j)
+        i = at.0
+        j = at.1
         if i >= r.b.fresh.len() { break }
-        at = i
         cx.visit(mut r, first + i)
-        for j in 0..w { r.next[j] = r.s.data[(first + i) * w + j] }
-        if !cx.judge(mut r, c, false)? { return false }
-        r.b.fresh[i] = r.b.fresh[i] & (r.b.fresh[i] - 1)
+        for x in 0..w { r.next[x] = r.s.data[(first + i) * w + x] }
+        if !cx.judge(mut r, r.k.needs[(r.b.fresh[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
+        j += 1
     }
     if r.p.o == 0 { return true }
     let from = r.b.need.len() - r.p.o
-    let left: Vec<u64> = Vec.from_fn(r.p.o, { i => r.b.need[from + i] })
+    let left: Vec<u64> = Vec.from_fn(r.p.o, { x => r.b.need[from + x] })
     r.p.o = 0
-    at = 0
-    while at < left.len() {
-        let (i, c) = settle(r.k, r.b.v[from * w..r.b.v.len()], mut left, at)
+    i = 0
+    j = 0
+    while i < left.len() {
+        let at = settle(r.k, r.b.v[from * w..r.b.v.len()], left, i, j)
+        i = at.0
+        j = at.1
         if i >= left.len() { break }
-        at = i
-        for j in 0..w { r.next[j] = r.b.v[(from + i) * w + j] }
+        for x in 0..w { r.next[x] = r.b.v[(from + i) * w + x] }
         cx.unpack(mut r)
-        if !cx.judge(mut r, c, false)? { return false }
-        left[i] = left[i] & (left[i] - 1)
+        if !cx.judge(mut r, r.k.needs[(left[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
+        j += 1
     }
     true
 }
@@ -658,7 +825,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
     let at = (leaf ^ LEAF).to_u64()
     if !once && cx.trees.lv[at + 2] == r.epoch { return cx.trees.lv[at + 1].to_u64() }
     let path = cx.log.clone()
-    for (e, m) in path { if e.to_u64() < cx.ns { r.fix[e.to_u64()] = r.fix[e.to_u64()] | m } }
+    for (e, m) in path { if e % 3 == 0 { r.fix[e.to_u64() / 3] = r.fix[e.to_u64() / 3] | m } }
     let one = r.s.exact
     let start = r.k.rec.len()
     let count = cx.trees.lv[at].to_u64()
@@ -686,18 +853,17 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
             let keep = cx.trees.lv[p + 3 * j + 1]
             let set = cx.trees.lv[p + 3 * j + 2]
             r.wr[s] = ~keep
-            if ~keep & ~r.fix[s] != 0 || cx.cs[s] & keep | set != cx.cs[s] { same = false }
+            if ~keep & ~r.fix[s] != 0 || (cx.cs[3 * s] & keep | set) != cx.cs[3 * s] { same = false }
             let w = r.s.word[s].to_u64()
-            kw[w] = kw[w] & ~((~keep).to_u64() & field(r, s) << r.s.off[s])
             kw[w] = kw[w] & ~(((~keep).to_u64() & field(r, s)) << r.s.off[s])
             sw[w] = sw[w] | set.to_u64() << r.s.off[s]
         }
         // A step to the state itself is found already.
         if !same || r.pair {
-            let need = if once && r.memo { cx.needs_all(r, p, n) } else { cx.needs(mut r, p, n) }
+            let need = if once && r.memo { cx.needs_all(mut r, p, n) } else { cx.needs(mut r, p, n) }
             // Outside the model and no action property to look at: only invariants matter.
-            let outside = need & OUT != 0 && need & r.implied == 0
-            if outside { need = need & r.inv } else if need & (OUT | r.edge) != 0 { care = true }
+            let outside = need & OUT != 0 && need & STEP == 0
+            if outside { need = need & 0xffff_ffff } else if need & (OUT | EDGE) != 0 { care = true }
             let from = r.k.rec.len()
             r.k.rec.push(need)
             if one {
@@ -717,7 +883,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
                 if r.symmetric { cx.turn(mut r, p, n)? }
             }
             if !outside { m += 1 } else {
-                if need != 0 {
+                if need != 0 && r.k.needs[need] > 0 {
                     for i in from..r.k.rec.len() { outer.push(r.k.rec[i]) }
                     o += 1
                 }
@@ -732,14 +898,14 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool) -> u64 fails {
     if care { for x in places { r.k.rec.push(x) } }
     r.k.rec[start + 1] = if care { m | CARE } else { m }
     r.k.rec[start + 2] = o
-    for (e, _) in path { if e.to_u64() < cx.ns { r.fix[e.to_u64()] = 0 } }
+    for (e, _) in path { if e % 3 == 0 { r.fix[e.to_u64() / 3] = 0 } }
     cx.trees.lv[at + 1] = start.to_u32()
     cx.trees.lv[at + 2] = r.epoch
     start
 }
 
 /// Adds to the compiled successor how the hash of each permuted form changes: the slots whose old part
-/// is only known from the state, then one pair per permutation.
+/// is only known from the state, with the bits that count, then one pair per permutation.
 @overflow(wrap)
 priv fn Cx.turn(mut cx: Cx, mut r: Run, p: u64, n: u64) fails { Stop } {
     let g = r.sym.count
@@ -748,9 +914,31 @@ priv fn Cx.turn(mut cx: Cx, mut r: Run, p: u64, n: u64) fails { Stop } {
     r.k.rec.push(0)
     for j in 0..n {
         let s = cx.trees.lv[p + 3 * j].to_u64()
-        let old = cx.cs[s]
-        let new = old & cx.trees.lv[p + 3 * j + 1] | cx.trees.lv[p + 3 * j + 2]
-        let t = cx.terms(mut r, s, new)?
+        let keep = cx.trees.lv[p + 3 * j + 1]
+        let set = cx.trees.lv[p + 3 * j + 2]
+        let old = cx.cs[3 * s]
+        if cx.chunk[s] != NONE {
+            let all = (1u32 << r.s.width[s]) - 1
+            let add = set & all
+            while add != 0 {
+                let t = cx.terms(mut r, s, add.trailing_zeros())?
+                for i in 0..2 * g { sum[i] += r.k.terms[t + i] }
+                add = add & (add - 1)
+            }
+            let gone = old & ~keep & r.fix[s] & all
+            while gone != 0 {
+                let t = cx.terms(mut r, s, gone.trailing_zeros())?
+                for i in 0..2 * g { sum[i] -= r.k.terms[t + i] }
+                gone = gone & (gone - 1)
+            }
+            let open = ~keep & ~r.fix[s] & all
+            if open != 0 {
+                r.k.rec[at] += 1
+                r.k.rec.push(s | open.to_u64() << 32)
+            }
+            continue
+        }
+        let t = cx.terms(mut r, s, old & keep | set)?
         for i in 0..2 * g { sum[i] += r.k.terms[t + i] }
         if r.fix[s] == ALL {
             let u = cx.terms(mut r, s, old)?
@@ -806,9 +994,12 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
             continue
         }
         let ok = need & OUT == 0
-        for c in 0..r.members.len() {
+        let list: Vec<u32> = []
+        let at = need & 0xffff_ffff
+        for j in 0..r.k.needs[at + 1].to_u64() { list.push(r.k.needs[at + 2 + j]) }
+        for c in list {
             if !ok { break }
-            if need >> c & 1 != 0 && (r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == CONSTRAINT) { ok = cx.passes(mut r, c, place)? }
+            if r.kinds[c.to_u64()] == ACT_CONSTRAINT || r.kinds[c.to_u64()] == CONSTRAINT { ok = cx.passes(mut r, c.to_u64(), place)? }
         }
         if ok {
             let (lo, hi) = if r.keyed { cx.key(mut r, place)? } else if r.s.exact { (0u64, 0u64) } else { r.hash_next() }
@@ -816,11 +1007,11 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64) -> bool fails { Stop } {
             for j in 0..r.s.w { r.b.v[n * r.s.w + j] = r.next[j] }
             r.b.lo[n] = lo
             r.b.hi[n] = hi
-            r.b.need[n] = need & r.inv
+            r.b.need[n] = at
             r.b.par[n] = r.p.id.to_u32()
             r.p.n += 1
-        } else { for c in 0..r.members.len() { if (need & r.inv) >> c & 1 != 0 && !cx.passes(mut r, c, place)? { return false } } }
-        for c in 0..r.members.len() { if need >> c & 1 != 0 && r.kinds[c] == IMPLIED && !cx.passes(mut r, c, place)? { return false } }
+        } else { for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return false } } }
+        for c in list { if r.kinds[c.to_u64()] == IMPLIED && !cx.passes(mut r, c.to_u64(), place)? { return false } }
     }
     true
 }
@@ -871,13 +1062,22 @@ priv fn Cx.orbit_key(mut cx: Cx, mut r: Run) -> (u64, u64) fails { Stop } {
     let g = r.sym.count
     for p in 0..2 * g { r.k.orbit[p] = 0 }
     for s in 0..cx.ns {
-        let t = cx.terms(mut r, s, cx.cs[s])?
-        for p in 0..2 * g { r.k.orbit[p] += r.k.terms[t + p] }
+        let c = cx.cs[3 * s]
+        if cx.chunk[s] == NONE {
+            let t = cx.terms(mut r, s, c)?
+            for p in 0..2 * g { r.k.orbit[p] += r.k.terms[t + p] }
+            continue
+        }
+        while c != 0 {
+            let t = cx.terms(mut r, s, c.trailing_zeros())?
+            for p in 0..2 * g { r.k.orbit[p] += r.k.terms[t + p] }
+            c = c & (c - 1)
+        }
     }
     least(r.k.orbit, g)
 }
 
-/// Where the hash terms of code `c` in `slot` start, one pair per permutation.
+/// Where the hash terms of code `c` in `slot` start, or of bit `c` of a chunk, one pair per permutation.
 @overflow(wrap)
 priv fn Cx.terms(mut cx: Cx, mut r: Run, slot: u64, c: u32) -> u64 fails { Stop } {
     let g = r.sym.count
@@ -892,11 +1092,15 @@ priv fn Cx.terms(mut cx: Cx, mut r: Run, slot: u64, c: u32) -> u64 fails { Stop 
     }
     let at = r.k.tbase[slot] + c.to_u64() * 2 * g
     if r.k.terms[at] != 0 { return at }
-    let x = cx.dicts[cx.fam[slot].to_u64()].vals[c.to_u64()]
+    let x = if cx.chunk[slot] == NONE { cx.dicts[cx.fam[slot].to_u64()].vals[c.to_u64()] } else {
+        cx.elem_value(cx.places[cx.home[slot].to_u64()].uni.to_u64(), cx.chunk[slot] * 31 + c)
+    }
     let base = cx.v.tmp.len()
     for p in 0..g {
         let y = if p == 0 { x } else { cx.permute(x, r.sym.perms[p - 1])? }
-        let to = if p == 0 { slot } else { r.sym.to[(p - 1) * cx.ns + slot].to_u64() }
+        // All chunks of a place count as its first.
+        let from = if cx.chunk[slot] == NONE { slot } else { cx.places[cx.home[slot].to_u64()].slots[0].to_u64() }
+        let to = if p == 0 { from } else { r.sym.to[p - 1][from].to_u64() }
         let h = mix(mix(y, 0x2545_f491_4f6c_dd1d), y)
         r.k.terms[at + p] = h * (mix(to + 3, 0x5851_f42d_4c95_7f2d) | 1) | 1
         r.k.terms[at + g + p] = h.rotate_left(32) * (mix(to + 5, 0x1405_7b7e_f767_814f) | 1)
@@ -917,14 +1121,13 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let before = cx.trees.misses
     let leaf = cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])?
     r.evals[i] += cx.trees.misses - before
-    if cx.fresh != r.fresh {
-        r.fresh = cx.fresh
-        if !cx.fits(r) { return 1 }
-    }
+    if cx.outgrown(mut r)? { return 1 }
     let once = cx.impure || !r.memo || r.direct[i]
     cx.masks(mut r, true)
     let rm = r.rm.clone()
     let a = cx.compile(mut r, leaf, once)?
+    // Trying the checks may have brought up new elements.
+    if cx.outgrown(mut r)? { return 1 }
     if once {
         if !cx.edges(mut r, a)? { return 2 }
         cx.trees.lv.truncate(lv0)
@@ -940,7 +1143,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
 priv fn Run.spot(r: Run) -> u64 {
     let g = r.p.g
     let x = r.s.data[r.p.id * r.s.w + r.k.gword[g]]
-    let l = r.k.disp[r.k.gbase[g] + ((x >> r.k.gshift[g]) & r.k.gmask[g])].to_u64()
+    let l = r.k.disp[r.k.gbase[g] + if g < r.k.nv { (x >> r.k.gshift[g]) & r.k.gmask[g] } else { r.p.x.trailing_zeros() }].to_u64()
     r.k.lists[l + 1 + r.p.j].to_u64()
 }
 
@@ -973,7 +1176,11 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     let codes: Vec<u32> = Vec.with_capacity(total * cx.ns)
     for i in 0..total {
         cx.encode(i * nv)?
-        for j in 0..cx.ns { codes.push(cx.cs[j]) }
+        for j in 0..cx.ns { codes.push(cx.cs[3 * j]) }
+    }
+    if cx.short() {
+        cx.misfit = NONE
+        return stop(RESHAPE, "room")?
     }
     r.keyed = cx.plan.view.node != NONE || cx.plan.symmetry != UNDEF
     if cx.plan.view.node != NONE {
@@ -990,17 +1197,21 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     r.record = cx.plan.live.len() > 0
     cx.layout(mut r)
     r.s.clear_table(total)
+    cx.grows = []
     cx.make_checks(mut r)?
+    for a in cx.plan.next.clone() {
+        // Actions over the elements of a set are taken apart right away, others when that pays.
+        let had = cx.grows.len()
+        let more: Vec<Act> = [a]
+        if r.memo { more = cx.split_deep(a, 512)? }
+        if cx.grows.len() == had { more = [a] }
+        for x in more { cx.add_inst(mut r, x, cx.grows.len() > had) }
+    }
     cx.sp0 = cx.sp
-    r.insts = cx.plan.next.clone()
-    r.roots = Vec.from_fn(r.insts.len(), { _ => cx.trees.root() })
-    r.evals = Vec.filled(r.insts.len(), 0)
-    r.split = Vec.filled(r.insts.len(), false)
-    r.direct = Vec.filled(r.insts.len(), false)
     cx.recluster(mut r, INFINITE)
     cx.level = 1
     for i in 0..total {
-        for j in 0..cx.ns { cx.cs[j] = codes[i * cx.ns + j] }
+        for j in 0..cx.ns { cx.cs[3 * j] = codes[i * cx.ns + j] }
         if !cx.start(mut r)? { return r }
     }
     r.rep.init_generated = total
@@ -1008,8 +1219,10 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     r.p.gen = cx.generated
     r.p.gen0 = cx.generated
     r.cur = INFINITE
+    cx.sprout_checks(mut r)?
     r.fresh = cx.fresh
-    if cx.fits(r) { cx.regroup(mut r) } else { cx.refit(mut r) }
+    r.known = cx.population()
+    if cx.fits(r) && !cx.short() { cx.regroup(mut r) } else { cx.refit(mut r)? }
     let done = cx.levels(mut r)?
     cx.generated = r.p.gen
     cx.distinct = r.s.n
@@ -1024,19 +1237,17 @@ priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     for a in cx.plan.act_constraints { all.push((ACT_CONSTRAINT, NONE, a)) }
     for a in cx.plan.constraints.clone() {
         let parts: Vec<Act> = []
-        cx.split_and(a.node, a.fp, a.size, mut parts)?
+        cx.split_and(a.node, a.fp, a.size, a, CONSTRAINT, NONE, mut parts)?
         for x in parts { all.push((CONSTRAINT, NONE, x)) }
     }
     for i in 0..cx.plan.invs.len() {
         let a = cx.plan.invs[i]
         let parts: Vec<Act> = []
-        cx.split_and(a.node, a.fp, a.size, mut parts)?
+        cx.split_and(a.node, a.fp, a.size, a, INVARIANT, cx.plan.inv_names[i], mut parts)?
         for x in parts { all.push((INVARIANT, cx.plan.inv_names[i], x)) }
     }
     for a in cx.plan.implied { all.push((IMPLIED, NONE, a)) }
-    for (kind, name, act) in all {
-        r.checks.push(Check { act, root: cx.trees.root(), kind, name, reads: Vec.filled(cx.ns, 0), grown: 0, wide: false, solo: false })
-    }
+    for (kind, name, act) in all { cx.add_check(mut r, kind, name, act) }
 }
 
 /// Takes the initial state whose codes are in `cs`. False: a violation was found.
@@ -1081,7 +1292,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let lo: u64 = 0
     let hi = r.s.n
-    let orbit: Vec<u64> = Vec.filled(2 * r.sym.count + 1, 0)
+    let orbit: Vec<u64> = Vec.filled(4 * r.sym.count + 1, 0)
     let mark: u64 = 1
     let since: u64 = 0
     let expanded: u64 = 0
@@ -1149,7 +1360,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             if how == 2 { return cx.stopped(mut r) }
             if how == 1 {
                 if !cx.flush(mut r)? { return cx.stopped(mut r) }
-                cx.refit(mut r)
+                cx.refit(mut r)?
             }
             if r.stale { r.renew() }
         }
@@ -1157,6 +1368,17 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         hi = r.s.n
         if hi > lo { r.rep.depth += 1 }
         cx.queue = hi - lo
+        // States with elements that were new in this level come up now.
+        let more = cx.sprout_acts(mut r)?
+        if cx.population() * 8 > r.known * 9 {
+            cx.forget(mut r)
+            more = true
+        }
+        if more {
+            cx.regroup(mut r)
+            r.cur = INFINITE
+            if mark > lo + 1 { mark = lo + 1 }
+        }
     }
     true
 }

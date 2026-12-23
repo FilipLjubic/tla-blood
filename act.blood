@@ -210,7 +210,16 @@ priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
 priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { Stop } {
     let t = x.a.to_u64() + 3 * i
     if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
-    let s = cx.evals(cx.xs[t], fp)?
+    let s0 = cx.eval(cx.xs[t], fp)?
+    if cx.is_bits(s0) && lazy_kind(s0) < 2 {
+        for e in cx.present(x, i, s0, fp)? {
+            cx.bind(t, e, fp)?
+            let r = if i + 1 == x.b.to_u64() { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i + 1, k)? }
+            if r { return true }
+        }
+        return false
+    }
+    let s = cx.as_set(s0)?
     let n = cx.v.card(s)?
     for j in 0..n {
         let e = cx.v.nth(s, j)?
@@ -314,6 +323,7 @@ pub const BIND_ITEM: u32 = 0xffff_fffd
 
 /// Finds the successors for action `a`.
 pub fn Cx.act_all_ways(mut cx: Cx, a: Act) fails { Stop } {
+    if a.place != NONE && !cx.has_elem(cx.shapes[a.place.to_u64()].slot.to_u64(), a.elem, 0) { return }
     if a.n == 0 {
         let _ = cx.act(a.node, a.fp, NONE)?
         return
@@ -338,14 +348,17 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.given = false
     cx.primed = false
     cx.init = false
-    let r = cx.act(a, fp, NONE)?
+    let r = try cx.act(a, fp, NONE)
     cx.nxt = move nxt
     cx.left = left
     cx.sink = sink
     cx.given = given
     cx.primed = primed
     cx.init = init
-    r
+    match move r {
+        .Ok(b) => b
+        .Err(e) => { fail e }
+    }
 }
 
 /// All variables have a value: records the state.
@@ -382,8 +395,10 @@ priv fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
             cx.write(sh.first + at.to_u32(), p.val)?
             return
         }
+        if sh.set { return cx.write_set(s, x)? }
         x = cx.force(x)?
     }
+    if sh.set { return cx.write_set(s, x)? }
     if sh.leaf {
         let y = if x & 7 == T_OBJ { cx.v.canon(x)? } else { x }
         if y & 7 > T_OBJ { return err("A variable is assigned something that is not a value")? }
@@ -400,7 +415,7 @@ priv fn Cx.write(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
 }
 
 /// The bits of `slot` outside `keep` become `set`.
-priv fn Cx.put(mut cx: Cx, slot: u32, keep: u32, set: u32) {
+pub fn Cx.put(mut cx: Cx, slot: u32, keep: u32, set: u32) {
     let p = cx.wpos[slot.to_u64()].to_u64()
     if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == slot {
         cx.w[p] = (slot, cx.w[p].1 & keep, cx.w[p].2 & keep | set)
@@ -411,21 +426,34 @@ priv fn Cx.put(mut cx: Cx, slot: u32, keep: u32, set: u32) {
 }
 
 /// Undoes earlier writes below shape `s`.
-priv fn Cx.unwrite(mut cx: Cx, s: u32) {
+pub fn Cx.unwrite(mut cx: Cx, s: u32) {
     if cx.w.len() == cx.wstart { return }
     let sh = cx.shapes[s.to_u64()]
     if !sh.leaf {
         for i in 0..sh.n { cx.unwrite(sh.first + i) }
         return
     }
-    let p = cx.wpos[sh.slot.to_u64()].to_u64()
-    if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == sh.slot { cx.w[p] = (sh.slot, ALL, 0) }
+    if sh.set {
+        for i in 0..cx.places[sh.slot.to_u64()].slots.len() { cx.unput(cx.places[sh.slot.to_u64()].slots[i]) }
+        return
+    }
+    cx.unput(sh.slot)
+}
+
+priv fn Cx.unput(mut cx: Cx, slot: u32) {
+    let p = cx.wpos[slot.to_u64()].to_u64()
+    if p >= cx.wstart && p < cx.w.len() && cx.w[p].0 == slot { cx.w[p] = (slot, ALL, 0) }
 }
 
 /// The value at `s` no longer has the shape it started with: keep it whole from now on.
-priv fn Cx.reshape(mut cx: Cx, s: u32) fails { Stop } {
+pub fn Cx.reshape(mut cx: Cx, s: u32) fails { Stop } {
     cx.misfit = s
     stop<()>(RESHAPE, "shape")?
+}
+
+pub fn Cx.reshape_at(mut cx: Cx, s: u32) -> u32 fails { Stop } {
+    cx.misfit = s
+    stop(RESHAPE, "shape")?
 }
 
 /// Number of value `x` in the dictionary of `slot`, added when new.
@@ -478,19 +506,27 @@ pub fn Cx.new_dict(mut cx: Cx) -> u32 {
 /// of a function share dictionaries.
 priv fn Cx.shape(mut cx: Cx, at: u32, x: u64, path: u64, fams: Vec<u32>, mut fam_at: u64) {
     let k = cx.v.kind(x)
-    let split = is_fcn_kind(k) && x != cx.v.empty_seq && !cx.whole.contains(path)
+    let whole = cx.whole.contains(path)
+    if (k == O_SET || k == O_RANGE) && !whole {
+        let before = cx.fam.len()
+        let p = cx.new_place(at, path)
+        fam_at += cx.fam.len() - before
+        cx.shapes[at.to_u64()] = Shape { leaf: true, set: true, slot: p, first: 0, n: 0, proto: 0, path }
+        return
+    }
+    let split = is_fcn_kind(k) && x != cx.v.empty_seq && !whole
     if !split {
-        let slot = cx.fam.len().to_u32()
-        let f = if fam_at < fams.len() { fams[fam_at] } else { cx.new_dict() }
+        let f = if fam_at < fams.len() && fams[fam_at] != NONE { fams[fam_at] } else { cx.new_dict() }
         fam_at += 1
-        cx.fam.push(f)
-        cx.shapes[at.to_u64()] = Shape { leaf: true, slot, first: 0, n: 0, proto: 0, path }
+        let slot = cx.add_slot(f, NONE)
+        cx.home.push(NONE)
+        cx.shapes[at.to_u64()] = Shape { leaf: true, set: false, slot, first: 0, n: 0, proto: 0, path }
         return
     }
     let o = cx.v.obj(x)
     let first = cx.shapes.len().to_u32()
-    for _ in 0..o.n { cx.shapes.push(Shape { leaf: true, slot: 0, first: 0, n: 0, proto: 0, path: 0 }) }
-    cx.shapes[at.to_u64()] = Shape { leaf: false, slot: 0, first, n: o.n, proto: x, path }
+    for _ in 0..o.n { cx.shapes.push(Shape { leaf: true, set: false, slot: 0, first: 0, n: 0, proto: 0, path: 0 }) }
+    cx.shapes[at.to_u64()] = Shape { leaf: false, set: false, slot: 0, first, n: o.n, proto: x, path }
     if fam_at < fams.len() {
         for i in 0..o.n.to_u64() { cx.shape(first + i.to_u32(), cx.v.val_at(o, i), mix(path, if k == O_REC { i + 1 } else { 0 }), fams, mut fam_at) }
         return
@@ -512,24 +548,47 @@ pub fn Cx.make_shapes(mut cx: Cx) {
     cx.fam = []
     cx.dicts = []
     cx.var_shape = []
+    cx.chunk = []
+    cx.home = []
+    cx.places = []
+    for u in 0..cx.unis.len() {
+        cx.unis[u].places.clear()
+        cx.unis[u].chunks = cx.unis[u].dict.vals.len() / CHUNK + 2
+    }
     for i in 0..n {
-        cx.shapes.push(Shape { leaf: true, slot: 0, first: 0, n: 0, proto: 0, path: 0 })
+        cx.shapes.push(Shape { leaf: true, set: false, slot: 0, first: 0, n: 0, proto: 0, path: 0 })
         cx.var_shape.push(i.to_u32())
     }
     for i in 0..n {
         let at: u64 = 0
         cx.shape(i.to_u32(), cx.inits[i], mix(i + 1, 99), [], mut at)
     }
-    let slots = cx.fam.len()
-    cx.ns = slots
-    cx.cs = Vec.filled(3 * slots, 0)
-    cx.seen = Vec.filled(3 * slots, 0)
-    cx.got = Vec.filled(3 * slots, 0)
-    cx.wpos = Vec.filled(slots, 0)
+    cx.cs = []
+    cx.seen = []
+    cx.got = []
+    cx.wpos = []
+    cx.size_slots()
     cx.epoch = 0
     cx.w = []
     cx.log = []
     cx.fresh = 0
+}
+
+pub fn Cx.add_slot(mut cx: Cx, fam: u32, chunk: u32) -> u32 {
+    cx.fam.push(fam)
+    cx.chunk.push(chunk)
+    cx.fam.len().to_u32() - 1
+}
+
+/// Makes room for all slots in the tables that have an entry for each.
+pub fn Cx.size_slots(mut cx: Cx) {
+    cx.ns = cx.fam.len()
+    while cx.cs.len() < 3 * cx.ns {
+        cx.cs.push(0)
+        cx.seen.push(0)
+        cx.got.push(0)
+    }
+    while cx.wpos.len() < cx.ns { cx.wpos.push(0) }
 }
 
 /// Codes of a state given by the values of its variables, into `cs`.
@@ -537,14 +596,15 @@ pub fn Cx.encode(mut cx: Cx, at: u64) fails { Stop } {
     cx.w.clear()
     cx.wstart = 0
     for i in 0..cx.vars.len() { cx.write(cx.var_shape[i], cx.inits[at + i])? }
-    for p in cx.w { cx.cs[p.0.to_u64()] = p.2 }
+    for p in cx.w { cx.cs[3 * p.0.to_u64()] = p.2 }
     cx.w.clear()
 }
 
 /// Value of shape `s` in the state whose codes are `cs`, without logging.
 pub fn Cx.decode(mut cx: Cx, s: u32) -> u64 {
     let sh = cx.shapes[s.to_u64()]
-    if sh.leaf { return cx.dicts[cx.fam[sh.slot.to_u64()].to_u64()].vals[cx.cs[sh.slot.to_u64()].to_u64()] }
+    if sh.set { return cx.set_there(sh.slot.to_u64(), 0) }
+    if sh.leaf { return cx.dicts[cx.fam[sh.slot.to_u64()].to_u64()].vals[cx.cs[3 * sh.slot.to_u64()].to_u64()] }
     let o = cx.v.obj(sh.proto)
     let vals: Vec<u64> = []
     for i in 0..sh.n { vals.push(cx.decode(sh.first + i)) }

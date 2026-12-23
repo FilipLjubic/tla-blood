@@ -195,7 +195,9 @@ pub struct Kern {
     pub go: Spots
     pub ok: Spots
     /// Instances grouped by the slot they look at first: `disp[gbase + code]` is a list of caches to
-    /// ask, or 0 when it has not been made yet.
+    /// ask, or 0 when it has not been made yet. From group `nv` on there is a list for each bit instead,
+    /// asked while the bit is set.
+    pub nv: u64
     pub gword: Vec<u64>
     pub gshift: Vec<u64>
     pub gmask: Vec<u64>
@@ -206,16 +208,19 @@ pub struct Kern {
     /// but still need checks, and for each of all those (checks, keep, set) with one-word states,
     /// otherwise (checks, leaf place, words, (word, keep, set)..).
     pub rec: Vec<u64>
+    /// Lists of check groups: how many invariants, how many in all, then the groups, invariants first.
+    pub needs: Vec<u32>
     /// Factors of the state hash, two per word.
     pub f1: Vec<u64>
     pub f2: Vec<u64>
     /// Symmetry: permutations, scratch for one hash pair each, and the part of those hashes that a code
-    /// in a slot stands for: `terms[tbase[slot] + 2 * g * code..]`.
+    /// in a slot stands for: `terms[tbase[slot] + 2 * g * code..]`, or a bit where `bitted`.
     pub g: u64
     pub orbit: Vec<u64>
     pub terms: Vec<u64>
     pub tbase: Vec<u64>
     pub tcap: Vec<u32>
+    pub bitted: Vec<bool>
     /// Word << 32 | shift << 8 | width of each slot.
     pub sslot: Vec<u64>
 }
@@ -225,6 +230,8 @@ pub struct Pos {
     pub id: u64
     pub end: u64
     pub g: u64
+    /// What is left of the group: bits still to do, or 1; 0 when it has not begun.
+    pub x: u64
     pub j: u64
     pub any: u64
     pub gen: u64
@@ -268,59 +275,66 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
     let cells = k.go.cells.view_of()
     let rec = k.rec.view_of()
     let ng = gs.len()
+    let nv = k.nv
     let cap = bn.len() - p.o
     let n = p.n
     let gen = p.gen
     let any = p.any
     let g = p.g
     let j = p.j
+    let x = p.x
     let id = p.id
     let end = p.end
     let code = GO_DONE
     while id < end {
         let s = data[id]
         while g < ng {
-            let l = disp[gb[g] + ((s >> gs[g]) & gm[g])].to_u64()
-            if l == 0 {
-                code = GO_GROUP
-                break
-            }
-            let ln = lists[l].to_u64()
-            while j < ln {
-                let sp = lists[l + 1 + j].to_u64() * 4
-                let key = (s & hot[sp]) | TOP
-                let at = hot[sp + 1] + 2 * (spread(key) >> hot[sp + 2])
-                if cells[at] != key {
-                    code = GO_SPOT
+            if x == 0 { x = if g < nv { 1 } else { (s >> gs[g]) & gm[g] } }
+            while x != 0 {
+                let l = disp[gb[g] + if g < nv { (s >> gs[g]) & gm[g] } else { x.trailing_zeros() }].to_u64()
+                if l == 0 {
+                    code = GO_GROUP
                     break
                 }
-                let r = cells[at + 1]
-                let m = rec[r + 1]
-                let o = rec[r + 2]
-                if n + m + o > cap {
-                    code = GO_FULL
-                    break
+                let ln = lists[l].to_u64()
+                while j < ln {
+                    let sp = lists[l + 1 + j].to_u64() * 4
+                    let key = (s & hot[sp]) | TOP
+                    let at = hot[sp + 1] + 2 * (spread(key) >> hot[sp + 2])
+                    if cells[at] != key {
+                        code = GO_SPOT
+                        break
+                    }
+                    let r = cells[at + 1]
+                    let m = rec[r + 1]
+                    let o = rec[r + 2]
+                    if n + m + o > cap {
+                        code = GO_FULL
+                        break
+                    }
+                    gen += rec[r]
+                    any = any | rec[r]
+                    let q = r + 3
+                    for _ in 0..m {
+                        bn[n] = rec[q]
+                        bv[n] = (s & rec[q + 1]) | rec[q + 2]
+                        bp[n] = id.to_u32()
+                        n += 1
+                        q += 3
+                    }
+                    for _ in 0..o {
+                        cap -= 1
+                        bn[cap] = rec[q]
+                        bv[cap] = (s & rec[q + 1]) | rec[q + 2]
+                        q += 3
+                    }
+                    j += 1
                 }
-                gen += rec[r]
-                any = any | rec[r]
-                let q = r + 3
-                for _ in 0..m {
-                    bn[n] = rec[q]
-                    bv[n] = (s & rec[q + 1]) | rec[q + 2]
-                    bp[n] = id.to_u32()
-                    n += 1
-                    q += 3
-                }
-                for _ in 0..o {
-                    cap -= 1
-                    bn[cap] = rec[q]
-                    bv[cap] = (s & rec[q + 1]) | rec[q + 2]
-                    q += 3
-                }
-                j += 1
+                if code != GO_DONE { break }
+                j = 0
+                x = x & (x - 1)
             }
             if code != GO_DONE { break }
-            j = 0
             g += 1
         }
         if code != GO_DONE { break }
@@ -338,6 +352,7 @@ pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn:
     p.gen = gen
     p.any = any
     p.g = g
+    p.x = x
     p.j = j
     p.id = id
     code
@@ -374,7 +389,12 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
         }
         while p.g < ng {
             let g = p.g
-            let l = disp[gb[g] + ((s[gw[g]] >> gs[g]) & gm[g])].to_u64()
+            if p.x == 0 { p.x = if g < k.nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
+            if p.x == 0 {
+                p.g += 1
+                continue
+            }
+            let l = disp[gb[g] + if g < k.nv { (s[gw[g]] >> gs[g]) & gm[g] } else { p.x.trailing_zeros() }].to_u64()
             if l == 0 { return GO_GROUP }
             let ln = lists[l].to_u64()
             while p.j < ln {
@@ -419,7 +439,8 @@ pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 
                 p.j += 1
             }
             p.j = 0
-            p.g += 1
+            p.x = p.x & (p.x - 1)
+            if p.x == 0 { p.g += 1 }
         }
         if p.any == 0 && dead { return GO_DEAD }
         p.any = 0
@@ -460,6 +481,7 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
     let terms = k.terms.view_of()
     let tbase = k.tbase.view_of()
     let sslot = k.sslot.view_of()
+    let bitted = k.bitted.view_of()
     let ng = gs.len()
     let cap = b.need.len()
     let g2 = 2 * k.g
@@ -469,7 +491,12 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
         let ready = false
         while p.g < ng {
             let g = p.g
-            let l = disp[gb[g] + ((s[gw[g]] >> gs[g]) & gm[g])].to_u64()
+            if p.x == 0 { p.x = if g < k.nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
+            if p.x == 0 {
+                p.g += 1
+                continue
+            }
+            let l = disp[gb[g] + if g < k.nv { (s[gw[g]] >> gs[g]) & gm[g] } else { p.x.trailing_zeros() }].to_u64()
             if l == 0 { return GO_GROUP }
             let ln = lists[l].to_u64()
             while p.j < ln {
@@ -486,7 +513,16 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
                     for x in 0..sslot.len() {
                         let y = sslot[x]
                         let c = (s[y >> 32] >> ((y >> 8) & 0xff)) & ((1u64 << (y & 0xff)) - 1)
-                        let t = terms[tbase[x] + g2 * c..tbase[x] + g2 * c + g2]
+                        let from = tbase[x]
+                        if bitted[x] {
+                            while c != 0 {
+                                let t = terms[from + g2 * c.trailing_zeros()..from + g2 * c.trailing_zeros() + g2]
+                                for i in 0..g2 { h[i] += t[i] }
+                                c = c & (c - 1)
+                            }
+                            continue
+                        }
+                        let t = terms[from + g2 * c..from + g2 * c + g2]
                         for i in 0..g2 { h[i] += t[i] }
                     }
                 }
@@ -504,49 +540,41 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
                         q += 3
                     }
                     let un = rec[q]
-                    let add = rec[q + 1 + un..q + 1 + un + g2]
-                    let best: u64 = std.u64.MAX
-                    let at: u64 = 0
+                    let from = q + 1 + un
                     if un == 0 {
-                        for x in 0..k.g {
-                            let y = h[x] + add[x]
-                            if y < best {
-                                best = y
-                                at = x
-                            }
-                        }
-                        b.lo[n] = best
-                        b.hi[n] = h[k.g + at] + add[k.g + at]
+                        let (lo, hi) = least_sum(h, rec[from..from + g2], k.g)
+                        b.lo[n] = lo
+                        b.hi[n] = hi
                     } else {
-                        let out: u64 = 0
-                        for x in 0..k.g {
-                            let y = h[x] + add[x]
-                            for u in 0..un {
-                                let z = sslot[rec[q + 1 + u]]
-                                let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
-                                y -= terms[tbase[rec[q + 1 + u]] + g2 * c + x]
-                            }
-                            if y < best {
-                                best = y
-                                at = x
-                            }
-                        }
-                        out = h[k.g + at] + add[k.g + at]
+                        for x in 0..g2 { h[g2 + x] = rec[from + x] }
                         for u in 0..un {
-                            let z = sslot[rec[q + 1 + u]]
+                            let slot = rec[q + 1 + u] & 0xffff_ffff
+                            let z = sslot[slot]
                             let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
-                            out -= terms[tbase[rec[q + 1 + u]] + g2 * c + k.g + at]
+                            if !bitted[slot] {
+                                let t = terms[tbase[slot] + g2 * c..tbase[slot] + g2 * c + g2]
+                                for x in 0..g2 { h[g2 + x] -= t[x] }
+                                continue
+                            }
+                            c = c & (rec[q + 1 + u] >> 32)
+                            while c != 0 {
+                                let t = terms[tbase[slot] + g2 * c.trailing_zeros()..tbase[slot] + g2 * c.trailing_zeros() + g2]
+                                for x in 0..g2 { h[g2 + x] -= t[x] }
+                                c = c & (c - 1)
+                            }
                         }
-                        b.lo[n] = best
-                        b.hi[n] = out
+                        let (lo, hi) = least_sum(h, h[g2..2 * g2], k.g)
+                        b.lo[n] = lo
+                        b.hi[n] = hi
                     }
-                    q += 1 + un + g2
+                    q = from + g2
                     if i < m { p.n += 1 } else { p.o += 1 }
                 }
                 p.j += 1
             }
             p.j = 0
-            p.g += 1
+            p.x = p.x & (p.x - 1)
+            if p.x == 0 { p.g += 1 }
         }
         if p.any == 0 && dead { return GO_DEAD }
         p.any = 0
@@ -555,6 +583,22 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
         p.gen0 = p.gen
     }
     GO_DONE
+}
+
+/// `least` of the sums of two rows of hashes.
+@inline(always)
+@overflow(wrap)
+priv fn least_sum(h: [u64], add: [u64], g: u64) -> (u64, u64) {
+    let best: u64 = std.u64.MAX
+    let at: u64 = 0
+    for x in 0..g {
+        let y = h[x] + add[x]
+        if y < best {
+            best = y
+            at = x
+        }
+    }
+    (best, h[g + at] + add[g + at])
 }
 
 // ---------------------------------------------------------------- the table of reached states
@@ -713,31 +757,28 @@ pub fn Space.clear_table(mut s: Space, n: u64) {
     s.table = Vec.filled(if s.exact { size } else { 2 * size }, 0)
 }
 
-/// Looks up the checks of the states in `data` from number `from` on. Stops at the first one whose
-/// cache has no answer: (index, check).
+/// Looks up the invariants that the states in `data` need, from number `j` of state `i` on. Stops at the
+/// first one whose cache has no answer: (state, number).
 @inline(never)
 @overflow(wrap)
-pub fn settle(k: Kern, data: [u64], mut fresh: [u64], from: u64) -> (u64, u64) {
+pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64) {
     let w = k.w
     let hot = k.ok.hot.view_of()
     let cells = k.ok.cells.view_of()
-    for i in from..fresh.len() {
-        let need = fresh[i]
-        while need != 0 {
-            let c = need.trailing_zeros()
+    let needs = k.needs.view_of()
+    let j = j0
+    for i in i0..fresh.len() {
+        let at = fresh[i] & 0xffff_ffff
+        let n = needs[at].to_u64()
+        while j < n {
+            let c = needs[at + 2 + j].to_u64()
             if k.ok.one {
                 let key = data[i] & hot[4 * c] | TOP
-                if cells[hot[4 * c + 1] + 2 * (spread(key) >> hot[4 * c + 2])] != key {
-                    fresh[i] = need
-                    return (i, c)
-                }
-            } else if k.ok.find(c, data[i * w..(i + 1) * w]) == 0 {
-                fresh[i] = need
-                return (i, c)
-            }
-            need = need & (need - 1)
+                if cells[hot[4 * c + 1] + 2 * (spread(key) >> hot[4 * c + 2])] != key { return (i, j) }
+            } else if k.ok.find(c, data[i * w..(i + 1) * w]) == 0 { return (i, j) }
+            j += 1
         }
-        fresh[i] = 0
+        j = 0
     }
     (fresh.len(), 0)
 }

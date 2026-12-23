@@ -66,13 +66,14 @@ pub fn Trees.walk(f: Trees, at: u64, cs: Vec<u32>, mut log: Vec<(u32, u32)>) -> 
     n
 }
 
-/// The slot that the tree at link `at` branches on by whole values, with its node, when that is an array.
-pub fn Trees.branch(f: Trees, at: u64) -> Option<(u32, u64)> {
+/// The entry that the tree at link `at` branches on, by whole values or by one bit, with the mask.
+pub fn Trees.branch(f: Trees, at: u64) -> Option<(u32, u32)> {
     let n = f.t[at]
     if n == 0 || n & LEAF != 0 { return .None }
     let p = n.to_u64()
-    if f.t[p + 1] != ALL || f.t[p + 2] & HASHED != 0 { return .None }
-    .Some((f.t[p], p))
+    let m = f.t[p + 1]
+    if m == ALL && f.t[p + 2] & HASHED == 0 || m & (m - 1) == 0 { return .Some((f.t[p], m)) }
+    .None
 }
 
 /// Whether the tree at link `at` ends without successors right after reading `c` at its root.
@@ -146,6 +147,11 @@ priv fn Trees.hashed(mut f: Trees, e: u32, m: u32, cap: u32) -> u64 {
     n
 }
 
+/// How many different codes entry `e` of `cs` can have.
+priv fn Cx.codes_of(cx: Cx, e: u32) -> u64 {
+    if cx.chunk[e.to_u64() / 3] != NONE { 1u64 << 31 } else if e % 3 == 2 { 2 } else { cx.dicts[cx.fam[e.to_u64() / 3].to_u64()].vals.len() }
+}
+
 /// Makes the path given by `log` end in `leaf`.
 pub fn Cx.learn(mut cx: Cx, root: u64, leaf: u32) {
     let at = root
@@ -158,16 +164,16 @@ pub fn Cx.learn(mut cx: Cx, root: u64, leaf: u32) {
             i += 1
             continue
         }
-        let dict = if e.to_u64() >= 2 * cx.ns { 2 } else { cx.dicts[cx.fam[e.to_u64() % cx.ns].to_u64()].vals.len() }
         if cx.trees.t[at] == 0 {
-            let n = cx.trees.node(e, left, cx.cs[e.to_u64()] & left, dict, left != ALL || dict > 32 && at != root)
+            let dict = cx.codes_of(e)
+            let n = cx.trees.node(e, left, cx.cs[e.to_u64()] & left, dict, left != ALL || dict > 32 && at != root || cx.chunk[e.to_u64() / 3] != NONE)
             cx.trees.t[at] = n.to_u32()
         }
         let p = cx.trees.t[at].to_u64()
         if cx.trees.t[at] & LEAF != 0 { break }
         let f = cx.trees.t[p]
         let tests = cx.trees.t[p + 1]
-        at = cx.trees.child(at, cx.cs[f.to_u64()] & tests, dict)
+        at = cx.trees.child(at, cx.cs[f.to_u64()] & tests, cx.codes_of(f))
         cx.trees.cov[f.to_u64()] = cx.trees.cov[f.to_u64()] | tests
     }
     cx.trees.t[at] = leaf
@@ -179,6 +185,15 @@ pub fn Cx.learn(mut cx: Cx, root: u64, leaf: u32) {
         cx.trees.cov[e.to_u64()] = 0
         n = cx.trees.step(p, cx.cs[e.to_u64()] & cx.trees.t[p + 1])
     }
+}
+
+/// Forgets everything learned; the roots stay where they are.
+pub fn Trees.clear(mut f: Trees, roots: Vec<u64>) {
+    f.t = Vec.filled(2, 0)
+    f.lv = [0, 0]
+    let top: u64 = 0
+    for r in roots { if r > top { top = r } }
+    while f.t.len() <= top { f.t.push(0) }
 }
 
 /// Starts an evaluation whose reads are to be learned.
@@ -224,7 +239,8 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
             let (slot, keep, set) = cx.w[i]
             if keep == ALL { continue }
             // Writing back what was read changes nothing.
-            if cx.seen[slot.to_u64()] == cx.epoch && ~keep & ~cx.got[slot.to_u64()] == 0 && (cx.cs[slot.to_u64()] & keep | set) == cx.cs[slot.to_u64()] { continue }
+            let c = 3 * slot.to_u64()
+            if cx.seen[c] == cx.epoch && ~keep & ~cx.got[c] == 0 && (cx.cs[c] & keep | set) == cx.cs[c] { continue }
             cx.trees.lv.push(slot)
             cx.trees.lv.push(keep)
             cx.trees.lv.push(set)
@@ -249,7 +265,7 @@ pub fn Cx.holds(mut cx: Cx, a: Act, root: u64, given: bool, memo: bool) -> bool 
     cx.trees.misses += 1
     cx.fresh_eval()
     cx.given = given
-    let r = cx.evalb(a.node, a.fp)?
+    let r = a.place != NONE && !cx.has_elem(cx.shapes[a.place.to_u64()].slot.to_u64(), a.elem, 0) || cx.evalb(a.node, a.fp)?
     cx.given = false
     if memo && !cx.impure { cx.learn(root, if r { LEAF | 1 } else { LEAF }) }
     r

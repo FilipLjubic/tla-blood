@@ -6,8 +6,8 @@ pub struct Sym {
     pub count: u64
     /// All but the identity.
     pub perms: Vec<Map<u64, u64>>
-    /// Where permutation p moves slot s: `to[p * ns + s]`.
-    pub to: Vec<u32>
+    /// Where permutation p moves slot s: `to[p][s]`; for a set that is its first chunk.
+    pub to: Vec<Vec<u32>>
 }
 
 pub fn Sym.new() -> Sym { Sym { count: 0, perms: [], to: [] } }
@@ -86,15 +86,27 @@ pub fn Cx.permute(mut cx: Cx, x: u64, p: Map<u64, u64>) -> u64 fails { Stop } {
 pub fn Cx.make_sym(mut cx: Cx, mut s: Sym) fails { Stop } {
     s.perms = cx.group(cx.plan.symmetry)?
     s.count = s.perms.len() + 1
-    s.to = Vec.filled(s.perms.len() * cx.ns, 0)
-    for p in 0..s.perms.len() { for v in 0..cx.vars.len() { cx.move_shape(mut s, p, cx.var_shape[v], cx.var_shape[v])? } }
+    cx.map_slots(mut s)?
+}
+
+/// Fills `s.to` for the slots there are now.
+pub fn Cx.map_slots(mut cx: Cx, mut s: Sym) fails { Stop } {
+    s.to = []
+    for p in 0..s.perms.len() {
+        s.to.push(Vec.filled(cx.ns, 0))
+        for v in 0..cx.vars.len() { cx.move_shape(mut s, p, cx.var_shape[v], cx.var_shape[v])? }
+    }
 }
 
 priv fn Cx.move_shape(mut cx: Cx, mut s: Sym, p: u64, from: u32, to: u32) fails { Stop } {
     let a = cx.shapes[from.to_u64()]
     let b = cx.shapes[to.to_u64()]
+    if a.set {
+        s.to[p][cx.places[a.slot.to_u64()].slots[0].to_u64()] = cx.places[b.slot.to_u64()].slots[0]
+        return
+    }
     if a.leaf {
-        s.to[p * cx.ns + a.slot.to_u64()] = b.slot
+        s.to[p][a.slot.to_u64()] = b.slot
         return
     }
     let o = cx.v.obj(a.proto)

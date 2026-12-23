@@ -6,7 +6,9 @@ priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
     let n = cx.top(name)?
     cx.wrap(n)
     let size = cx.nslots
-    (act_of(n, size, cx.frame(size, 0)), size)
+    let fp = cx.frame(size, 0)
+    cx.blank(fp, 0, size)
+    (act_of(n, size, fp), size)
 }
 
 priv fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
@@ -29,6 +31,28 @@ priv fn Cx.fixed_binders(mut cx: Cx, x: Ir, fp: u64) -> bool fails { Stop } {
         if total > 4096 { return false }
     }
     true
+}
+
+/// Whether the set of the first binder of `x` is constant and can be listed.
+priv fn Cx.fixed_binder(mut cx: Cx, x: Ir, fp: u64) -> bool fails { Stop } {
+    let s = cx.xs[x.a.to_u64()]
+    if s == NONE || cx.ir[s.to_u64()].lvl != 0 || cx.ir[s.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return false }
+    let v = cx.evals(s, fp)?
+    // Splitting further would cost more than it saves.
+    cx.v.finite(v) && cx.v.card(v)? <= 4096
+}
+
+/// One frame per element for the first binder of `x`.
+priv fn Cx.spread_first(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = []
+    let s = cx.evals(cx.xs[x.a.to_u64()], fp)?
+    for j in 0..cx.v.card(s)? {
+        let g = cx.copy_frame(fp, size)
+        let e = cx.v.nth(s, j)?
+        cx.bind(x.a.to_u64(), e, g)?
+        out.push(g)
+    }
+    out
 }
 
 /// One frame per combination of the binders of `x`.
@@ -79,20 +103,59 @@ priv fn Cx.split_or(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
     out.push(act_of(n, size, fp))
 }
 
-/// Splits an action further, also over what stands inside its conjuncts, into at most `most` pieces;
-/// the action itself when that is not possible.
+/// Splits an action further, also over what stands inside its conjuncts, into at most `most` pieces
+/// besides those per element of a set; the action itself when that is not possible.
 pub fn Cx.split_deep(mut cx: Cx, a: Act, most: u64) -> Vec<Act> fails { Stop } {
     let todo: Vec<Part> = []
     if a.n == 0 { todo.push(Part { node: a.node, size: a.size, fp: a.fp, item: NONE }) } else {
         for i in 0..a.n { todo.push(cx.parts[(a.from + a.n - 1 - i).to_u64()]) }
     }
     let out: Vec<Act> = []
-    cx.split_parts([], todo, most, mut out)?
+    cx.split_parts([], todo, most, a, mut out)?
     out
 }
 
-/// The action `pre` /\ `todo`, where `todo` is in reverse order, split into `out`.
-priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, mut out: Vec<Act>) fails { Stop } {
+/// `quick` for a formula whose frame may have variables without a value.
+priv fn Cx.apart(mut cx: Cx, n: u32, fp: u64) -> u8 {
+    let old = cx.blind
+    cx.blind = true
+    let q = cx.quick(n, fp)
+    cx.blind = old
+    q
+}
+
+/// The quantifier `n` without its first binder.
+priv fn Cx.fewer(mut cx: Cx, n: u32) -> u32 {
+    let x = cx.ir[n.to_u64()]
+    if x.b == 1 { return x.c }
+    cx.ir.push(Ir { op: x.op, lvl: x.lvl, fl: x.fl, a: x.a + 3, b: x.b - 1, c: x.c })
+    cx.low.push(cx.low[n.to_u64()])
+    cx.ir.len().to_u32() - 1
+}
+
+/// `pre` with the definitions made in frame `fp` made in frame `g` as well.
+priv fn rebound(pre: Vec<Part>, fp: u64, g: u64) -> Vec<Part> {
+    let out = pre.clone()
+    for p in pre { if p.item == BIND_ITEM && p.fp == fp { out.push(Part { node: p.node, size: p.size, fp: g, item: BIND_ITEM }) } }
+    out
+}
+
+/// Slots of a new frame that have no value yet must not look like they had one.
+priv fn Cx.blank(mut cx: Cx, fp: u64, from: u32, size: u32) { for i in from..size { cx.st[fp + i.to_u64()] = UNDEF } }
+
+/// The place that the first binder of `x` ranges over, directly or through a filter, as a shape, with the
+/// filter or NONE.
+priv fn Cx.ranges(mut cx: Cx, x: Ir, fp: u64) -> (u32, u32) {
+    let s = cx.xs[x.a.to_u64()]
+    if s == NONE || cx.ir[s.to_u64()].lvl != 1 { return (NONE, NONE) }
+    let y = cx.ir[s.to_u64()]
+    if y.op == .Filter { return (cx.place_named(cx.xs[y.a.to_u64()], fp), s) }
+    (cx.place_named(s, fp), NONE)
+}
+
+/// The action `pre` /\ `todo`, where `todo` is in reverse order, split into `out`. `of` tells which
+/// element, if any, it is for.
+priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, of: Act, mut out: Vec<Act>) fails { Stop } {
     let done = pre.clone()
     let left = todo.clone()
     loop {
@@ -113,6 +176,7 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, m
             continue
         }
         if x.op == .Let {
+            cx.bind_lets(x, p.fp)
             done.push(Part { node: p.node, size: p.size, fp: p.fp, item: BIND_ITEM })
             left.push(Part { node: x.c, size: p.size, fp: p.fp, item: NONE })
             continue
@@ -122,10 +186,15 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, m
             let fixed = !op.memo && op.fl & FL_REC == 0 && x.lvl > 1
             for i in 0..x.c.to_u64() {
                 let y = cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()]
-                if y.lvl != 0 || y.fl & (FL_IMPURE | FL_RAND) != 0 { fixed = false }
+                if y.lvl != 0 && y.op != .Loc || y.fl & (FL_IMPURE | FL_RAND) != 0 { fixed = false }
+                if y.op == .Loc {
+                    let v = cx.st[p.fp + y.a.to_u64()]
+                    if v & 7 == T_NONE { fixed = false }
+                }
             }
             if fixed {
                 let f = cx.enter(x, op, p.fp)?
+                cx.blank(f, x.c, op.nslots)
                 left.push(Part { node: op.body, size: op.nslots, fp: f, item: NONE })
                 continue
             }
@@ -134,60 +203,161 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, m
             for i in 0..x.b.to_u64() {
                 let more = left.clone()
                 more.push(Part { node: cx.xs[x.a.to_u64() + i], size: p.size, fp: p.fp, item: NONE })
-                cx.split_parts(done, more, most, mut out)?
+                cx.split_parts(done, more, most, of, mut out)?
             }
             return
         }
-        if x.op == .Any && x.lvl > 1 && cx.fixed_binders(x, p.fp)? {
-            let frames = cx.spread(x, p.fp, p.size)?
-            if out.len() + frames.len() <= most {
-                for f in frames {
-                    let more = left.clone()
-                    more.push(Part { node: x.c, size: p.size, fp: f, item: NONE })
-                    cx.split_parts(done, more, most, mut out)?
+        if x.op == .Any && x.lvl > 1 {
+            if cx.fixed_binder(x, p.fp)? {
+                let frames = cx.spread_first(x, p.fp, p.size)?
+                if out.len() + frames.len() <= most {
+                    let n = cx.fewer(p.node)
+                    for f in frames {
+                        let more = left.clone()
+                        more.push(Part { node: n, size: p.size, fp: f, item: NONE })
+                        cx.split_parts(rebound(done, p.fp, f), more, most, of, mut out)?
+                    }
+                    return
                 }
-                return
+            } else if of.place == NONE && cx.plan.view.node == NONE {
+                let (place, sift) = cx.ranges(x, p.fp)
+                if place != NONE {
+                    cx.grows.push(Grow { place, sift, done: 0, pre: move done, node: p.node, size: p.size, fp: p.fp, rest: move left, kind: GROW_ACT, name: NONE })
+                    cx.sprout(cx.grows.len() - 1, mut out)?
+                    return
+                }
             }
+        }
+        if of.place != NONE {
+            let q = cx.apart(p.node, p.fp)
+            if q == 0 { return }
+            if q == 1 { continue }
         }
         done.push(p)
     }
     if done.len() == 1 && done[0].item == NONE {
-        out.push(act_of(done[0].node, done[0].size, done[0].fp))
+        out.push(Act { node: done[0].node, size: done[0].size, fp: done[0].fp, place: of.place, elem: of.elem, from: 0, n: 0 })
         return
     }
     let from = cx.parts.len().to_u32()
     for p in done { cx.parts.push(p) }
-    out.push(Act { node: NONE, size: 0, fp: 0, from, n: done.len().to_u32() })
+    out.push(Act { node: NONE, size: 0, fp: 0, place: of.place, elem: of.elem, from, n: done.len().to_u32() })
 }
 
-/// Splits a state formula into conjuncts.
-pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) fails { Stop } {
+/// Something quantified over the set at a place, which gets one copy per element that turns up.
+pub struct Grow {
+    pub place: u32
+    /// The filter between the place and the quantifier, or NONE.
+    sift: u32
+    /// Elements that have their copy.
+    done: u64
+    pre: Vec<Part>
+    node: u32
+    size: u32
+    fp: u64
+    rest: Vec<Part>
+    /// GROW_ACT, or the kind of a check.
+    pub kind: u8
+    pub name: u32
+}
+
+pub const GROW_ACT: u8 = 255
+
+/// Whether template `g` has elements waiting.
+pub fn Cx.waiting(cx: Cx, g: u64) -> bool {
+    let p = cx.shapes[cx.grows[g].place.to_u64()].slot.to_u64()
+    cx.grows[g].done < cx.unis[cx.places[p].uni.to_u64()].dict.vals.len()
+}
+
+/// Adds the copies of template `g` for the elements that have none.
+pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
+    let place = cx.grows[g].place
+    let u = cx.places[cx.shapes[place.to_u64()].slot.to_u64()].uni.to_u64()
+    let (node, size, fp, kind, sift) = (cx.grows[g].node, cx.grows[g].size, cx.grows[g].fp, cx.grows[g].kind, cx.grows[g].sift)
+    let first = cx.grows[g].done
+    let n = cx.unis[u].dict.vals.len()
+    cx.grows[g].done = n
+    let body = cx.fewer(node)
+    let act = kind == GROW_ACT
+    for e in first..n {
+        let f = cx.copy_frame(fp, size)
+        let v = cx.unis[u].dict.vals[e]
+        cx.bind(cx.ir[node.to_u64()].a.to_u64(), v, f)?
+        let of = Act { node: NONE, size: 0, fp: 0, place, elem: e.to_u32(), from: 0, n: 0 }
+        let what = body
+        if sift != NONE {
+            let y = cx.ir[sift.to_u64()]
+            cx.bind(y.a.to_u64(), v, f)?
+            let q = cx.apart(y.c, f)
+            if q == 0 { continue }
+            if q == 2 {
+                let lvl = if act { 2u8 } else { 1u8 }
+                if act {
+                    let more = cx.grows[g].rest.clone()
+                    more.push(Part { node: body, size, fp: f, item: NONE })
+                    more.push(Part { node: y.c, size, fp: f, item: NONE })
+                    let pre = rebound(cx.grows[g].pre, fp, f)
+                    cx.split_parts(pre, more, INFINITE, of, mut out)?
+                    continue
+                }
+                cx.ir.push(Ir { op: .Imp, lvl, fl: 0, a: y.c, b: body, c: 0 })
+                cx.low.push(0)
+                what = cx.ir.len().to_u32() - 1
+            }
+        }
+        if act {
+            let more = cx.grows[g].rest.clone()
+            more.push(Part { node: what, size, fp: f, item: NONE })
+            let pre = rebound(cx.grows[g].pre, fp, f)
+            cx.split_parts(pre, more, INFINITE, of, mut out)?
+        } else { cx.split_and(what, f, size, of, kind, cx.grows[g].name, mut out)? }
+    }
+}
+
+/// Splits a state formula into conjuncts, all of them only for the element that `of` names, if any.
+pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, of: Act, kind: u8, name: u32, mut out: Vec<Act>) fails { Stop } {
     let x = cx.ir[n.to_u64()]
     if x.op == .And {
-        for i in 0..x.b.to_u64() { cx.split_and(cx.xs[x.a.to_u64() + i], fp, size, mut out)? }
+        for i in 0..x.b.to_u64() { cx.split_and(cx.xs[x.a.to_u64() + i], fp, size, of, kind, name, mut out)? }
         return
     }
-    if x.op == .All && cx.fixed_binders(x, fp)? {
-        for f in cx.spread(x, fp, size)? { cx.split_and(x.c, f, size, mut out)? }
-        return
+    if of.place != NONE {
+        if cx.apart(n, fp) == 1 { return }
+        if x.op == .Imp && cx.apart(x.a, fp) == 1 { return cx.split_and(x.b, fp, size, of, kind, name, mut out)? }
+    }
+    if x.op == .All {
+        if cx.fixed_binder(x, fp)? {
+            let body = cx.fewer(n)
+            for f in cx.spread_first(x, fp, size)? { cx.split_and(body, f, size, of, kind, name, mut out)? }
+            return
+        }
+        if of.place == NONE && cx.shapes.len() > 0 {
+            let (place, sift) = cx.ranges(x, fp)
+            if place != NONE {
+                cx.grows.push(Grow { place, sift, done: 0, pre: [], node: n, size, fp, rest: [], kind, name })
+                return cx.sprout(cx.grows.len() - 1, mut out)?
+            }
+        }
     }
     if x.op == .Let && cx.fixed_lets(x) {
         cx.bind_lets(x, fp)
-        return cx.split_and(x.c, fp, size, mut out)?
+        return cx.split_and(x.c, fp, size, of, kind, name, mut out)?
     }
     if x.op == .Call {
         let op = cx.ops[x.a.to_u64()]
-        let fixed = !op.memo
+        let fixed = !op.memo && op.fl & FL_REC == 0
         for i in 0..x.c.to_u64() {
-            let a = cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()]
-            if a.lvl != 0 || a.fl & (FL_IMPURE | FL_RAND) != 0 { fixed = false }
+            let y = cx.ir[cx.xs[x.b.to_u64() + 1 + i].to_u64()]
+            if y.lvl != 0 && y.op != .Loc || y.fl & (FL_IMPURE | FL_RAND) != 0 { fixed = false }
+            if y.op == .Loc && cx.st[fp + y.a.to_u64()] & 7 == T_NONE { fixed = false }
         }
-        if fixed && op.fl & FL_REC == 0 {
+        if fixed {
             let f = cx.enter(x, op, fp)?
-            return cx.split_and(op.body, f, op.nslots, mut out)?
+            cx.blank(f, x.c, op.nslots)
+            return cx.split_and(op.body, f, op.nslots, of, kind, name, mut out)?
         }
     }
-    out.push(act_of(n, size, fp))
+    out.push(Act { node: n, size, fp, place: of.place, elem: of.elem, from: 0, n: 0 })
 }
 
 /// One conjunct of the specification formula.

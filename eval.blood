@@ -58,6 +58,7 @@ pub fn Cx.slot(mut cx: Cx, i: u64) -> u64 fails { Stop } {
     if x & 7 != T_NONE { return x }
     if x == UNDEF { return err("A variable was used before it got a value")? }
     let r = cx.eval((x >> 35).to_u32(), (x >> 3) & LINK_BITS)?
+    if cx.peeked { cx.sighted()? }
     cx.st[i] = r
     r
 }
@@ -172,9 +173,12 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .Lam => closure_val(x.a, cx.frame_up(x.b, fp))
         .SubEq => {
-            let a = cx.evals(x.a, fp)?
-            let b = cx.evals(x.b, fp)?
-            vbool(cx.v.subset(a, b)?)
+            let a = cx.eval(x.a, fp)?
+            let b = cx.eval(x.b, fp)?
+            if cx.is_bits(a) || cx.is_bits(b) { return vbool(cx.within(a, b)?) }
+            let c = cx.as_set(a)?
+            let d = cx.as_set(b)?
+            vbool(cx.v.subset(c, d)?)
         }
         .Case => {
             for i in 0..x.b.to_u64() {
@@ -261,19 +265,19 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.v.range(a, b)
         }
         .Cup => {
-            let a = cx.evals(x.a, fp)?
-            let b = cx.evals(x.b, fp)?
-            cx.v.cup(a, b)?
+            let a = cx.eval(x.a, fp)?
+            let b = cx.eval(x.b, fp)?
+            cx.union2(a, b)?
         }
         .Cap => {
-            let a = cx.evals(x.a, fp)?
-            let b = cx.evals(x.b, fp)?
-            cx.v.cap(a, b)?
+            let a = cx.eval(x.a, fp)?
+            let b = cx.eval(x.b, fp)?
+            cx.meet(a, b)?
         }
         .Diff => {
-            let a = cx.evals(x.a, fp)?
-            let b = cx.evals(x.b, fp)?
-            cx.v.diff(a, b)?
+            let a = cx.eval(x.a, fp)?
+            let b = cx.eval(x.b, fp)?
+            cx.minus(a, b)?
         }
         .Subset => {
             let a = cx.evals(x.a, fp)?
@@ -479,11 +483,13 @@ pub fn Cx.bind(mut cx: Cx, t: u64, e: u64, fp: u64) fails { Stop } {
 }
 
 /// Whether some choice of the binders from the i-th on makes the body equal to `want`.
-priv fn Cx.exists(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> bool fails { Stop } {
+pub fn Cx.exists(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> bool fails { Stop } {
     let t = x.a.to_u64() + 3 * i
     let last = i + 1 == x.b.to_u64()
     if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
-    let s = cx.evals(cx.xs[t], fp)?
+    let s0 = cx.eval(cx.xs[t], fp)?
+    if cx.is_bits(s0) && lazy_kind(s0) < 2 { return cx.exists_bits(x, fp, i, want, s0)? }
+    let s = cx.as_set(s0)?
     let n = cx.v.card(s)?
     let k = cx.v.kind(s)
     for j in 0..n {
@@ -510,7 +516,9 @@ priv fn Cx.map_set(mut cx: Cx, x: Ir, fp: u64, i: u64) fails { Stop } {
 
 priv fn Cx.filter(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     let t = x.a.to_u64()
-    let s = cx.evals(cx.xs[t], fp)?
+    let s0 = cx.eval(cx.xs[t], fp)?
+    if cx.is_bits(s0) && lazy_kind(s0) < 2 { return cx.filter_bits(x, s0, fp)? }
+    let s = cx.as_set(s0)?
     let n = cx.v.card(s)?
     let sorted = cx.v.kind(s) != O_SUBSET
     let base = cx.v.tmp.len()
@@ -525,7 +533,13 @@ priv fn Cx.filter(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
 priv fn Cx.choose(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     let t = x.a.to_u64()
     if cx.xs[t] == NONE { return err("Attempted to evaluate an unbounded CHOOSE")? }
-    let s0 = cx.evals(cx.xs[t], fp)?
+    let from = cx.eval(cx.xs[t], fp)?
+    if cx.is_bits(from) && lazy_kind(from) < 2 {
+        let e = cx.choose_bits(x, from, fp)?
+        if e != UNDEF { return e }
+        return err("Attempted to compute the value of an expression of form CHOOSE x \\in S: P, but no element of S satisfied P")?
+    }
+    let s0 = cx.as_set(from)?
     if !cx.v.finite(s0) { return err("Attempted to choose from the infinite set ${cx.show(s0)}")? }
     if cx.v.kind(s0) == O_SUBSET && cx.v.obj(s0).mat == 0 {
         let of = cx.v.data[cx.v.obj(s0).at]
@@ -612,6 +626,10 @@ priv fn Cx.fcn(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
 /// f[i] where f may be lazy.
 pub fn Cx.index(mut cx: Cx, f: u64, i: u64) -> u64 fails { Stop } {
     if f & 7 != T_LAZY { return cx.v.apply(f, i)? }
+    if cx.is_bits(f) {
+        let g = cx.force(f)?
+        return cx.v.apply(g, i)?
+    }
     let k = lazy_kind(f)
     if k == 2 {
         let p = cx.patches[lazy_id(f)]
@@ -640,6 +658,10 @@ pub fn Cx.domain(mut cx: Cx, f: u64) -> u64 fails { Stop } {
     while lazy_kind(g) == 2 {
         g = cx.patches[lazy_id(g)].base
         if g & 7 != T_LAZY { return cx.v.domain(g)? }
+    }
+    if cx.is_bits(g) {
+        let h = cx.force(g)?
+        return cx.v.domain(h)?
     }
     cx.v.domain(cx.shapes[lazy_id(g)].proto)?
 }
@@ -702,8 +724,18 @@ pub fn Cx.force(mut cx: Cx, x: u64) -> u64 fails { Stop } {
         let val = cx.canon(p.val)?
         return cx.v.except(base, p.key, val)?
     }
+    if lazy_kind(x) == 3 {
+        let p = cx.patches[lazy_id(x)]
+        let base = cx.as_set(p.base)?
+        let rest = cx.v.diff(base, p.key)?
+        return cx.v.cup(rest, p.val)?
+    }
     let next = lazy_kind(x) == 1
     let sh = cx.shapes[lazy_id(x)]
+    if sh.set {
+        cx.sighted()?
+        return cx.build_set(lazy_id(x), if next { 1 } else { 0 })
+    }
     if sh.leaf { return cx.shape_value(lazy_id(x).to_u32(), next)? }
     let o = cx.v.obj(sh.proto)
     let base = cx.v.tmp.len()
@@ -728,6 +760,7 @@ priv fn Cx.equal(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
 pub fn Cx.same(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
     if x == y { return true }
     if x & 7 != T_LAZY && y & 7 != T_LAZY { return cx.v.eq(x, y)? }
+    if cx.is_bits(x) || cx.is_bits(y) { return cx.same_set(x, y)? }
     let (l, r) = if x & 7 == T_LAZY { (x, y) } else { (y, x) }
     if r & 7 != T_LAZY && !is_fcn_kind(cx.v.kind(r)) {
         let f = cx.force(l)?
@@ -821,9 +854,12 @@ priv fn Cx.is_in_eval(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop 
     let y = cx.ir[b.to_u64()]
     let sp = cx.sp
     let base = cx.v.tmp.len()
-    let r = try cx.evalf(b, fp)
+    let r = try cx.eval(b, fp)
     match move r {
-        .Ok(s) => cx.member(e, s)?
+        .Ok(s) => if cx.is_bits(s) { cx.in_bits(e, s)? } else {
+            let t = cx.force(s)?
+            cx.member(e, t)?
+        }
         .Err(x) => {
             // The set itself cannot be built, for example [S -> {n \in Nat : n > 0}].
             if x.rc != 75 { fail x }
@@ -914,6 +950,11 @@ pub fn Cx.member(mut cx: Cx, e: u64, s: u64) -> bool fails { Stop } {
     if e & 7 != T_LAZY { return cx.v.member(e, s)? }
     let k = cx.v.kind(s)
     let o = if k != 0 { cx.v.obj(s) } else { cx.v.obj(cx.v.empty_set) }
+    if cx.is_bits(e) {
+        if k == O_SUBSET { return cx.within(e, cx.v.data[o.at])? }
+        let f = cx.force(e)?
+        return cx.v.member(f, s)?
+    }
     if k == O_FCNSET || k == O_RECSET || k == O_PROD {
         let d = cx.domain(e)?
         let n = cx.v.set_len(d)
@@ -941,6 +982,7 @@ pub fn Cx.member(mut cx: Cx, e: u64, s: u64) -> bool fails { Stop } {
 /// Value of a variable in the current or the next state.
 pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
     if cx.init || (next && !cx.given) {
+        cx.sighted()?
         let x = cx.nxt[v]
         if x == UNDEF { return err("In evaluation, the variable ${cx.name(cx.vars[v])}${if cx.init { "" } else { "'" }} is undefined")? }
         if x & 7 == T_LAZY && lazy_kind(x) != 2 {
@@ -954,20 +996,28 @@ pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
 
 priv fn Cx.shape_value(mut cx: Cx, s: u32, next: bool) -> u64 fails { Stop } {
     let sh = cx.shapes[s.to_u64()]
-    if !sh.leaf { return lazy(if next { 1 } else { 0 }, s) }
+    if !sh.leaf || sh.set { return lazy(if next { 1 } else { 0 }, s) }
+    cx.sighted()?
     let slot = sh.slot.to_u64()
-    let at = if next { slot + cx.ns } else { slot }
-    cx.touch(at)
+    let at = if next { 3 * slot + 1 } else { 3 * slot }
+    cx.touch_bits(at, ALL)
     cx.dicts[cx.fam[slot].to_u64()].vals[cx.cs[at].to_u64()]
 }
 
-/// Logs the first read of an entry of `cs`.
-pub fn Cx.touch(mut cx: Cx, at: u64) {
+/// Logs the first read of bits `m` of an entry of `cs`.
+pub fn Cx.touch_bits(mut cx: Cx, at: u64, m: u32) {
+    if cx.blind {
+        cx.peeked = true
+        return
+    }
     if cx.seen[at] != cx.epoch {
         cx.seen[at] = cx.epoch
-        cx.got[at] = ALL
-        cx.log.push((at.to_u32(), ALL))
+        cx.got[at] = 0
     }
+    let left = m & ~cx.got[at]
+    if left == 0 { return }
+    cx.got[at] = cx.got[at] | left
+    cx.log.push((at.to_u32(), left))
 }
 
 /// Whether the expression has the same value in both states.
@@ -1002,9 +1052,21 @@ pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
 
 priv fn Cx.same_shape(mut cx: Cx, s: u32) -> bool {
     let sh = cx.shapes[s.to_u64()]
+    if sh.set {
+        for i in 0..cx.places[sh.slot.to_u64()].slots.len() {
+            let at = 3 * cx.places[sh.slot.to_u64()].slots[i].to_u64() + 2
+            let d = cx.cs[at]
+            if d != 0 {
+                cx.touch_bits(at, 1u32 << d.trailing_zeros())
+                return false
+            }
+            cx.touch_bits(at, ALL)
+        }
+        return true
+    }
     if sh.leaf {
-        let at = sh.slot.to_u64() + 2 * cx.ns
-        cx.touch(at)
+        let at = 3 * sh.slot.to_u64() + 2
+        cx.touch_bits(at, ALL)
         return cx.cs[at] == 0
     }
     for i in 0..sh.n { if !cx.same_shape(sh.first + i) { return false } }

@@ -1,0 +1,857 @@
+/// Sets kept in the state as one bit per element, so that a step can look at the elements it cares
+/// about and leave the others open.
+namespace ttlab
+
+/// Elements per chunk; every chunk is a slot of its own.
+pub const CHUNK: u64 = 31
+
+/// With more elements than this a number per set takes less room than a bit per element.
+const WIDEST: u64 = 310
+
+/// Return code of an evaluation that had to look at the state although it should not.
+const BLIND: u32 = 1001
+
+/// The elements that sets at some places may have, numbered in order of appearance.
+pub struct Uni {
+    pub dict: Dict
+    /// Element numbers in TLC's order.
+    pub order: Vec<u32>
+    pub places: Vec<u32>
+    /// Slots per place; the last chunk has no elements yet.
+    pub chunks: u64
+    /// Some shape that uses it.
+    pub shape: u32
+}
+
+/// Where one set is kept.
+pub struct Place {
+    pub uni: u32
+    pub slots: Vec<u32>
+}
+
+/// The elements for which a formula under a binder is not decided by the element alone, given the values
+/// of the other variables in it.
+pub struct Cands {
+    key: Vec<u64>
+    uni: u32
+    /// Elements sorted out so far.
+    seen: u64
+    pub list: Vec<u32>
+    /// Whether the presence of an element decides the formula.
+    pub sure: Vec<bool>
+    pub all_sure: bool
+    /// Bits of `list`, per chunk.
+    pub mask: Vec<u32>
+}
+
+/// 0 for a set of the current state, 1 for one of the next.
+priv fn part_of(x: u64) -> u64 { lazy_kind(x) }
+
+/// Whether `x` is a set that is not built yet.
+pub fn Cx.is_bits(cx: Cx, x: u64) -> bool { x & 7 == T_LAZY && (lazy_kind(x) == 3 || lazy_kind(x) < 2 && cx.shapes[lazy_id(x)].set) }
+
+/// Number of element `x0` in universe `u`, added when new.
+pub fn Cx.elem(mut cx: Cx, u: u64, x0: u64) -> u32 fails { Stop } {
+    let x = cx.canon(x0)?
+    let n = cx.unis[u].dict.vals.len()
+    let c = cx.unis[u].dict.id(x)
+    if c.to_u64() < n { return c }
+    cx.fresh += 1
+    if n >= WIDEST { return cx.reshape_at(cx.unis[u].shape)? }
+    let lo: u64 = 0
+    let hi = cx.unis[u].order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let y = cx.unis[u].dict.vals[cx.unis[u].order[mid].to_u64()]
+        let r = try cx.v.cmp(y, x)
+        match move r {
+            .Ok(d) => { if d < 0 { lo = mid + 1 } else { hi = mid } }
+            .Err(_) => { return cx.reshape_at(cx.unis[u].shape)? }
+        }
+    }
+    let _ = try cx.unis[u].order.insert(lo, c)
+    if n >= cx.unis[u].chunks * CHUNK {
+        // More at once than there is room for: start over with enough of it.
+        cx.misfit = NONE
+        return stop(RESHAPE, "room")?
+    }
+    c
+}
+
+pub fn Cx.elem_value(cx: Cx, u: u64, e: u32) -> u64 { cx.unis[u].dict.vals[e.to_u64()] }
+
+/// Whether some universe has used up its spare chunk.
+pub fn Cx.short(cx: Cx) -> bool {
+    for u in cx.unis { if u.places.len() > 0 && u.dict.vals.len() > (u.chunks - 1) * CHUNK { return true } }
+    false
+}
+
+/// Gives every universe a chunk without elements again.
+pub fn Cx.stretch(mut cx: Cx) {
+    for u in 0..cx.unis.len() {
+        while cx.unis[u].places.len() > 0 && cx.unis[u].dict.vals.len() > (cx.unis[u].chunks - 1) * CHUNK {
+            let c = cx.unis[u].chunks
+            cx.unis[u].chunks = c + 1
+            for i in 0..cx.unis[u].places.len() {
+                let p = cx.unis[u].places[i].to_u64()
+                let slot = cx.add_slot(NONE, c.to_u32())
+                cx.places[p].slots.push(slot)
+                cx.home.push(p.to_u32())
+            }
+        }
+    }
+    cx.size_slots()
+}
+
+/// Elements that chunk `c` of universe `u` has.
+pub fn Cx.known(cx: Cx, u: u64, c: u64) -> u32 {
+    let n = cx.unis[u].dict.vals.len()
+    if n <= c * CHUNK { 0 } else if n >= (c + 1) * CHUNK { CHUNK.to_u32() } else { (n - c * CHUNK).to_u32() }
+}
+
+/// Lays out a place for a set of the universe that belongs to `path`.
+pub fn Cx.new_place(mut cx: Cx, shape: u32, path: u64) -> u32 {
+    let u = cx.uni_at.get_cloned(path) ?? NONE
+    if u == NONE {
+        u = cx.unis.len().to_u32()
+        cx.unis.push(Uni { dict: Dict { vals: [], table: Vec.filled(16, 0) }, order: [], places: [], chunks: 2, shape })
+        cx.uni_at.insert(path, u)
+    }
+    let p = cx.places.len().to_u32()
+    cx.unis[u.to_u64()].places.push(p)
+    cx.unis[u.to_u64()].shape = shape
+    let slots: Vec<u32> = []
+    for c in 0..cx.unis[u.to_u64()].chunks {
+        slots.push(cx.add_slot(NONE, c.to_u32()))
+        cx.home.push(p)
+    }
+    cx.places.push(Place { uni: u, slots: move slots })
+    p
+}
+
+// ---------------------------------------------------------------- reading
+
+priv fn Cx.bit_at(cx: Cx, p: u64, e: u32, part: u64) -> u64 { 3 * cx.places[p].slots[e.to_u64() / CHUNK].to_u64() + part }
+
+/// Whether element `e` is there, without noting it.
+priv fn Cx.peek(cx: Cx, p: u64, e: u32, part: u64) -> bool { cx.cs[cx.bit_at(p, e, part)] >> (e % 31) & 1 != 0 }
+
+/// Whether element `e` is there.
+pub fn Cx.has_elem(mut cx: Cx, p: u64, e: u32, part: u64) -> bool {
+    let at = cx.bit_at(p, e, part)
+    cx.touch_bits(at, 1u32 << (e % 31))
+    cx.cs[at] >> (e % 31) & 1 != 0
+}
+
+/// Notes the bits `mask` per chunk, and that no element unknown so far is there.
+priv fn Cx.read_known(mut cx: Cx, p: u64, part: u64, mask: Vec<u32>) {
+    let u = cx.places[p].uni.to_u64()
+    for c in 0..cx.places[p].slots.len() {
+        let n = cx.known(u, c)
+        let open = if n >= 31 { 0u32 } else { ~((1u32 << n) - 1) }
+        let m = open | if c < mask.len() { mask[c] } else { 0u32 }
+        if m != 0 { cx.touch_bits(3 * cx.places[p].slots[c].to_u64() + part, m) }
+    }
+}
+
+priv fn Cx.read_all(mut cx: Cx, p: u64, part: u64) { for c in 0..cx.places[p].slots.len() { cx.touch_bits(3 * cx.places[p].slots[c].to_u64() + part, ALL) } }
+
+/// Builds the set kept at shape `s`.
+pub fn Cx.build_set(mut cx: Cx, s: u64, part: u64) -> u64 {
+    let p = cx.shapes[s].slot.to_u64()
+    cx.read_all(p, part)
+    cx.set_there(p, part)
+}
+
+/// The set at place `p`, without noting anything.
+pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
+    let u = cx.places[p].uni.to_u64()
+    let base = cx.v.tmp.len()
+    for i in 0..cx.unis[u].order.len() {
+        let e = cx.unis[u].order[i]
+        if cx.peek(p, e, part) { cx.v.tmp.push(cx.unis[u].dict.vals[e.to_u64()]) }
+    }
+    cx.v.mk_sorted_set(base)
+}
+
+/// Number of elements of an unbuilt set of the state.
+pub fn Cx.count_bits(mut cx: Cx, x: u64) -> u64 {
+    let p = cx.shapes[lazy_id(x)].slot.to_u64()
+    cx.read_all(p, part_of(x))
+    let n: u64 = 0
+    for c in 0..cx.places[p].slots.len() { n += cx.cs[3 * cx.places[p].slots[c].to_u64() + part_of(x)].popcount().to_u64() }
+    n
+}
+
+// ---------------------------------------------------------------- operations
+
+/// (x \ sub) \cup add, not built.
+priv fn Cx.patched(mut cx: Cx, x: u64, sub: u64, add: u64) -> u64 fails { Stop } {
+    if sub == cx.v.empty_set && add == cx.v.empty_set { return x }
+    let (base, sub2, add2) = if lazy_kind(x) == 3 {
+        let p = cx.patches[lazy_id(x)]
+        let s = cx.v.cup(p.key, sub)?
+        let a = cx.v.diff(p.val, sub)?
+        let b = cx.v.cup(a, add)?
+        (p.base, s, b)
+    } else { (x, sub, add) }
+    cx.patches.push(Patch { base, key: sub2, val: add2 })
+    lazy(3, cx.patches.len().to_u32() - 1)
+}
+
+/// `x` as an explicit set, or an error.
+pub fn Cx.as_set(mut cx: Cx, x: u64) -> u64 fails { Stop } {
+    let y = if x & 7 == T_LAZY { cx.force(x)? } else { x }
+    if is_set_kind(cx.v.kind(y)) { return y }
+    err("Expected a set but got ${cx.show(y)}")?
+}
+
+pub fn Cx.union2(mut cx: Cx, a: u64, b: u64) -> u64 fails { Stop } {
+    if cx.is_bits(a) || cx.is_bits(b) {
+        let (l, r0) = if cx.is_bits(a) { (a, b) } else { (b, a) }
+        let r = cx.as_set(r0)?
+        if cx.v.finite(r) {
+            let e = cx.v.explicit(r)?
+            return cx.patched(l, cx.v.empty_set, e)?
+        }
+        let f = cx.force(l)?
+        return cx.v.cup(f, r)?
+    }
+    let x = cx.as_set(a)?
+    let y = cx.as_set(b)?
+    cx.v.cup(x, y)?
+}
+
+/// The elements of `a` that are in `b`, or those that are not.
+priv fn Cx.sift(mut cx: Cx, a: u64, b: u64, want: bool) -> u64 fails { Stop } {
+    let base = cx.v.tmp.len()
+    for i in 0..cx.v.set_len(a) {
+        let e = cx.v.set_at(a, i)
+        if cx.in_bits(e, b)? == want { cx.v.tmp.push(e) }
+    }
+    cx.v.mk_sorted_set(base)
+}
+
+pub fn Cx.minus(mut cx: Cx, a: u64, b0: u64) -> u64 fails { Stop } {
+    if cx.is_bits(b0) && !cx.is_bits(a) {
+        let x = cx.as_set(a)?
+        if cx.v.finite(x) {
+            let e = cx.v.explicit(x)?
+            return cx.sift(e, b0, false)?
+        }
+    }
+    let b = cx.as_set(b0)?
+    if cx.is_bits(a) && cx.v.finite(b) {
+        let e = cx.v.explicit(b)?
+        return cx.patched(a, e, cx.v.empty_set)?
+    }
+    let x = cx.as_set(a)?
+    cx.v.diff(x, b)?
+}
+
+pub fn Cx.meet(mut cx: Cx, a: u64, b: u64) -> u64 fails { Stop } {
+    if cx.is_bits(a) || cx.is_bits(b) {
+        let (l, r0) = if cx.is_bits(a) { (a, b) } else { (b, a) }
+        let r = cx.as_set(r0)?
+        if cx.v.finite(r) {
+            let e = cx.v.explicit(r)?
+            return cx.sift(e, l, true)?
+        }
+        let f = cx.force(l)?
+        return cx.v.cap(f, r)?
+    }
+    let x = cx.as_set(a)?
+    let y = cx.as_set(b)?
+    cx.v.cap(x, y)?
+}
+
+/// Whether `e` is in the unbuilt set `s`.
+pub fn Cx.in_bits(mut cx: Cx, e: u64, s: u64) -> bool fails { Stop } {
+    let c = cx.canon(e)?
+    if lazy_kind(s) == 3 {
+        let p = cx.patches[lazy_id(s)]
+        if cx.v.member(c, p.val)? { return true }
+        if p.key != cx.v.empty_set && cx.v.member(c, p.key)? { return false }
+        return cx.in_bits(c, p.base)?
+    }
+    let p = cx.shapes[lazy_id(s)].slot.to_u64()
+    let i = cx.elem(cx.places[p].uni.to_u64(), c)?
+    cx.has_elem(p, i, part_of(s))
+}
+
+/// Whether every element of `a` is in `b`, where at least one of them is not built.
+pub fn Cx.within(mut cx: Cx, a: u64, b: u64) -> bool fails { Stop } {
+    if !cx.is_bits(a) || lazy_kind(a) == 3 {
+        let x = cx.as_set(a)?
+        let e = cx.v.explicit(x)?
+        if !cx.is_bits(b) { return cx.v.subset(e, cx.as_set(b)?)? }
+        for i in 0..cx.v.set_len(e) { if !cx.in_bits(cx.v.set_at(e, i), b)? { return false } }
+        return true
+    }
+    let p = cx.shapes[lazy_id(a)].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    if cx.is_bits(b) {
+        for i in 0..cx.unis[u].order.len() {
+            let e = cx.unis[u].order[i]
+            if cx.peek(p, e, part_of(a)) && !cx.in_bits(cx.elem_value(u, e), b)? {
+                let _ = cx.has_elem(p, e, part_of(a))
+                return false
+            }
+        }
+        cx.read_all(p, part_of(a))
+        return true
+    }
+    let r = cx.as_set(b)?
+    let c = cx.outside(u, r)?
+    for i in 0..cx.cands[c].list.len() {
+        let e = cx.cands[c].list[i]
+        if cx.peek(p, e, part_of(a)) { return !cx.has_elem(p, e, part_of(a)) }
+    }
+    let mask = cx.cands[c].mask.clone()
+    cx.read_known(p, part_of(a), mask)
+    true
+}
+
+/// Equality with at least one side not built.
+pub fn Cx.same_set(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
+    let (l, r) = if cx.is_bits(x) && lazy_kind(x) != 3 { (x, y) } else { (y, x) }
+    if !cx.is_bits(l) || lazy_kind(l) == 3 {
+        let a = cx.force(l)?
+        let b = cx.force(r)?
+        return cx.v.eq(a, b)?
+    }
+    let s = lazy_id(l)
+    let p = cx.shapes[s].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    let part = part_of(l)
+    if cx.is_bits(r) {
+        let near = lazy_kind(r) < 2 && lazy_id(r) == s
+        let q = if lazy_kind(r) == 3 { cx.patches[lazy_id(r)] } else { Patch { base: r, key: cx.v.empty_set, val: cx.v.empty_set } }
+        if near || lazy_kind(q.base) < 2 && lazy_id(q.base) == s {
+            // Both speak of the same place: compare what changed there with what should have.
+            let hit: Vec<u32> = Vec.filled(cx.unis[u].chunks, 0)
+            let put: Vec<u32> = Vec.filled(cx.unis[u].chunks, 0)
+            for i in 0..cx.v.set_len(q.key) {
+                let e = cx.elem(u, cx.v.set_at(q.key, i))?.to_u64()
+                hit[e / CHUNK] = hit[e / CHUNK] | 1u32 << (e % CHUNK).to_u32()
+            }
+            for i in 0..cx.v.set_len(q.val) {
+                let e = cx.elem(u, cx.v.set_at(q.val, i))?.to_u64()
+                hit[e / CHUNK] = hit[e / CHUNK] | 1u32 << (e % CHUNK).to_u32()
+                put[e / CHUNK] = put[e / CHUNK] | 1u32 << (e % CHUNK).to_u32()
+            }
+            for c in 0..cx.places[p].slots.len() {
+                let at = 3 * cx.places[p].slots[c].to_u64()
+                if lazy_kind(q.base) != part {
+                    let d = cx.cs[at + 2] & ~hit[c]
+                    if d != 0 {
+                        cx.touch_bits(at + 2, 1u32 << d.trailing_zeros())
+                        return false
+                    }
+                    if ~hit[c] != 0 { cx.touch_bits(at + 2, ~hit[c]) }
+                }
+                let w = (cx.cs[at + part] ^ put[c]) & hit[c]
+                if w != 0 {
+                    cx.touch_bits(at + part, 1u32 << w.trailing_zeros())
+                    return false
+                }
+                if hit[c] != 0 { cx.touch_bits(at + part, hit[c]) }
+            }
+            return true
+        }
+    }
+    let f = cx.force(r)?
+    if !is_set_kind(cx.v.kind(f)) || !cx.v.finite(f) {
+        let a = cx.force(l)?
+        return cx.v.eq(a, f)?
+    }
+    let e = cx.v.explicit(f)?
+    let want: Vec<u32> = Vec.filled(cx.unis[u].chunks, 0)
+    for i in 0..cx.v.set_len(e) {
+        let j = cx.elem(u, cx.v.set_at(e, i))?.to_u64()
+        want[j / CHUNK] = want[j / CHUNK] | 1u32 << (j % CHUNK).to_u32()
+    }
+    for c in 0..cx.places[p].slots.len() {
+        let at = 3 * cx.places[p].slots[c].to_u64() + part
+        let d = cx.cs[at] ^ want[c]
+        if d != 0 {
+            cx.touch_bits(at, 1u32 << d.trailing_zeros())
+            return false
+        }
+    }
+    cx.read_all(p, part)
+    true
+}
+
+// ---------------------------------------------------------------- candidates
+
+/// What formula `n` comes to when that shows without looking at the state: 0 false, 1 true, 2 open.
+pub fn Cx.quick(mut cx: Cx, n: u32, fp: u64) -> u8 {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .And | .Or => {
+            let stop: u8 = if x.op == .And { 0 } else { 1 }
+            let r: u8 = 1 - stop
+            for i in 0..x.b.to_u64() {
+                let q = cx.quick(cx.xs[x.a.to_u64() + i], fp)
+                if q == stop { return q }
+                if q == 2 { r = 2 }
+            }
+            r
+        }
+        .Not => {
+            let q = cx.quick(x.a, fp)
+            if q == 2 { 2 } else { 1 - q }
+        }
+        .Imp => {
+            let a = cx.quick(x.a, fp)
+            if a == 0 { return 1 }
+            let b = cx.quick(x.b, fp)
+            if b == 1 || a == 1 { b } else { 2 }
+        }
+        .If => {
+            let c = cx.quick(x.a, fp)
+            if c == 1 { return cx.quick(x.b, fp) }
+            if c == 0 { return cx.quick(x.c, fp) }
+            let a = cx.quick(x.b, fp)
+            if a == cx.quick(x.c, fp) { a } else { 2 }
+        }
+        .Let => {
+            cx.bind_lets(x, fp)
+            cx.quick(x.c, fp)
+        }
+        .Loc => {
+            let v = cx.st[fp + x.a.to_u64()]
+            if v == TRUE { return 1 }
+            if v == FALSE { return 0 }
+            if v & 7 != T_NONE || v == UNDEF { return 2 }
+            cx.quick_leaf(n, fp)
+        }
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            if op.memo || op.fl & FL_REC != 0 { return cx.quick_leaf(n, fp) }
+            let old = cx.sp
+            let r: u8 = 2
+            let f = try cx.enter(x, op, fp)
+            match move f {
+                .Ok(g) => { r = cx.quick(op.body, g) }
+                .Err(_) => {}
+            }
+            cx.sp = old
+            r
+        }
+        _ => if x.lvl >= 2 { 2 } else { cx.quick_leaf(n, fp) }
+    }
+}
+
+priv fn Cx.quick_leaf(mut cx: Cx, n: u32, fp: u64) -> u8 {
+    let sp = cx.sp
+    let tmp = cx.v.tmp.len()
+    let impure = cx.impure
+    let (primed, sink, given) = (cx.primed, cx.sink, cx.given)
+    let conts = cx.conts.len()
+    cx.peeked = false
+    let r = try cx.evalb(n, fp)
+    cx.primed = primed
+    cx.sink = sink
+    cx.given = given
+    cx.conts.truncate(conts)
+    let bad = cx.peeked || cx.impure
+    cx.peeked = false
+    cx.impure = impure
+    match move r {
+        .Ok(b) => if bad { 2 } else if b { 1 } else { 0 }
+        .Err(_) => {
+            cx.sp = sp
+            cx.v.tmp.truncate(tmp)
+            2
+        }
+    }
+}
+
+/// The place that set expression `n` always names, as a shape, or NONE.
+pub fn Cx.place_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
+    if cx.shapes.len() == 0 { return NONE }
+    let old = cx.blind
+    let sp = cx.sp
+    let tmp = cx.v.tmp.len()
+    cx.blind = true
+    cx.peeked = false
+    let r = try cx.eval(n, fp)
+    let bad = cx.peeked
+    cx.peeked = false
+    cx.blind = old
+    match move r {
+        .Ok(v) => if !bad && cx.is_bits(v) && lazy_kind(v) == 0 { lazy_id(v).to_u32() } else { NONE }
+        .Err(_) => {
+            cx.sp = sp
+            cx.v.tmp.truncate(tmp)
+            NONE
+        }
+    }
+}
+
+/// Fails when the state must not be looked at.
+pub fn Cx.sighted(mut cx: Cx) fails { Stop } {
+    if cx.blind {
+        cx.peeked = true
+        stop<()>(BLIND, "")?
+    }
+}
+
+/// The entry for `key`, sorted out up to the last element of universe `u` by `cx.sort_out`.
+priv fn Cx.cands_at(mut cx: Cx, move key: Vec<u64>, u: u64) -> u64 {
+    let h: u64 = 0x9E37
+    for k in key { h = mix(h, k) }
+    loop {
+        let i = cx.cand_at.get_cloned(h) ?? NONE
+        if i == NONE { break }
+        let same = cx.cands[i.to_u64()].key.len() == key.len()
+        if same { for j in 0..key.len() { if cx.cands[i.to_u64()].key[j] != key[j] { same = false } } }
+        if same { return i.to_u64() }
+        h = mix(h, 1)
+    }
+    cx.cand_at.insert(h, cx.cands.len().to_u32())
+    cx.cands.push(Cands { key: move key, uni: u.to_u32(), seen: 0, list: [], sure: [], all_sure: true, mask: [] })
+    cx.cands.len() - 1
+}
+
+/// Enters what was found about the elements from number `seen` on: 0 left out, 1 open, 2 decided.
+priv fn Cx.sort_out(mut cx: Cx, c: u64, how: Vec<u8>) {
+    let u = cx.cands[c].uni.to_u64()
+    let first = cx.cands[c].seen.to_u32()
+    let old: Map<u32, bool> = Map.new()
+    for i in 0..cx.cands[c].list.len() { old.insert(cx.cands[c].list[i], cx.cands[c].sure[i]) }
+    cx.cands[c].list.clear()
+    cx.cands[c].sure.clear()
+    cx.cands[c].all_sure = true
+    cx.cands[c].mask = Vec.filled(cx.unis[u].chunks, 0)
+    for i in 0..cx.unis[u].order.len() {
+        let e = cx.unis[u].order[i]
+        let sure = false
+        if e >= first {
+            let h = how[(e - first).to_u64()]
+            if h == 0 { continue }
+            sure = h == 2
+        } else {
+            let o = old.get_cloned(e)
+            if o is .Some(s) { sure = s } else { continue }
+        }
+        cx.cands[c].list.push(e)
+        cx.cands[c].sure.push(sure)
+        if !sure { cx.cands[c].all_sure = false }
+        cx.cands[c].mask[e.to_u64() / CHUNK] = cx.cands[c].mask[e.to_u64() / CHUNK] | 1u32 << (e % 31)
+    }
+    cx.cands[c].seen = cx.unis[u].dict.vals.len()
+}
+
+/// Elements of universe `u` that are not in the set `b`.
+priv fn Cx.outside(mut cx: Cx, u: u64, b: u64) -> u64 fails { Stop } {
+    let c = cx.cands_at([1, b, u], u)
+    let n = cx.unis[u].dict.vals.len()
+    if cx.cands[c].seen == n { return c }
+    let how: Vec<u8> = []
+    for i in cx.cands[c].seen..n { how.push(if cx.v.member(cx.unis[u].dict.vals[i], b)? { 0 } else { 2 }) }
+    cx.sort_out(c, how)
+    c
+}
+
+/// Elements that matter for binder number `i` of `x`, whose body should come out as `want`.
+priv fn Cx.matter(mut cx: Cx, x: Ir, i: u64, want: bool, u: u64, fp: u64) -> u64 fails { Stop } {
+    let f = cx.free_at.get_cloned(x.a) ?? NONE
+    if f == NONE {
+        let w = Walk { used: [], bound: [], ops: [], lost: false }
+        cx.walk(x.c, 0, 0, mut w)
+        for j in 0..x.b.to_u64() { cx.walk_binder(x.a.to_u64() + 3 * j, 0, mut w) }
+        let out: Vec<(u32, u32)> = []
+        for p in w.used {
+            let bound = false
+            if p.0 == 0 { for s in w.bound { if s == p.1 { bound = true } } }
+            for q in out { if q.0 == p.0 && q.1 == p.1 { bound = true } }
+            if !bound { out.push(p) }
+        }
+        f = cx.frees.len().to_u32()
+        cx.frees.push(move out)
+        cx.free_at.insert(x.a, f)
+        cx.lost.push(w.lost)
+    }
+    let key: Vec<u64> = [if want { 2 } else { 3 }, x.a.to_u64() + 3 * i, u]
+    let blind = cx.blind
+    let loose = cx.lost[f.to_u64()]
+    cx.blind = true
+    for j in 0..cx.frees[f.to_u64()].len() {
+        let (up, slot) = cx.frees[f.to_u64()][j]
+        let g = fp
+        for _ in 0..up { g = cx.st[g - 1] }
+        let at = g + slot.to_u64()
+        if cx.st[at] & 7 == T_NONE && cx.st[at] != UNDEF {
+            // A definition: its value, when it has one apart from the state.
+            let sp = cx.sp
+            let tmp = cx.v.tmp.len()
+            cx.peeked = false
+            let r = try cx.slot(at)
+            if r is .Err(_) {
+                cx.sp = sp
+                cx.v.tmp.truncate(tmp)
+            }
+            cx.peeked = false
+        }
+        let v = cx.st[at]
+        key.push(if v & 7 == T_NONE { UNDEF } else { v })
+        // These only mean something during one evaluation.
+        if v & 7 == T_LAZY && lazy_kind(v) > 1 || v & 7 == T_OP && (v >> 3) & 0xffff_ffff != 0 { loose = true }
+    }
+    cx.blind = blind
+    if loose { key = [4, u] }
+    let c = cx.cands_at(move key, u)
+    let n = cx.unis[u].dict.vals.len()
+    if cx.cands[c].seen == n { return c }
+    let how: Vec<u8> = []
+    let last = i + 1 == x.b.to_u64()
+    for e in cx.cands[c].seen..n {
+        if loose {
+            how.push(1)
+            continue
+        }
+        cx.bind(x.a.to_u64() + 3 * i, cx.unis[u].dict.vals[e], fp)?
+        for j in i + 1..x.b.to_u64() {
+            let t = x.a.to_u64() + 3 * j
+            let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
+            for s in 0..width { cx.st[fp + cx.xs[t + 1].to_u64() + s] = UNDEF }
+        }
+        cx.blind = true
+        let q = cx.quick(x.c, fp)
+        cx.blind = blind
+        how.push(if q == 2 { 1 } else if (q == 1) != want { 0 } else if last { 2 } else { 1 })
+    }
+    cx.sort_out(c, how)
+    c
+}
+
+/// Variables of frames that a formula mentions.
+struct Walk {
+    /// (frames up, slot).
+    used: Vec<(u32, u32)>
+    bound: Vec<u32>
+    ops: Vec<(u32, u32, u32)>
+    lost: bool
+}
+
+priv fn Cx.walk_binder(mut cx: Cx, t: u64, skip: u32, mut w: Walk) {
+    if skip != 0 { return }
+    let width = if cx.xs[t + 2] == 0 { 1u32 } else { cx.xs[t + 2] }
+    for j in 0..width { w.bound.push(cx.xs[t + 1] + j) }
+}
+
+/// Notes the variables in `n`. Frames less than `skip` up are its own; the one `skip` up is `base` up from
+/// where the walk began.
+priv fn Cx.walk(mut cx: Cx, n: u32, skip: u32, base: u32, mut w: Walk) {
+    if n == NONE { return }
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Nop | .Const | .Memo | .Var | .VarP => {}
+        .Loc => { if skip == 0 { w.used.push((base, x.a)) } }
+        .Up => { if x.a >= skip { w.used.push((base + x.a - skip, x.b)) } }
+        .Prime | .Not | .Neg | .Subset | .Union | .Domain | .Unch | .En | .Always | .Event | .Field => cx.walk(x.a, skip, base, mut w)
+        .And | .Or | .Tuple | .SetOf | .Prod => { for i in 0..x.b.to_u64() { cx.walk(cx.xs[x.a.to_u64() + i], skip, base, mut w) } }
+        .Imp | .Iff | .Eq | .Ne | .In | .NotIn | .SubEq | .App | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Range | .Cup | .Cap | .Diff | .FcnSet | .Leads | .SqAct | .AnAct | .Wf | .Sf => {
+            cx.walk(x.a, skip, base, mut w)
+            cx.walk(x.b, skip, base, mut w)
+        }
+        .If => {
+            cx.walk(x.a, skip, base, mut w)
+            cx.walk(x.b, skip, base, mut w)
+            cx.walk(x.c, skip, base, mut w)
+        }
+        .Case => {
+            for i in 0..2 * x.b.to_u64() { cx.walk(cx.xs[x.a.to_u64() + i], skip, base, mut w) }
+            cx.walk(x.c, skip, base, mut w)
+        }
+        .All | .Any | .Choose | .Filter | .MapSet | .Fcn => {
+            for i in 0..x.b.to_u64() {
+                cx.walk(cx.xs[x.a.to_u64() + 3 * i], skip, base, mut w)
+                cx.walk_binder(x.a.to_u64() + 3 * i, skip, mut w)
+            }
+            cx.walk(x.c, skip, base, mut w)
+        }
+        .Except => {
+            cx.walk(x.a, skip, base, mut w)
+            let at = x.b.to_u64()
+            for _ in 0..x.c {
+                let len = cx.xs[at].to_u64()
+                if cx.xs[at + 1] != NONE && skip == 0 { w.bound.push(cx.xs[at + 1]) }
+                for i in 0..len + 1 { cx.walk(cx.xs[at + 2 + i], skip, base, mut w) }
+                at += 3 + len
+            }
+        }
+        .Rec | .RecSet => { for i in 0..x.b.to_u64() { cx.walk(cx.xs[x.a.to_u64() + 2 * i + 1], skip, base, mut w) } }
+        .B => { for i in 0..x.c.to_u64() { cx.walk(cx.xs[x.b.to_u64() + i], skip, base, mut w) } }
+        .Let => {
+            for i in 0..x.b.to_u64() {
+                if skip == 0 { w.bound.push(cx.xs[x.a.to_u64() + 2 * i]) }
+                cx.walk(cx.xs[x.a.to_u64() + 2 * i + 1], skip, base, mut w)
+            }
+            cx.walk(x.c, skip, base, mut w)
+        }
+        .Call => {
+            for i in 0..x.c.to_u64() { cx.walk(cx.xs[x.b.to_u64() + 1 + i], skip, base, mut w) }
+            cx.walk_op(x.a, cx.xs[x.b.to_u64()], skip, base, mut w)
+        }
+        .CallArg => {
+            cx.walk(x.a, skip, base, mut w)
+            for i in 0..x.c.to_u64() { cx.walk(cx.xs[x.b.to_u64() + i], skip, base, mut w) }
+        }
+        .Lam => cx.walk_op(x.a, x.b, skip, base, mut w)
+        .FcnOp => {
+            cx.walk(x.b, skip, base, mut w)
+            cx.walk_op(x.a, x.c, skip, base, mut w)
+        }
+        _ => { w.lost = true }
+    }
+}
+
+/// The body of operator `o`, whose frame hangs `link - 1` frames up, or on none when `link` is 0.
+priv fn Cx.walk_op(mut cx: Cx, o: u32, link: u32, skip: u32, base: u32, mut w: Walk) {
+    if link == 0 { return }
+    let s2 = if skip + 2 > link + 1 { skip + 2 - link } else { 1 }
+    let b2 = base + link + s2 - 2 - skip
+    for p in w.ops { if p.0 == o && p.1 == s2 && p.2 == b2 { return } }
+    w.ops.push((o, s2, b2))
+    cx.walk(cx.ops[o.to_u64()].body, s2, b2, mut w)
+}
+
+// ---------------------------------------------------------------- binders over unbuilt sets
+
+/// `exists` for binder `i` over the unbuilt set `s` of the state.
+pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64) -> bool fails { Stop } {
+    cx.sighted()?
+    let p = cx.shapes[lazy_id(s)].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    let part = part_of(s)
+    let last = i + 1 == x.b.to_u64()
+    let c = cx.matter(x, i, want, u, fp)?
+    if last && cx.cands[c].all_sure {
+        for j in 0..cx.cands[c].list.len() {
+            let e = cx.cands[c].list[j]
+            if cx.peek(p, e, part) { return cx.has_elem(p, e, part) }
+        }
+        let mask = cx.cands[c].mask.clone()
+        cx.read_known(p, part, mask)
+        return false
+    }
+    let mask = cx.cands[c].mask.clone()
+    cx.read_known(p, part, mask)
+    let list = cx.cands[c].list.clone()
+    let sure = cx.cands[c].sure.clone()
+    for j in 0..list.len() {
+        if !cx.peek(p, list[j], part) { continue }
+        if last && sure[j] { return true }
+        cx.bind(x.a.to_u64() + 3 * i, cx.elem_value(u, list[j]), fp)?
+        if last { if cx.evalb(x.c, fp)? == want { return true } } else if cx.exists(x, fp, i + 1, want)? { return true }
+    }
+    false
+}
+
+/// The elements of the unbuilt set `s` that matter for binder `i` of `x`, in TLC's order.
+pub fn Cx.present(mut cx: Cx, x: Ir, i: u64, s: u64, fp: u64) -> Vec<u64> fails { Stop } {
+    cx.sighted()?
+    let p = cx.shapes[lazy_id(s)].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    let c = cx.matter(x, i, true, u, fp)?
+    let mask = cx.cands[c].mask.clone()
+    cx.read_known(p, part_of(s), mask)
+    let out: Vec<u64> = []
+    for j in 0..cx.cands[c].list.len() {
+        let e = cx.cands[c].list[j]
+        if cx.peek(p, e, part_of(s)) { out.push(cx.elem_value(u, e)) }
+    }
+    out
+}
+
+pub fn Cx.filter_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } {
+    cx.sighted()?
+    let p = cx.shapes[lazy_id(s)].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    let c = cx.matter(x, 0, true, u, fp)?
+    let mask = cx.cands[c].mask.clone()
+    cx.read_known(p, part_of(s), mask)
+    let list = cx.cands[c].list.clone()
+    let sure = cx.cands[c].sure.clone()
+    let base = cx.v.tmp.len()
+    for j in 0..list.len() {
+        if !cx.peek(p, list[j], part_of(s)) { continue }
+        let e = cx.elem_value(u, list[j])
+        if !sure[j] {
+            cx.bind(x.a.to_u64(), e, fp)?
+            if !(cx.evalb(x.c, fp)?) { continue }
+        }
+        cx.v.tmp.push(e)
+    }
+    cx.v.mk_sorted_set(base)
+}
+
+/// The first element of the unbuilt set `s` that satisfies the body of `x`, or UNDEF.
+pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } {
+    cx.sighted()?
+    let p = cx.shapes[lazy_id(s)].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    let c = cx.matter(x, 0, true, u, fp)?
+    let list = cx.cands[c].list.clone()
+    let sure = cx.cands[c].sure.clone()
+    for j in 0..list.len() {
+        if !cx.has_elem(p, list[j], part_of(s)) { continue }
+        let e = cx.elem_value(u, list[j])
+        if sure[j] { return e }
+        cx.bind(x.a.to_u64(), e, fp)?
+        if cx.evalb(x.c, fp)? { return e }
+    }
+    cx.read_known(p, part_of(s), [])
+    UNDEF
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Makes the set at shape `s` of the successor equal to `x0`.
+pub fn Cx.write_set(mut cx: Cx, s: u32, x0: u64) fails { Stop } {
+    let p = cx.shapes[s.to_u64()].slot.to_u64()
+    let u = cx.places[p].uni.to_u64()
+    let x = x0
+    if x & 7 == T_LAZY {
+        if x == lazy(0, s) {
+            cx.unwrite(s)
+            return
+        }
+        if lazy_kind(x) == 3 {
+            let q = cx.patches[lazy_id(x)]
+            if q.base == lazy(0, s) {
+                cx.unwrite(s)
+                for i in 0..cx.v.set_len(q.key) {
+                    let e = cx.elem(u, cx.v.set_at(q.key, i))?
+                    cx.put(cx.places[p].slots[e.to_u64() / CHUNK], ~(1u32 << (e % 31)), 0)
+                }
+                for i in 0..cx.v.set_len(q.val) {
+                    let e = cx.elem(u, cx.v.set_at(q.val, i))?
+                    cx.put(cx.places[p].slots[e.to_u64() / CHUNK], ~(1u32 << (e % 31)), 1u32 << (e % 31))
+                }
+                return
+            }
+        }
+        if lazy_kind(x) == 0 && cx.is_bits(x) {
+            let from = cx.shapes[lazy_id(x)].slot.to_u64()
+            if cx.places[from].uni.to_u64() == u {
+                cx.read_all(from, 0)
+                for c in 0..cx.places[p].slots.len() { cx.put(cx.places[p].slots[c], 0, cx.cs[3 * cx.places[from].slots[c].to_u64()]) }
+                return
+            }
+        }
+        x = cx.force(x)?
+    }
+    if !is_set_kind(cx.v.kind(x)) || !cx.v.finite(x) { return cx.reshape(s)? }
+    let e = cx.v.explicit(x)?
+    let want: Vec<u32> = Vec.filled(cx.unis[u].chunks, 0)
+    for i in 0..cx.v.set_len(e) {
+        let j = cx.elem(u, cx.v.set_at(e, i))?.to_u64()
+        want[j / CHUNK] = want[j / CHUNK] | 1u32 << (j % CHUNK).to_u32()
+    }
+    for c in 0..cx.places[p].slots.len() { cx.put(cx.places[p].slots[c], 0, want[c]) }
+}

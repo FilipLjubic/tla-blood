@@ -60,7 +60,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
             }
             .Err(e) => {
                 if e.rc != RESHAPE { fail e }
-                cx.whole.insert(cx.shapes[cx.misfit.to_u64()].path, true)
+                if cx.misfit != NONE { cx.whole.insert(cx.shapes[cx.misfit.to_u64()].path, true) }
             }
         }
     }

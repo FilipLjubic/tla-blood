@@ -259,7 +259,12 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             vbool(cx.v.finite(s))
         }
         .Cardinality => {
-            let s = cx.evalf(cx.xs[at], fp)?
+            let s0 = cx.eval(cx.xs[at], fp)?
+            if cx.is_bits(s0) && lazy_kind(s0) < 2 {
+                cx.sighted()?
+                return vint(cx.count_bits(s0).to_i64())
+            }
+            let s = cx.force(s0)?
             if !is_set_kind(cx.v.kind(s)) || !cx.v.finite(s) { return err("The argument of Cardinality should be a finite set, but instead it is ${cx.show(s)}")? }
             let n = cx.v.card(s)?
             if n > 2_147_483_647 { return err("Overflow when computing the size of a set")? }
