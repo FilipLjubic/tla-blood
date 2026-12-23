@@ -2071,6 +2071,14 @@ priv fn Cx.arg(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
 }
 
 @overflow(wrap)
+pub fn Cx.is_pure_op_val(cx: Cx, v: u64) -> bool {
+    if v & 7 != T_OP { return false }
+    if (v >> 3) & LINK_BITS != 0 { return false }
+    let op = cx.ops[v >> 35]
+    op.state == 2 && op.scope == NONE && op.low == NONE && op.lvl == 0 && op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0
+}
+
+@overflow(wrap)
 priv fn Cx.call_memo_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
     let n = x.c.to_u64()
     if n > 4 {
@@ -2093,23 +2101,24 @@ priv fn Cx.call_memo_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
         let a = cx.xs[at + 1 + i]
         let v = if cx.ir[a.to_u64()].op == .Lam { cx.arg_r(a, fp) } else { cx.evalf_r(a, fp) }
         if v == UNDEF { cx.sp = old; return UNDEF }
-        if v & 7 == T_OP { plain = false }
+        if v & 7 == T_OP && !cx.is_pure_op_val(v) { plain = false }
         cx.st[f + i] = v
         if i == 0 { k0 = v } else if i == 1 { k1 = v } else if i == 2 { k2 = v } else { k3 = v }
     }
     if plain && cx.v.in_scratch == 0 {
         if cx.v.cm_cache.len() == 0 {
-            cx.v.cm_cache = Vec.filled(4096, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+            cx.v.cm_cache = Vec.filled(16384, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
         }
-        let h = mix(mix(mix(mix(tag, k0), k1), k2), k3) & 4095
+        let h = mix(mix(mix(mix(tag, k0), k1), k2), k3) & 16383
         let e = cx.v.cm_cache[h]
         if e.tag == tag && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 && e.k3 == k3 {
             cx.sp = old
             return e.val
         }
+        let imp0 = cx.impure
         let r = cx.evalf_r(op.body, f)
         cx.sp = old
-        if r != UNDEF && r & 7 < T_LAZY {
+        if r != UNDEF && r & 7 < T_LAZY && cx.impure == imp0 {
             cx.v.cm_cache[h] = Memo4 { tag, k0, k1, k2, k3, val: r }
         }
         return r
@@ -2280,7 +2289,7 @@ priv fn Cx.call_memo(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop 
     for i in 0..n {
         let a = cx.xs[x.b.to_u64() + 1 + i]
         let v = if cx.ir[a.to_u64()].op == .Lam { cx.eval(a, fp)? } else { cx.evalf(a, fp)? }
-        if v & 7 == T_OP { plain = false }
+        if v & 7 == T_OP && !cx.is_pure_op_val(v) { plain = false }
         cx.st[f + i] = v
         h = mix(h, v)
     }
@@ -2301,13 +2310,12 @@ priv fn Cx.call_memo(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop 
         }
     }
     let at = cx.memo_keys.len()
-    if plain && cx.v.in_scratch == 0 {
-        cx.memo_keys.push(x.a.to_u64())
-        for i in 0..n { cx.memo_keys.push(cx.st[f + i]) }
-    }
+    let imp0 = cx.impure
     let r = cx.evalf(op.body, f)?
     cx.sp = old
-    if plain && cx.v.in_scratch == 0 {
+    if plain && cx.v.in_scratch == 0 && cx.impure == imp0 {
+        cx.memo_keys.push(x.a.to_u64())
+        for i in 0..n { cx.memo_keys.push(cx.st[f + i]) }
         cx.memo.push((h, at.to_u32(), r))
         cx.memo_add(h, cx.memo.len().to_u32())
     }
@@ -2344,6 +2352,50 @@ pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
     cx.tick += 1
     let r = cx.evalf(op.body, at)?
     cx.sp = old
+    r
+}
+
+/// Calls a 2-argument closure without allocating an argument Vec, memoizing closed pure ops.
+@overflow(wrap)
+pub fn Cx.apply_op2(mut cx: Cx, f: u64, a0: u64, a1: u64) -> u64 fails { Stop } {
+    if f & 7 != T_OP { return err("Expected an operator but got ${cx.show(f)}")? }
+    let pure = cx.is_pure_op_val(f)
+    if pure && a0 & 7 < T_LAZY && a1 & 7 < T_LAZY && cx.v.in_scratch == 0 {
+        if cx.v.fold_cache.len() == 0 {
+            cx.v.fold_cache = Vec.filled(16384, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+        }
+        let tag = ((f >> 35) << 3) | 0x8000_0000_0000_0000
+        let h = mix(mix(tag, a0), a1) & 16383
+        let e = cx.v.fold_cache[h]
+        if e.tag == tag && e.k0 == a0 && e.k1 == a1 && e.k2 == 0 && e.k3 == 0 { return e.val }
+        let op = cx.ops[f >> 35]
+        let old = cx.sp
+        let at = cx.frame(op.nslots, 0)
+        cx.st[at] = a0
+        cx.st[at + 1] = a1
+        cx.born[at] = cx.tick
+        cx.born[at + 1] = cx.tick
+        cx.tick += 1
+        let imp0 = cx.impure
+        let r = cx.evalf_r(op.body, at)
+        cx.sp = old
+        if r == UNDEF { fail cx.v.take_err() }
+        if r & 7 < T_LAZY && cx.impure == imp0 {
+            cx.v.fold_cache[h] = Memo4 { tag, k0: a0, k1: a1, k2: 0, k3: 0, val: r }
+        }
+        return r
+    }
+    let op = cx.ops[f >> 35]
+    let old = cx.sp
+    let at = cx.frame(op.nslots, (f >> 3) & LINK_BITS)
+    cx.st[at] = a0
+    cx.st[at + 1] = a1
+    cx.born[at] = cx.tick
+    cx.born[at + 1] = cx.tick
+    cx.tick += 1
+    let r = cx.evalf_r(op.body, at)
+    cx.sp = old
+    if r == UNDEF { fail cx.v.take_err() }
     r
 }
 
