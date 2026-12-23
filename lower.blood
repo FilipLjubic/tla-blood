@@ -2145,19 +2145,29 @@ priv fn Cx.bang_arity(mut cx: Cx, x: Node, s: u32) -> u32 {
     let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
     let mi = cx.instance_named(first.a, s)
     let idx: u32 = 0
+    let need: u32 = 0
     if mi != NONE {
         while idx < x.b - 1 {
             let p = cx.ast.nodes[cx.ast.extra[(x.a + idx).to_u64()].to_u64()]
             let m = if idx == 0 { mi } else { cx.instance_named(p.a, NONE) }
             if m == NONE { break }
-            let iargs = if p.k == .Call { cx.arg_list(p.b, p.c, scope) } else { [] }
-            if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+            let mp = cx.ast.defs[cx.minsts[m.to_u64()].def.to_u64()].params.len()
+            let iargs: Vec<Arg> = []
+            if p.k == .Call {
+                iargs = cx.arg_list(p.b, p.c, scope)
+                if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+            } else if mp > 0 {
+                need += mp.to_u32()
+                let z = cx.ast.nodes.len().to_u32()
+                cx.ast.nodes.push(Node { k: .Num, loc: x.loc, a: cx.v.names.id("0"), b: 0, c: 0 })
+                for _ in 0..mp { iargs.push(Arg { node: z, ctx: old, scope }) }
+            }
             let next_ctx = try cx.enter_instance(m, iargs)
             match move next_ctx {
                 .Ok(c) => cx.cur = c
                 .Err(_) => {
                     cx.cur = old
-                    return 0
+                    return need
                 }
             }
             if idx > 0 { scope = NONE }
@@ -2174,7 +2184,6 @@ priv fn Cx.bang_arity(mut cx: Cx, x: Node, s: u32) -> u32 {
     if op == NONE {
         if cx.resolve(cx.cur, fp.a) is .Some(b) { if b.k == B_OP { op = b.a } }
     }
-    let need: u32 = 0
     if op != NONE && cx.ops[op.to_u64()].def != NONE {
         let d = cx.ops[op.to_u64()].def.to_u64()
         let fctx = cx.ops[op.to_u64()].ctx
@@ -2256,11 +2265,14 @@ priv fn Cx.lower_bang(mut cx: Cx, n: u32, args: Vec<Arg>, s: u32) -> u32 fails {
         return r
     }
     let idx: u32 = 0
+    let apos: u64 = 0
     while idx < x.b - 1 {
         let p = cx.ast.nodes[cx.ast.extra[(x.a + idx).to_u64()].to_u64()]
         let m = if idx == 0 { mi } else { cx.instance_named(p.a, NONE) }
         if m == NONE {
-            let r = cx.lower_part(x, idx, args, NONE, old, s)?
+            let rem: Vec<Arg> = []
+            for k in apos..args.len() { rem.push(args[k]) }
+            let r = cx.lower_part(x, idx, rem, NONE, old, s)?
             cx.cur = old
             return r
         }
@@ -2269,20 +2281,27 @@ priv fn Cx.lower_bang(mut cx: Cx, n: u32, args: Vec<Arg>, s: u32) -> u32 fails {
         if is_std_module(cx.v.names.text(mmod)) {
             let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
             let list: Vec<Arg> = []
-            if last.k == .Call { for i in 0..last.c { list.push(Arg { node: cx.ast.extra[(last.b + i).to_u64()], ctx: old, scope: s }) } } else { list = args.clone() }
+            if last.k == .Call { for i in 0..last.c { list.push(Arg { node: cx.ast.extra[(last.b + i).to_u64()], ctx: old, scope: s }) } } else { for k in apos..args.len() { list.push(args[k]) } }
             let r = cx.apply_name(last.a, list, NONE, n)?
             cx.cur = old
             return r
         }
-        let iargs = if p.k == .Call { cx.arg_list(p.b, p.c, scope) } else { [] }
-        if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+        let mp = cx.ast.defs[cx.minsts[m.to_u64()].def.to_u64()].params.len()
+        let iargs: Vec<Arg> = []
+        if p.k == .Call {
+            iargs = cx.arg_list(p.b, p.c, scope)
+            if idx == 0 { for k in 0..iargs.len() { iargs[k].ctx = old } }
+        } else if mp > 0 && apos + mp <= args.len() {
+            for k in 0..mp { iargs.push(args[apos + k]) }
+            apos += mp
+        }
         cx.cur = cx.enter_instance(m, iargs)?
         if idx > 0 { scope = NONE }
         idx += 1
     }
     let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
     let list: Vec<Arg> = []
-    if last.k == .Call { for i in 0..last.c { list.push(Arg { node: cx.ast.extra[(last.b + i).to_u64()], ctx: old, scope: s }) } } else { list = args.clone() }
+    if last.k == .Call { for i in 0..last.c { list.push(Arg { node: cx.ast.extra[(last.b + i).to_u64()], ctx: old, scope: s }) } } else { for k in apos..args.len() { list.push(args[k]) } }
     let r = cx.apply_name(last.a, list, NONE, n)?
     cx.cur = old
     r
