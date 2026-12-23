@@ -2286,7 +2286,10 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             return false
         }
     }
-    if ok && r.safety.active { cx.safety_init(mut r, r.s.n - 1)? }
+    if ok && r.safety.active {
+        cx.queue = r.s.n
+        cx.safety_init(mut r, r.s.n - 1)?
+    }
     true
 }
 

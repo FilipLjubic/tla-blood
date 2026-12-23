@@ -3520,9 +3520,21 @@ pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) fails { Stop } {
     sm.cur_s = INFINITE
     let work: Vec<(u64, u32)> = []
     for ti in 0..sm.trackers.len() {
+        let max_seen = r.s.n - r.b.fresh.len()
+        let cur_par = INFINITE
         for i in 0..n {
             let par = r.b.par[i].to_u64()
             if par > sm.hit_at { break }
+            if par != cur_par {
+                cur_par = par
+                let k = i
+                while k < n && r.b.par[k].to_u64() == par {
+                    let dst = r.b.ids[k].to_u64() + 1
+                    if dst > max_seen { max_seen = dst }
+                    k += 1
+                }
+                cx.queue = if max_seen > par + 1 { max_seen - (par + 1) } else { 0 }
+            }
             let to = r.b.ids[i].to_u64()
             let at = if to > par { to } else { par }
             for p in sm.trackers[ti].parts.get_cloned(par) ?? [] {
