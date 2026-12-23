@@ -58,11 +58,11 @@ priv fn Cx.spread_first(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails
     out
 }
 
-/// One frame per combination of the binders of `x`, the first one changing fastest.
+/// One frame per combination of the binders of `x`.
 priv fn Cx.spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop } {
     let out: Vec<u64> = [fp]
-    for back in 1..x.b.to_u64() + 1 {
-        let t = x.a.to_u64() + 3 * (x.b.to_u64() - back)
+    for i in 0..x.b.to_u64() {
+        let t = x.a.to_u64() + 3 * if cx.ordered() { x.b.to_u64() - 1 - i } else { i }
         let s = cx.evals(cx.xs[t], fp)?
         let n = cx.v.card(s)?
         let more: Vec<u64> = []

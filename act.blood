@@ -221,7 +221,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         }
         .Any => {
             let plain = cx.bound()
-            let r = cx.act_any(x, fp, x.b.to_u64() - 1, k)?
+            let r = cx.act_any(x, fp, if cx.ordered() { x.b.to_u64() - 1 } else { 0 }, k)?
             cx.tests.plain = plain
             r
         }
@@ -627,15 +627,22 @@ priv fn Cx.moved_on(mut cx: Cx) {
     cx.epoch = cx.epochs
 }
 
-/// \E over binder `i` and those before it; as in TLC the first one changes fastest.
+/// Whether the order in which successors are found makes a difference.
+pub fn Cx.ordered(cx: Cx) -> bool { cx.plan.view.node != NONE && cx.sink != SINK_ANY }
+
+/// \E over binder `i` and those after it, or those before it when the order matters: in TLC the first one
+/// changes fastest.
 priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { Stop } {
     let t = x.a.to_u64() + 3 * i
     if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
     let s0 = cx.eval(cx.xs[t], fp)?
-    if cx.is_bits(s0) && lazy_kind(s0) < 2 {
+    let back = x.b > 1 && cx.ordered()
+    let last = if back { i == 0 } else { i + 1 == x.b.to_u64() }
+    let next = if last { i } else if back { i - 1 } else { i + 1 }
+    if cx.is_bits(s0) && lazy_kind(s0) < 2 && !back {
         for e in cx.present(x, i, s0, fp)? {
             cx.bind(t, e, fp)?
-            let r = if i == 0 { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i - 1, k)? }
+            let r = if last { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, next, k)? }
             if r { return true }
         }
         return false
@@ -645,7 +652,7 @@ priv fn Cx.act_any(mut cx: Cx, x: Ir, fp: u64, i: u64, k: u32) -> bool fails { S
     for j in 0..n {
         let e = cx.v.nth(s, j)?
         cx.bind(t, e, fp)?
-        let r = if i == 0 { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, i - 1, k)? }
+        let r = if last { cx.act(x.c, fp, k)? } else { cx.act_any(x, fp, next, k)? }
         if r { return true }
     }
     false
