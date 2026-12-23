@@ -1054,7 +1054,8 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     let one = r.s.exact
     let start = r.k.rec.len()
     let count = cx.trees.lv[at].to_u64()
-    r.k.rec.push(count)
+    let extra = cx.trees.lv[at + 3].to_u64() | cx.trees.lv[at + 4].to_u64() << 32
+    r.k.rec.push(count + extra)
     for _ in 1..FRONT { r.k.rec.push(0) }
     let m: u64 = 0
     let o: u64 = 0
@@ -1141,7 +1142,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     r.k.rec[start + 1] = if care && m + o > 0 { m | CARE } else { m }
     r.k.rec[start + 2] = o
     if usual && count == 0 { r.k.rec[start + 4] = 1u64 << inst.to_u32() }
-    if usual && count == 1 && inside && !care { r.k.rec[start + 3] = 1u64 << inst.to_u32() }
+    if usual && count == 1 && extra == 0 && inside && !care { r.k.rec[start + 3] = 1u64 << inst.to_u32() }
     for (e, _) in path { if e % 3 == 0 { r.fix[e.to_u64() / 3] = 0 } }
     cx.trees.lv[at + 1] = start.to_u32()
     cx.trees.lv[at + 2] = r.epoch

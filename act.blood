@@ -201,9 +201,171 @@ priv fn Cx.bound(mut cx: Cx) -> bool {
     plain
 }
 
+priv fn compound(op: I) -> bool { op == .And || op == .Or || op == .Any || op == .All || op == .If || op == .Imp || op == .Case || op == .Let || op == .Call || op == .Memo || op == .Const || op == .App }
+
+/// Whether the ways to make the state formula `n` true may have to be counted, remembered.
+priv fn Cx.many(mut cx: Cx, n: u32) -> bool {
+    let at = n.to_u64()
+    while cx.several.len() <= at { cx.several.push(0) }
+    if cx.several[at] == 0 { cx.several[at] = if cx.forks_in(n, true, mut []) { 2 } else { 1 } }
+    cx.several[at] == 2
+}
+
+/// In how many ways `act` would find the state formula `n` true, or INFINITE when only that can tell.
+priv fn Cx.ways(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.lvl > 1 { return INFINITE }
+    if !cx.many(n) { return if cx.evalb(n, fp)? { 1 } else { 0 } }
+    match x.op {
+        .And => {
+            let all: u64 = 1
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() {
+                let w = cx.ways(cx.xs[i], fp)?
+                if w == 0 || w == INFINITE { return w }
+                all *= w
+            }
+            all
+        }
+        .Or => {
+            let all: u64 = 0
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() {
+                let w = cx.ways(cx.xs[i], fp)?
+                if w == INFINITE { return w }
+                all += w
+            }
+            all
+        }
+        .Any => cx.ways_any(x, fp, 0)?
+        .All => cx.ways_all(x, fp)?
+        .If => if cx.evalb(x.a, fp)? { cx.ways(x.b, fp)? } else { cx.ways(x.c, fp)? }
+        .Imp => if cx.evalb(x.a, fp)? { cx.ways(x.b, fp)? } else { 1 }
+        .Case => {
+            for i in 0..x.b.to_u64() {
+                let at = x.a.to_u64() + 2 * i
+                if cx.evalb(cx.xs[at], fp)? { return cx.ways(cx.xs[at + 1], fp)? }
+            }
+            if x.c == NONE { return err("Attempted to evaluate a CASE with no conditions true")? }
+            cx.ways(x.c, fp)?
+        }
+        .Let => {
+            cx.bind_lets(x, fp)
+            cx.ways(x.c, fp)?
+        }
+        .Up | .Loc => {
+            let (body, slot, ups) = if x.op == .Loc { (x.b, x.a, 0u32) } else { (x.c, x.b, x.a) }
+            let f = fp
+            for _ in 0..ups { f = cx.st[f - 1] }
+            if body != 0 { return cx.ways(body, f)? }
+            let v = cx.st[f + slot.to_u64()]
+            if v & 7 == T_NONE && v != UNDEF { return cx.ways((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff)? }
+            if cx.evalb(n, fp)? { 1 } else { 0 }
+        }
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            if op.memo && !cx.op_forks(x.a) || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return if cx.evalb(n, fp)? { 1 } else { 0 } }
+            let old = cx.sp
+            let f = cx.enter(x, op, fp)?
+            let w = cx.ways(op.body, f)?
+            cx.sp = old
+            w
+        }
+        .Memo | .Const => {
+            let inner = if x.op == .Const { x.b } else if x.c == 0 { x.a } else { 0 }
+            if inner == 0 || !cx.forks(inner, mut []) { return if cx.evalb(n, fp)? { 1 } else { 0 } }
+            let old = cx.sp
+            let f = cx.frame(if x.op == .Const { x.c } else { x.b }, 0)
+            let w = cx.ways(inner, f)?
+            cx.sp = old
+            w
+        }
+        .App => {
+            let old = cx.sp
+            let (f, g) = cx.entry_head(x.a, fp)?
+            let y = cx.ir[f.to_u64()]
+            let w: u64 = 0
+            if y.op != .Fcn || !cx.binds_entry(y, x.b, fp, g)? { w = if cx.evalb(n, fp)? { 1 } else { 0 } } else { w = cx.ways(y.c, g)? }
+            cx.sp = old
+            w
+        }
+        _ => if cx.evalb(n, fp)? { 1 } else { 0 }
+    }
+}
+
+/// `ways` for \E from binder `i` on.
+priv fn Cx.ways_any(mut cx: Cx, x: Ir, fp: u64, i: u64) -> u64 fails { Stop } {
+    let t = x.a.to_u64() + 3 * i
+    if cx.xs[t] == NONE { return err("Quantification without a set cannot be evaluated")? }
+    let s0 = cx.eval(cx.xs[t], fp)?
+    let last = i + 1 == x.b.to_u64()
+    let all: u64 = 0
+    if cx.is_bits(s0) && lazy_kind(s0) < 2 {
+        for e in cx.present(x, i, s0, fp)? {
+            cx.bind(t, e, fp)?
+            let w = if last { cx.ways(x.c, fp)? } else { cx.ways_any(x, fp, i + 1)? }
+            if w == INFINITE { return w }
+            all += w
+        }
+        return all
+    }
+    let s = cx.as_set(s0)?
+    for j in 0..cx.v.card(s)? {
+        let e = cx.v.nth(s, j)?
+        cx.bind(t, e, fp)?
+        let w = if last { cx.ways(x.c, fp)? } else { cx.ways_any(x, fp, i + 1)? }
+        if w == INFINITE { return w }
+        all += w
+    }
+    all
+}
+
+/// `ways` for \A, the elements in the order of `act_all`.
+priv fn Cx.ways_all(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
+    let nb = x.b.to_u64()
+    let total: u64 = 1
+    let base = cx.v.tmp.len()
+    for b in 0..nb {
+        if cx.xs[x.a.to_u64() + 3 * b] == NONE { return err("Quantification without a set cannot be evaluated")? }
+        let s = cx.evals(cx.xs[x.a.to_u64() + 3 * b], fp)?
+        total *= cx.v.card(s)?
+        cx.v.tmp.push(s)
+    }
+    let all: u64 = 1
+    for k in 0..total {
+        let rest = if k == 0 { 0 } else { total - k }
+        for i in 0..nb {
+            let s = cx.v.tmp[base + i]
+            let size = cx.v.card(s)?
+            let e = cx.v.nth(s, rest % size)?
+            rest = rest / size
+            cx.bind(x.a.to_u64() + 3 * i, e, fp)?
+        }
+        let w = cx.ways(x.c, fp)?
+        if w == 0 || w == INFINITE {
+            all = w
+            break
+        }
+        all *= w
+    }
+    cx.v.tmp.truncate(base)
+    all
+}
+
 /// Makes `n` true in every possible way and runs continuation `k` for each; true means stop.
 pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
     let x = cx.ir[n.to_u64()]
+    if x.lvl <= 1 && cx.sink == SINK_NEXT && !cx.init && !cx.can_halt && x.fl & (FL_IMPURE | FL_RAND) == 0 && compound(x.op) {
+        if !cx.many(n) { return cx.guard(n, fp, k)? }
+        let w = cx.ways(n, fp)?
+        if w == 0 { return false }
+        if w != INFINITE {
+            // The rest comes out the same each time.
+            let times = cx.times
+            cx.times = times * w
+            let r = cx.run_cont(k)?
+            cx.times = times
+            return r
+        }
+    }
     match x.op {
         .And => {
             let len = cx.conts.len()
@@ -340,32 +502,36 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
 
 /// Whether there can be several ways to make the state formula `n` true. `seen` has the operators that are
 /// being looked at.
-pub fn Cx.forks(cx: Cx, n: u32, mut seen: Vec<u32>) -> bool {
+pub fn Cx.forks(cx: Cx, n: u32, mut seen: Vec<u32>) -> bool { cx.forks_in(n, false, mut seen) }
+
+/// `forks`, with `entries` also for what `act_entry` takes apart.
+priv fn Cx.forks_in(cx: Cx, n: u32, entries: bool, mut seen: Vec<u32>) -> bool {
     let x = cx.ir[n.to_u64()]
     match x.op {
         .Or | .Any => true
-        .Loc => x.b == 0 || cx.forks(x.b, mut seen)
-        .Up => x.c == 0 || cx.forks(x.c, mut seen)
+        .Loc => x.b == 0 || cx.forks_in(x.b, entries, mut seen)
+        .Up => x.c == 0 || cx.forks_in(x.c, entries, mut seen)
         .And => {
-            for i in x.a.to_u64()..(x.a + x.b).to_u64() { if cx.forks(cx.xs[i], mut seen) { return true } }
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() { if cx.forks_in(cx.xs[i], entries, mut seen) { return true } }
             false
         }
-        .All | .Let => cx.forks(x.c, mut seen)
-        .Imp => cx.forks(x.b, mut seen)
-        .If => cx.forks(x.b, mut seen) || cx.forks(x.c, mut seen)
+        .All | .Let => cx.forks_in(x.c, entries, mut seen)
+        .Imp => cx.forks_in(x.b, entries, mut seen)
+        .If => cx.forks_in(x.b, entries, mut seen) || cx.forks_in(x.c, entries, mut seen)
         .Case => {
-            for i in 0..x.b.to_u64() { if cx.forks(cx.xs[x.a.to_u64() + 2 * i + 1], mut seen) { return true } }
-            x.c != NONE && cx.forks(x.c, mut seen)
+            for i in 0..x.b.to_u64() { if cx.forks_in(cx.xs[x.a.to_u64() + 2 * i + 1], entries, mut seen) { return true } }
+            x.c != NONE && cx.forks_in(x.c, entries, mut seen)
         }
-        .Memo => x.c == 0 && cx.forks(x.a, mut seen)
-        .Const => x.b != 0 && cx.forks(x.b, mut seen)
+        .Memo => x.c == 0 && cx.forks_in(x.a, entries, mut seen)
+        .Const => x.b != 0 && cx.forks_in(x.b, entries, mut seen)
         .Call => {
             for o in seen { if o == x.a { return false } }
             seen.push(x.a)
             let op = cx.ops[x.a.to_u64()]
             if op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn { return false }
-            cx.forks(op.body, mut seen)
+            cx.forks_in(op.body, entries, mut seen)
         }
+        .App => entries && cx.ir[x.a.to_u64()].op != .Var && cx.ir[x.a.to_u64()].op != .VarP
         _ => false
     }
 }
@@ -449,7 +615,7 @@ priv fn Cx.act_cdot(mut cx: Cx, a: u32, b: u32, fp: u64, k: u32) -> bool fails {
     let mids = cx.midway(a, fp)?
     let len = cx.conts.len()
     if nv == 0 { return false }
-    if cx.sink == SINK_NEXT { cx.ghosts += mids.len() / nv }
+    if cx.sink == SINK_NEXT { cx.ghosts += cx.times * (mids.len() / nv) }
     for m in 0..mids.len() / nv {
         let old = cx.step_in(mids[m * nv..(m + 1) * nv])?
         cx.mids.push(old)
@@ -575,11 +741,9 @@ pub fn Cx.entry_value(mut cx: Cx, n: u32, fp: u64, s: u32) -> u64 fails { Stop }
     }
 }
 
-/// `f[i]` for a function whose entries are actions; anything else is a plain test.
-priv fn Cx.act_entry(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
-    let x = cx.ir[n.to_u64()]
-    let (f, g) = (x.a, fp)
-    let old = cx.sp
+/// What the function `n` is defined as, with its frame.
+priv fn Cx.entry_head(mut cx: Cx, n: u32, fp: u64) -> (u32, u64) fails { Stop } {
+    let (f, g) = (n, fp)
     loop {
         let y = cx.ir[f.to_u64()]
         if y.op == .Call && y.c == 0 && !cx.ops[y.a.to_u64()].memo && cx.ops[y.a.to_u64()].fl & FL_REC == 0 {
@@ -589,8 +753,15 @@ priv fn Cx.act_entry(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop }
             let v = cx.st[g + y.a.to_u64()]
             f = (v >> 35).to_u32()
             g = (v >> 3) & 0xffff_ffff
-        } else { break }
+        } else { return (f, g) }
     }
+}
+
+/// `f[i]` for a function whose entries are actions; anything else is a plain test.
+priv fn Cx.act_entry(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    let old = cx.sp
+    let (f, g) = cx.entry_head(x.a, fp)?
     let y = cx.ir[f.to_u64()]
     if y.op != .Fcn || !cx.binds_entry(y, x.b, fp, g)? {
         cx.sp = old
@@ -864,6 +1035,7 @@ priv fn Cx.emit(mut cx: Cx) -> bool fails { Stop } {
     cx.wstart = cx.w.len()
     for i in 0..cx.nxt.len() { cx.write(cx.var_shape[i], cx.nxt[i])? }
     cx.out.push(cx.w.len().to_u32())
+    cx.extra += cx.times - 1
     false
 }
 

@@ -13,14 +13,14 @@ const HASHED: u32 = 0x8000_0000
 const HEAD: u64 = 4
 
 /// Words of an action leaf before its successors.
-pub const LEAD: u64 = 3
+pub const LEAD: u64 = 5
 
 pub struct Trees {
     /// A node is [entry of `cs`, mask, size, used, children..]; a wide and sparse one has size | HASHED
     /// and (key + 1, child) pairs. Child 0 is unknown.
     pub t: Vec<u32>
-    /// A leaf of an action is [successors, compiled form, epoch of that, then for each successor:
-    /// writes, (slot, keep, set)..].
+    /// A leaf of an action is [successors, compiled form, epoch of that, successors that are the same as one
+    /// of those in two words, then for each successor: writes, (slot, keep, set)..].
     pub lv: Vec<u32>
     /// Bits of each entry tested so far on the path being added.
     cov: Vec<u32>
@@ -277,6 +277,8 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
     cx.fresh_eval()
     cx.w.clear()
     cx.out.clear()
+    cx.times = 1
+    cx.extra = 0
     cx.sink = SINK_NEXT
     cx.given = false
     cx.within = false
@@ -299,6 +301,8 @@ pub fn Cx.cell_leaf(mut cx: Cx, set: u64, c: u64, root: u64) -> u32 fails { Stop
     cx.fresh_eval()
     cx.w.clear()
     cx.out.clear()
+    cx.times = 1
+    cx.extra = 0
     cx.sink = SINK_NEXT
     cx.given = false
     let e = cx.sets[set].cells[c]
@@ -320,6 +324,8 @@ priv fn Cx.keep_leaf(mut cx: Cx, root: u64, memo: bool) -> u32 {
     cx.trees.lv.push(cx.out.len().to_u32())
     cx.trees.lv.push(0)
     cx.trees.lv.push(0)
+    cx.trees.lv.push((cx.extra & 0xffff_ffff).to_u32())
+    cx.trees.lv.push((cx.extra >> 32).to_u32())
     let from: u64 = 0
     for e in cx.out {
         let head = cx.trees.lv.len()
