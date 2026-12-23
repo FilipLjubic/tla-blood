@@ -501,13 +501,43 @@ priv fn Parser.quantified(mut p: Parser, k: K, loc: u32) -> u32 fails { SyntaxEr
     p.add(k, loc, at, bs.len().to_u32(), body)
 }
 
-/// The `v` in `[A]_v`, `<<A>>_v` and `WF_v(A)`: a name, a tuple or something in brackets.
+/// True when `(` at `pos` closes at a matching `)` that is immediately followed by `(`.
+priv fn Parser.applied_subscript(p: Parser) -> bool {
+    let i = p.pos
+    let depth: u64 = 0
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind == .Eof || t.kind == .ModuleEnd { return false }
+        if t.kind == .Sym {
+            let s = p.names.text(t.name)
+            if s == "(" { depth += 1 } else if s == ")" {
+                depth -= 1
+                if depth == 0 {
+                    let nx = p.ahead(i - p.pos + 1)
+                    return nx.kind == .Sym && p.names.text(nx.name) == "("
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The `v` in `[A]_v`, `<<A>>_v` and `WF_v(A)`: a name, a call, a tuple or something in brackets.
 priv fn Parser.subscript(mut p: Parser) -> u32 fails { SyntaxErr } {
     let t = p.peek()
     let loc = p.loc()
     if t.kind != .Ident { return p.primary()? }
     p.pos += 1
     let e = p.add(.Name, loc, t.name, 0, 0)
+    if p.is_sym("(") && p.applied_subscript() {
+        p.pos += 1
+        let outer = p.limit
+        p.limit = 0
+        let args = p.exprs_until(")")?
+        p.limit = outer
+        e = p.call(loc, t.name, args)
+    }
     if !p.is_sym("!") { return e }
     let parts: Vec<u32> = [e]
     while p.eat("!") {
@@ -923,6 +953,30 @@ priv fn Parser.params(mut p: Parser) -> Vec<Param> fails { SyntaxErr } {
     ps
 }
 
+/// A `WITH name <- e` RHS, allowing bare operator symbols such as `+`, `-` or `-.`.
+priv fn Parser.with_arg(mut p: Parser) -> u32 fails { SyntaxErr } {
+    let t = p.peek()
+    if t.kind == .Sym && p.is_sym("-") && p.ahead_is(1, ".") {
+        let loc = p.loc()
+        p.pos += 2
+        return p.add(.Name, loc, p.names.id("-."), 0, 0)
+    }
+    if t.kind == .Sym {
+        let s = p.names.text(t.name)
+        let is_op = p.infix_prec(t).lo > 0 || is_unary_op_sym(s)
+        let nx = p.ahead(1)
+        let ends = nx.kind == .Eof || nx.kind == .ModuleEnd || nx.kind == .ModuleStart || nx.kind == .Dashes ||
+            (nx.kind == .Sym && (p.names.text(nx.name) == "," || p.names.text(nx.name) == "IN" || is_unit_kw(p.names.text(nx.name)))) ||
+            (nx.kind == .Ident && nx.line > t.line && (p.ahead_is(2, "==") || p.ahead_is(2, "(") || p.ahead_is(2, "[")))
+        if is_op && (ends || (!is_unary_op_sym(s) && s != "-")) {
+            let loc = p.loc()
+            p.pos += 1
+            return p.add(.Name, loc, t.name, 0, 0)
+        }
+    }
+    p.argument()?
+}
+
 priv fn Parser.instance(mut p: Parser) -> u32 fails { SyntaxErr } {
     let module = p.ident()?
     let with: Vec<Subst> = []
@@ -931,7 +985,7 @@ priv fn Parser.instance(mut p: Parser) -> u32 fails { SyntaxErr } {
             let n = p.toks[p.pos].name
             p.pos += 1
             p.expect("<-")?
-            let e = p.argument()?
+            let e = p.with_arg()?
             with.push(Subst { name: n, value: e })
             if p.eat(",") { continue }
             break
