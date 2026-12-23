@@ -296,6 +296,11 @@ pub fn Cx.load(mut cx: Cx, spec: str) -> u32 needs { std.sys.Fs } fails { Stop }
         .None => { return stop(150, "Cannot read $spec")? }
     }
     let root = cx.add_module(text, spec, false)?
+    let fname = if slash > 0 { spec[slash + 1..] } else { spec }
+    let base = if fname.ends_with(".tla") { fname[0..fname.len() - 4] } else { fname }
+    if base.len() > 0 && cx.name(cx.ast.modules[root.to_u64()].name) != base {
+        return stop(150, "Could not load module $base: ModuleNameMismatch.")?
+    }
     let m: u64 = 0
     let i: u64 = 0
     while m < cx.ast.modules.len() || i < cx.ast.insts.len() {

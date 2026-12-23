@@ -532,6 +532,395 @@ pub fn Cx.check_cfg_consts(mut cx: Cx) fails { Stop } {
     }
 }
 
+priv fn Cx.ast_uses_name(cx: Cx, n: u32, target: u32) -> bool {
+    if n == NONE { return false }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Name => x.a == target
+        .Call => {
+            if x.a == target { return true }
+            for i in 0..x.c { if cx.ast_uses_name(cx.ast.extra[(x.b + i).to_u64()], target) { return true } }
+            false
+        }
+        .Bang => {
+            for i in 0..x.b { if cx.ast_uses_name(cx.ast.extra[(x.a + i).to_u64()], target) { return true } }
+            false
+        }
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..x.b { if cx.ast_uses_name(cx.ast.extra[(x.a + i).to_u64()], target) { return true } }
+            false
+        }
+        .Prime | .Field | .Label => cx.ast_uses_name(x.a, target) || (x.k == .Label && cx.ast_uses_name(x.b, target))
+        .Index | .SqAct | .AnAct | .Wf | .Sf | .FcnSet => cx.ast_uses_name(x.a, target) || cx.ast_uses_name(x.b, target)
+        .If => cx.ast_uses_name(x.a, target) || cx.ast_uses_name(x.b, target) || cx.ast_uses_name(x.c, target)
+        .Rec | .RecSet => {
+            for i in 0..x.b { if cx.ast_uses_name(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], target) { return true } }
+            false
+        }
+        .Except => {
+            if cx.ast_uses_name(x.a, target) { return true }
+            for i in 0..x.c {
+                let u = cx.ast.nodes[cx.ast.extra[(x.b + i).to_u64()].to_u64()]
+                if cx.ast_uses_name(u.c, target) { return true }
+            }
+            false
+        }
+        .Case => {
+            for i in 0..x.b {
+                if cx.ast_uses_name(cx.ast.extra[(x.a + 2 * i).to_u64()], target) { return true }
+                if cx.ast_uses_name(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], target) { return true }
+            }
+            x.c != NONE && cx.ast_uses_name(x.c, target)
+        }
+        .Let => {
+            for i in 0..x.b {
+                let d = cx.ast.extra[(x.a + i).to_u64()]
+                if cx.ast.defs[d.to_u64()].body != NONE && cx.ast_uses_name(cx.ast.defs[d.to_u64()].body, target) { return true }
+            }
+            cx.ast_uses_name(x.c, target)
+        }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => {
+            for i in 0..x.b {
+                let bn = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                if bn.c != NONE && cx.ast_uses_name(bn.c, target) { return true }
+            }
+            cx.ast_uses_name(x.c, target)
+        }
+        .Lambda => cx.ast_uses_name(x.c, target)
+        _ => false
+    }
+}
+
+priv fn Cx.ast_level(cx: Cx, n: u32, mod_id: u32, depth: u32) -> u8 {
+    if n == NONE || depth > 24 { return 0 }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Num | .Str | .At => 0
+        .Name => {
+            let nm = x.a
+            for v in cx.ast.modules[mod_id.to_u64()].variables { if v == nm { return 1 } }
+            for u in cx.ast.modules[mod_id.to_u64()].units {
+                if u is .Def(d) {
+                    if cx.ast.defs[d.to_u64()].name == nm && cx.ast.defs[d.to_u64()].params.len() == 0 && cx.ast.defs[d.to_u64()].inst == NONE {
+                        return cx.ast_level(cx.ast.defs[d.to_u64()].body, mod_id, depth + 1)
+                    }
+                }
+            }
+            0
+        }
+        .Prime => 2
+        .SqAct | .AnAct => 2
+        .Wf | .Sf | .TForall | .TExists => 3
+        .Label => cx.ast_level(x.b, mod_id, depth + 1)
+        .Field => cx.ast_level(x.a, mod_id, depth + 1)
+        .Call => {
+            let s = cx.v.names.text(x.a)
+            if s == "[]" || s == "<>" || s == "~>" || s == "-+->" { return 3 }
+            if s == "ENABLED" { return 1 }
+            if s == "UNCHANGED" { return 2 }
+            let lvl: u8 = 0
+            for i in 0..x.c {
+                let l = cx.ast_level(cx.ast.extra[(x.b + i).to_u64()], mod_id, depth + 1)
+                if l > lvl { lvl = l }
+            }
+            lvl
+        }
+        .And | .Or | .Set | .Tuple => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let l = cx.ast_level(cx.ast.extra[(x.a + i).to_u64()], mod_id, depth + 1)
+                if l > lvl { lvl = l }
+            }
+            lvl
+        }
+        .Index | .FcnSet => {
+            let l0 = cx.ast_level(x.a, mod_id, depth + 1)
+            let l1 = cx.ast_level(x.b, mod_id, depth + 1)
+            if l0 > l1 { l0 } else { l1 }
+        }
+        .If => {
+            let l = cx.ast_level(x.a, mod_id, depth + 1)
+            let l1 = cx.ast_level(x.b, mod_id, depth + 1)
+            let l2 = cx.ast_level(x.c, mod_id, depth + 1)
+            if l1 > l { l = l1 }
+            if l2 > l { l = l2 }
+            l
+        }
+        .Rec | .RecSet => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let l = cx.ast_level(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], mod_id, depth + 1)
+                if l > lvl { lvl = l }
+            }
+            lvl
+        }
+        .Case => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let l0 = cx.ast_level(cx.ast.extra[(x.a + 2 * i).to_u64()], mod_id, depth + 1)
+                let l1 = cx.ast_level(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], mod_id, depth + 1)
+                if l0 > lvl { lvl = l0 }
+                if l1 > lvl { lvl = l1 }
+            }
+            if x.c != NONE {
+                let lo = cx.ast_level(x.c, mod_id, depth + 1)
+                if lo > lvl { lvl = lo }
+            }
+            lvl
+        }
+        .Forall | .Exists | .Choose | .Filter | .MapSet | .Fcn => {
+            let lvl: u8 = 0
+            for i in 0..x.b {
+                let bn = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                if bn.c != NONE {
+                    let l = cx.ast_level(bn.c, mod_id, depth + 1)
+                    if l > lvl { lvl = l }
+                }
+            }
+            let lb = cx.ast_level(x.c, mod_id, depth + 1)
+            if lb > lvl { lvl = lb }
+            lvl
+        }
+        .Let => cx.ast_level(x.c, mod_id, depth + 1)
+        .Except => cx.ast_level(x.a, mod_id, depth + 1)
+        .Bang => 0
+        _ => 0
+    }
+}
+
+priv fn Cx.ast_is_non_leibniz_body(cx: Cx, n: u32, pnames: Vec<u32>) -> bool {
+    if n == NONE { return false }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Prime => {
+            for p in pnames { if cx.ast_uses_name(x.a, p) { return true } }
+            false
+        }
+        .Call => {
+            let s = cx.v.names.text(x.a)
+            if s == "UNCHANGED" || s == "ENABLED" {
+                for i in 0..x.c {
+                    let a = cx.ast.extra[(x.b + i).to_u64()]
+                    for p in pnames { if cx.ast_uses_name(a, p) { return true } }
+                }
+            }
+            for i in 0..x.c {
+                if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.b + i).to_u64()], pnames) { return true }
+            }
+            false
+        }
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..x.b { if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + i).to_u64()], pnames) { return true } }
+            false
+        }
+        .Label => cx.ast_is_non_leibniz_body(x.b, pnames)
+        .Field => cx.ast_is_non_leibniz_body(x.a, pnames)
+        .Index | .SqAct | .AnAct | .Wf | .Sf | .FcnSet => cx.ast_is_non_leibniz_body(x.a, pnames) || cx.ast_is_non_leibniz_body(x.b, pnames)
+        .If => cx.ast_is_non_leibniz_body(x.a, pnames) || cx.ast_is_non_leibniz_body(x.b, pnames) || cx.ast_is_non_leibniz_body(x.c, pnames)
+        .Rec | .RecSet => {
+            for i in 0..x.b { if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], pnames) { return true } }
+            false
+        }
+        .Case => {
+            for i in 0..x.b {
+                if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + 2 * i).to_u64()], pnames) { return true }
+                if cx.ast_is_non_leibniz_body(cx.ast.extra[(x.a + 2 * i + 1).to_u64()], pnames) { return true }
+            }
+            x.c != NONE && cx.ast_is_non_leibniz_body(x.c, pnames)
+        }
+        .Forall | .Exists | .TForall | .TExists | .Choose | .Filter | .MapSet | .Fcn => cx.ast_is_non_leibniz_body(x.c, pnames)
+        .Let => cx.ast_is_non_leibniz_body(x.c, pnames)
+        .Lambda => cx.ast_is_non_leibniz_body(x.c, pnames)
+        _ => false
+    }
+}
+
+priv fn Cx.ast_is_non_leibniz_expr(cx: Cx, e: u32, mod_id: u32, depth: u32) -> bool {
+    if e == NONE || depth > 8 { return false }
+    let x = cx.ast.nodes[e.to_u64()]
+    if x.k == .Lambda {
+        let pnames: Vec<u32> = []
+        for i in 0..x.b { pnames.push(cx.ast.extra[(x.a + i).to_u64()]) }
+        return cx.ast_is_non_leibniz_body(x.c, pnames)
+    }
+    if x.k == .Name {
+        for u in cx.ast.modules[mod_id.to_u64()].units {
+            if u is .Def(d) {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.name == x.a && df.inst == NONE && df.params.len() > 0 {
+                    let pnames: Vec<u32> = []
+                    for p in df.params { pnames.push(p.name) }
+                    return cx.ast_is_non_leibniz_body(df.body, pnames)
+                }
+            }
+        }
+    }
+    if x.k == .Bang && x.b >= 2 {
+        let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
+        let last = cx.ast.nodes[cx.ast.extra[(x.a + x.b - 1).to_u64()].to_u64()]
+        for u in cx.ast.modules[mod_id.to_u64()].units {
+            if u is .Def(d) {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.name == first.a && df.inst != NONE {
+                    let inst = cx.ast.insts[df.inst.to_u64()]
+                    if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                        for tu in cx.ast.modules[tm.to_u64()].units {
+                            if tu is .Def(td) {
+                                let tdf = cx.ast.defs[td.to_u64()]
+                                if tdf.name == last.a && tdf.inst == NONE && tdf.params.len() > 0 {
+                                    let pnames: Vec<u32> = []
+                                    for p in tdf.params { pnames.push(p.name) }
+                                    return cx.ast_is_non_leibniz_body(tdf.body, pnames)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn Cx.check_sany_expr(cx: Cx, n: u32, mod_id: u32) fails { Stop } {
+    if n == NONE { return }
+    let x = cx.ast.nodes[n.to_u64()]
+    match x.k {
+        .Call => {
+            let s = cx.v.names.text(x.a)
+            if (s == "~>" || s == "-+->") && x.c == 2 {
+                let l0 = cx.ast_level(cx.ast.extra[x.b.to_u64()], mod_id, 0)
+                let l1 = cx.ast_level(cx.ast.extra[(x.b + 1).to_u64()], mod_id, 0)
+                if l0 == 2 || l1 == 2 { return stop(150, "Level error: temporal operator applied to action formula.")? }
+            }
+            if (s == "[]" || s == "<>") && x.c == 1 {
+                let arg_id = cx.ast.extra[x.b.to_u64()]
+                let ak = cx.ast.nodes[arg_id.to_u64()].k
+                let allow = if s == "[]" { ak == .SqAct } else { ak == .AnAct }
+                if !allow && cx.ast_level(arg_id, mod_id, 0) == 2 {
+                    return stop(150, "Level error: temporal operator applied to action formula.")?
+                }
+            }
+            for i in 0..x.c { cx.check_sany_expr(cx.ast.extra[(x.b + i).to_u64()], mod_id)? }
+        }
+        .Bang => {
+            if x.b >= 2 {
+                let first = cx.ast.nodes[cx.ast.extra[x.a.to_u64()].to_u64()]
+                if first.k == .Call && first.c > 0 {
+                    for u in cx.ast.modules[mod_id.to_u64()].units {
+                        if u is .Def(d) {
+                            let df = cx.ast.defs[d.to_u64()]
+                            if df.name == first.a && df.inst != NONE && df.params.len() == first.c.to_u64() {
+                                let inst = cx.ast.insts[df.inst.to_u64()]
+                                if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                                    for sub in inst.with {
+                                        let is_var = false
+                                        for vn in cx.ast.modules[tm.to_u64()].variables { if vn == sub.name { is_var = true } }
+                                        if !is_var { continue }
+                                        for k in 0..df.params.len() {
+                                            if cx.ast_uses_name(sub.value, df.params[k].name) {
+                                                let arg_id = cx.ast.extra[(first.b + k.to_u32()).to_u64()]
+                                                if cx.ast_level(arg_id, mod_id, 0) >= 2 {
+                                                    return stop(150, "Level error: variable ${cx.name(sub.name)} substituted by action/temporal argument.")?
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Forall | .Exists => {
+            let body_l = cx.ast_level(x.c, mod_id, 0)
+            if body_l == 3 {
+                for i in 0..x.b {
+                    let bn = cx.ast.nodes[cx.ast.extra[(x.a + i).to_u64()].to_u64()]
+                    if bn.c != NONE && cx.ast_level(bn.c, mod_id, 0) >= 2 {
+                        return stop(150, "Level error: temporal operator applied to action formula.")?
+                    }
+                }
+            }
+            cx.check_sany_expr(x.c, mod_id)?
+        }
+        .And | .Or | .Set | .Tuple => {
+            for i in 0..x.b { cx.check_sany_expr(cx.ast.extra[(x.a + i).to_u64()], mod_id)? }
+        }
+        .If => {
+            cx.check_sany_expr(x.a, mod_id)?
+            cx.check_sany_expr(x.b, mod_id)?
+            cx.check_sany_expr(x.c, mod_id)?
+        }
+        .Label => cx.check_sany_expr(x.b, mod_id)?
+        .Let => {
+            for i in 0..x.b {
+                let d = cx.ast.extra[(x.a + i).to_u64()]
+                if cx.ast.defs[d.to_u64()].inst == NONE { cx.check_sany_expr(cx.ast.defs[d.to_u64()].body, mod_id)? }
+            }
+            cx.check_sany_expr(x.c, mod_id)?
+        }
+        _ => {}
+    }
+}
+
+/// Static level and Leibniz checks matching SANY (exit 150).
+pub fn Cx.check_sany(cx: Cx, mod_id: u32) fails { Stop } {
+    if cx.own_modules.get_cloned(mod_id) ?? false { return }
+    let units = cx.ast.modules[mod_id.to_u64()].units.clone()
+    for u in units {
+        match u {
+            .Inst { id: iid, .. } => {
+                let inst = cx.ast.insts[iid.to_u64()]
+                if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                    for sub in inst.with {
+                        for c in cx.ast.modules[tm.to_u64()].constants {
+                            if c.name == sub.name {
+                                if cx.ast_level(sub.value, mod_id, 0) == 3 {
+                                    return stop(150, "Level error: constant ${cx.name(sub.name)} substituted by temporal expression.")?
+                                }
+                                if c.arity > 0 && cx.ast_is_non_leibniz_expr(sub.value, mod_id, 0) {
+                                    return stop(150, "Non-Leibniz operator substituted for constant ${cx.name(sub.name)}.")?
+                                }
+                            }
+                        }
+                        for vn in cx.ast.modules[tm.to_u64()].variables {
+                            if vn == sub.name && cx.ast_level(sub.value, mod_id, 0) >= 2 {
+                                return stop(150, "Level error: variable ${cx.name(sub.name)} substituted by expression of action/temporal level.")?
+                            }
+                        }
+                    }
+                }
+            }
+            .Def(d) => {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.inst != NONE {
+                    let inst = cx.ast.insts[df.inst.to_u64()]
+                    if cx.mods.get_cloned(inst.module) is .Some(tm) {
+                        for sub in inst.with {
+                            for c in cx.ast.modules[tm.to_u64()].constants {
+                                if c.name == sub.name {
+                                    if cx.ast_level(sub.value, mod_id, 0) == 3 {
+                                        return stop(150, "Level error: constant ${cx.name(sub.name)} substituted by temporal expression.")?
+                                    }
+                                    if c.arity > 0 && cx.ast_is_non_leibniz_expr(sub.value, mod_id, 0) {
+                                        return stop(150, "Non-Leibniz operator substituted for constant ${cx.name(sub.name)}.")?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    cx.check_sany_expr(df.body, mod_id)?
+                }
+            }
+            .Assume(body) => cx.check_sany_expr(body, mod_id)?
+            .Module(_) => {}
+        }
+    }
+}
+
 /// What the configuration replaces definition `name` of `module` with.
 priv fn Cx.config_override(mut cx: Cx, name: u32, module: str, root: bool) -> Option<Bind> {
     for i in 0..cx.cfg.consts.len() {

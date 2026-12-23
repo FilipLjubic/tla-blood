@@ -752,6 +752,12 @@ priv fn Parser.brackets(mut p: Parser, loc: u32) -> u32 fails { SyntaxErr } {
         let items: Vec<u32> = []
         loop {
             let f = p.toks[p.pos].name
+            for j in 0..items.len() / 2 {
+                if items[2 * j] == f {
+                    let ft = p.toks[p.pos]
+                    fail SyntaxErr { line: ft.line, col: ft.col, msg: "DuplicateRecordField" }
+                }
+            }
             p.pos += 1
             p.expect(sep)?
             let e = p.expr(0)?
@@ -914,7 +920,7 @@ priv fn Parser.definition(mut p: Parser, local: bool) -> u32 fails { SyntaxErr }
             p.expect("]")?
         } else if !p.is_sym("==") {
             let op = p.peek()
-            if op.kind != .Sym { fail p.error("==") }
+            if op.kind != .Sym || (p.infix_prec(op).lo == 0 && !is_unary_op_sym(p.names.text(op.name))) { fail p.error("==") }
             p.pos += 1
             params.push(Param { name, arity: 0 })
             name = op.name
@@ -941,6 +947,38 @@ priv fn Parser.definition(mut p: Parser, local: bool) -> u32 fails { SyntaxErr }
 priv fn Parser.named_formula(mut p: Parser, name: u32, body: u32) -> u32 {
     p.ast.defs.push(Def { name, params: [], body, inst: NONE, local: false, fcn: false, selfref: false, loc: p.ast.nodes[body.to_u64()].loc })
     p.ast.defs.len().to_u32() - 1
+}
+
+priv fn is_unit_kw(s: str) -> bool {
+    s == "THEOREM" || s == "LEMMA" || s == "PROPOSITION" || s == "COROLLARY" || s == "ASSUME" || s == "ASSUMPTION" || s == "AXIOM" || s == "CONSTANT" || s == "CONSTANTS" || s == "VARIABLE" || s == "VARIABLES" || s == "LOCAL" || s == "INSTANCE" || s == "RECURSIVE" || s == "USE" || s == "HIDE"
+}
+
+priv fn Parser.validate_hide_facts(mut p: Parser) fails { SyntaxErr } {
+    loop {
+        let tk = p.toks[p.pos]
+        if tk.kind == .Eof || tk.kind == .ModuleEnd || tk.kind == .Dashes || tk.kind == .ModuleStart { return }
+        if tk.kind == .Sym {
+            let s = p.names.text(tk.name)
+            if s == "DEF" || s == "DEFS" || is_unit_kw(s) { return }
+        }
+        if tk.kind == .Ident && (p.ahead_is(1, "==") || p.ahead_is(1, "(") || p.ahead_is(1, "[")) { return }
+        if p.eat("MODULE") {
+            if p.toks[p.pos].kind != .Ident { fail SyntaxErr { line: tk.line, col: tk.col, msg: "InvalidHideFact" } }
+            p.pos += 1
+        } else if tk.kind == .Ident && p.names.text(tk.name) != "TRUE" && p.names.text(tk.name) != "FALSE" {
+            p.pos += 1
+            while p.eat("!") {
+                let nk = p.toks[p.pos]
+                if nk.kind != .Ident && nk.kind != .Num && !p.is_sym(":") {
+                    fail SyntaxErr { line: nk.line, col: nk.col, msg: "InvalidHideFact" }
+                }
+                p.pos += 1
+            }
+        } else {
+            fail SyntaxErr { line: tk.line, col: tk.col, msg: "InvalidHideFact" }
+        }
+        if !p.eat(",") { return }
+    }
 }
 
 /// Theorems and their proofs carry nothing a model checker uses.
@@ -1029,7 +1067,10 @@ priv fn Parser.module(mut p: Parser) -> u32 fails { SyntaxErr } {
             let id = p.definition(false)?
             m.units.push(.Def { id })
         } else if p.eat("THEOREM") || p.eat("LEMMA") || p.eat("PROPOSITION") || p.eat("COROLLARY") || p.eat("USE") || p.eat("HIDE") {
-            if p.peek().kind == .Ident && p.ahead_is(1, "==") && !p.ahead_is(2, "ASSUME") {
+            let kw = p.names.text(t.name).to_owned()
+            if kw == "USE" || kw == "HIDE" {
+                p.validate_hide_facts()?
+            } else if p.peek().kind == .Ident && p.ahead_is(1, "==") && !p.ahead_is(2, "ASSUME") {
                 let from = p.pos
                 p.pos += 2
                 let r = try p.expr(0)
