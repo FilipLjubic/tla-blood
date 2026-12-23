@@ -469,6 +469,35 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
                 .Err(_) => TRUE
             }
         }
+        .AssertEq => {
+            let a = cx.evalc(cx.xs[at], fp)?
+            let b = cx.evalc(cx.xs[at + 1], fp)?
+            if cx.v.eq(a, b)? { return TRUE }
+            cx.print("Assertion failed\n${cx.v.show(a)}\n${cx.v.show(b)}")
+            FALSE
+        }
+        .CounterExample => cx.named_values(["action", "state"], [cx.v.empty_set, cx.v.empty_set])?
+        .ToTrace => {
+            let ce = cx.evalc(cx.xs[at], fp)?
+            let k = cx.v.kind(ce)
+            if k != O_REC && k != O_FCN { return err("The argument of ToTrace should be a CounterExample, but instead it is:\n${cx.v.show(ce)}")? }
+            let o = cx.v.obj(ce)
+            let si = cx.v.find_key(o, vstr(cx.v.names.id("state")))?
+            if si == INFINITE { return err("The argument of ToTrace should be a CounterExample, but instead it is:\n${cx.v.show(ce)}")? }
+            let st = cx.v.val_at(o, si)
+            if !is_set_kind(cx.v.kind(st)) { return err("The argument of ToTrace should be a CounterExample, but instead it is:\n${cx.v.show(ce)}")? }
+            let s = cx.v.explicit(st)?
+            let n = cx.v.set_len(s)
+            let vals: Vec<u64> = []
+            for i in 0..n {
+                let p = cx.v.set_at(s, i)
+                if cx.v.kind(p) != O_SEQ || cx.v.obj(p).n != 2 { return err("The argument of ToTrace should be a CounterExample, but instead it is:\n${cx.v.show(ce)}")? }
+                vals.push(cx.v.data[cx.v.obj(p).at + 1])
+            }
+            let base = cx.v.tmp.len()
+            for v in vals { cx.v.tmp.push(v) }
+            cx.v.mk(O_SEQ, base)
+        }
         .Infinity => err("TLC cannot evaluate Infinity.")?
         .TLCCache | .TLCNoOp => cx.evalc(cx.xs[at], fp)?
         .TLCDefer => TRUE

@@ -97,6 +97,9 @@ pub enum F {
     TLCCache
     TLCNoOp
     TLCDefer
+    AssertEq
+    ToTrace
+    CounterExample
 }
 
 /// (name, function, arity, parameters that are operators as bits)
@@ -153,6 +156,9 @@ pub fn native(name: str) -> Option<(F, u32, u32)> {
         "TLCModelValue" => (.TLCModelValue, 1, 0)
         "TLCFP" => (.TLCFP, 1, 0)
         "AssertError" => (.AssertError, 2, 0)
+        "AssertEq" => (.AssertEq, 2, 0)
+        "ToTrace" => (.ToTrace, 1, 0)
+        "CounterExample" => (.CounterExample, 0, 0)
         "TLCGetOrDefault" => (.TLCGetOrDefault, 2, 0)
         "TLCGetAndSet" => (.TLCGetAndSet, 4, 2)
         "TLCCache" => (.TLCCache, 2, 0)
