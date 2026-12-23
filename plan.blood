@@ -683,7 +683,7 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     let names = cx.cfg.invs.clone()
     for i in names {
         let (a, _) = cx.root(i)?
-        if cx.ir[a.node.to_u64()].lvl > 1 { return stop(151, "The invariant ${cx.name(i)} is not a state predicate")? }
+        if cx.ir[a.node.to_u64()].lvl > 1 { return stop(76, "The invariant ${cx.name(i)} is not a state predicate")? }
         cx.plan.invs.push(a)
         cx.plan.inv_names.push(i)
     }

@@ -357,7 +357,12 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
     let root = cx.insts[inst.to_u64()].root
     let consts = cx.ast.modules[module.to_u64()].constants.clone()
     for c in consts {
-        let b = if root { cx.config_bind(c.name, mname) ?? Bind { k: B_FREE, a: c.name, b: 0, c: 0 } } else { cx.param_bind(inst, c.name) }
+        let b = if root {
+            match cx.config_bind(c.name, mname) {
+                .Some(b) => b
+                .None => return stop(151, "The constant parameter ${cx.name(c.name)} is not assigned a value by the configuration file.")?
+            }
+        } else { cx.param_bind(inst, c.name) }
         cx.ctxs[id.to_u64()].map.insert(c.name, b)
     }
     let vars = cx.ast.modules[module.to_u64()].variables.clone()
@@ -417,7 +422,98 @@ priv fn Cx.config_bind(mut cx: Cx, name: u32, module: str) -> Option<Bind> {
         let v = cx.cfg.consts[i].value
         return .Some(Bind { k: B_CONST, a: cx.konst(v), b: 0, c: 0 })
     }
+    for i in 0..cx.cfg.op_tables.len() {
+        if cx.cfg.op_tables[i].name != name { continue }
+        let q = cx.cfg.op_tables[i].module
+        if q != NONE && cx.v.names.text(q) != module { continue }
+        let arity = cx.cfg.op_tables[i].arity
+        let entries = cx.cfg.op_tables[i].entries.clone()
+        let saved = cx.save()
+        cx.nslots = arity
+        cx.depth = arity
+        let stride = (arity + 1).to_u64()
+        let nrows = entries.len() / stride
+        let arms: Vec<u32> = []
+        let kids: Vec<u32> = []
+        for r in 0..nrows {
+            let off = r * stride
+            let tests: Vec<u32> = []
+            for k in 0..arity {
+                let loc = cx.node(.Loc, k, 0, 0, 0, 0, k + 1)
+                let val = cx.konst(entries[off + k.to_u64()])
+                tests.push(cx.op2(.Eq, loc, val))
+            }
+            let guard = if arity == 1 { tests[0] } else { cx.list_node(.And, tests, 0, 0) }
+            let res = cx.konst(entries[off + arity.to_u64()])
+            arms.push(guard)
+            arms.push(res)
+            kids.push(guard)
+            kids.push(res)
+        }
+        let base = cx.kids.len()
+        for k in kids { cx.kids.push(k) }
+        let at = cx.xlist(arms)
+        let body = cx.done(.Case, at, nrows.to_u32(), NONE, base, 0, 0)
+        cx.restore(saved)
+        let params: Vec<Param> = []
+        for k in 0..arity { params.push(Param { name: cx.v.names.id("_arg$k"), arity: 0 }) }
+        let def_id = cx.ast.defs.len().to_u32()
+        cx.ast.defs.push(Def { name, params: move params, body: 0, inst: NONE, local: false, fcn: false, selfref: false, loc: 0 })
+        let o = cx.ops.len().to_u32()
+        cx.ops.push(OpDef {
+            def: def_id, ctx: cx.root_ctx, scope: NONE, lam: NONE, native: NONE, frame: 0, nparams: arity, nslots: arity, body, low: NONE,
+            state: 2, lvl: 0, fl: 0, dom: NONE, memo: false
+        })
+        return .Some(Bind { k: B_OP, a: o, b: 0, c: 0 })
+    }
     .None
+}
+
+priv fn Cx.is_root_constant(cx: Cx, ctx: u32, name: u32) -> bool {
+    let c = cx.ctxs[ctx.to_u64()]
+    for k in cx.ast.modules[c.module.to_u64()].constants {
+        if k.name == name && k.arity == 0 { return true }
+    }
+    for e in c.exts { if cx.is_root_constant(e, name) { return true } }
+    false
+}
+
+/// Validates config constant substitutions and required config operator names.
+pub fn Cx.check_cfg_consts(mut cx: Cx) fails { Stop } {
+    for i in 0..cx.cfg.consts.len() {
+        let cname = cx.cfg.consts[i].name
+        let q = cx.cfg.consts[i].module
+        let alias = cx.cfg.consts[i].alias
+        if alias == NONE || q != NONE { continue }
+        if !cx.is_root_constant(cx.root_ctx, cname) { continue }
+        let r = cx.resolve(cx.root_ctx, alias)
+        if r is .Some(b) {
+            if b.k == B_VAR {
+                return stop(151, "The configuration file substitutes constant ${cx.name(cname)} with non-constant ${cx.name(alias)}.")?
+            }
+            if b.k == B_OP {
+                let op_id = b.a
+                if cx.ops[op_id.to_u64()].nparams == 0 {
+                    cx.ready(op_id)?
+                    let op = cx.ops[op_id.to_u64()]
+                    if op.lvl > 0 || op.fl & FL_IMPURE != 0 {
+                        return stop(151, "The configuration file substitutes constant ${cx.name(cname)} with non-constant ${cx.name(alias)}.")?
+                    }
+                }
+            }
+        }
+    }
+    if cx.cfg.spec != NONE && cx.resolve(cx.root_ctx, cx.cfg.spec) is .None {
+        return stop(151, "The specification ${cx.name(cx.cfg.spec)} specified in the configuration file is not defined in the specification.")?
+    }
+    if cx.cfg.spec == NONE {
+        if cx.cfg.init != NONE && cx.resolve(cx.root_ctx, cx.cfg.init) is .None {
+            return stop(151, "The initial predicate ${cx.name(cx.cfg.init)} specified in the configuration file is not defined in the specification.")?
+        }
+        if cx.cfg.next != NONE && cx.resolve(cx.root_ctx, cx.cfg.next) is .None {
+            return stop(151, "The next-state relation ${cx.name(cx.cfg.next)} specified in the configuration file is not defined in the specification.")?
+        }
+    }
 }
 
 /// What the configuration replaces definition `name` of `module` with.

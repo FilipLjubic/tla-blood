@@ -225,6 +225,14 @@ pub struct ConstVal {
     pub alias: u32
 }
 
+pub struct ConstTable {
+    pub name: u32
+    pub module: u32
+    pub arity: u32
+    /// Flat list of `(arg0, ..., arg_{arity-1}, val)` entries.
+    pub entries: Vec<u64>
+}
+
 pub struct Cfg {
     pub spec: u32
     pub init: u32
@@ -236,13 +244,15 @@ pub struct Cfg {
     pub symmetry: u32
     pub view: u32
     pub post: u32
+    pub possible: Vec<u32>
     pub deadlock: bool
     pub consts: Vec<ConstVal>
+    pub op_tables: Vec<ConstTable>
 }
 
 pub fn Cfg.new() -> Cfg {
     Cfg {
         spec: NONE, init: NONE, next: NONE, invs: [], props: [], constraints: [], act_constraints: [], symmetry: NONE,
-        view: NONE, post: NONE, deadlock: true, consts: []
+        view: NONE, post: NONE, possible: [], deadlock: true, consts: [], op_tables: []
     }
 }

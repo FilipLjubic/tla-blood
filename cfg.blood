@@ -21,6 +21,7 @@ priv fn cfg_section(s: str) -> u32 {
     if s == "ALIAS" { return 12 }
     if s == "POSTCONDITION" { return 13 }
     if s == "PERIODIC" || s == "RL_REWARD" || s == "_PERIODIC" { return 14 }
+    if s == "_POSSIBLE" { return 15 }
     0
 }
 
@@ -80,7 +81,38 @@ pub fn read_cfg(src: [u8], mut v: Vals) -> Cfg fails { Stop } {
             r.pos += 1
             let op = v.names.text(r.toks[r.pos].name).to_owned()
             r.pos += 1
-            if op == "=" {
+            if op == "(" {
+                let args: Vec<u64> = []
+                loop {
+                    args.push(cfg_value(mut r, mut v)?)
+                    if v.names.text(r.toks[r.pos].name) == "," {
+                        r.pos += 1
+                        continue
+                    }
+                    if v.names.text(r.toks[r.pos].name) != ")" { return cfg_err(t, "expected ) after $word arguments")? }
+                    r.pos += 1
+                    break
+                }
+                if v.names.text(r.toks[r.pos].name) != "=" { return cfg_err(t, "expected = after $word(..)")? }
+                r.pos += 1
+                let val = cfg_value(mut r, mut v)?
+                let arity = args.len().to_u32()
+                let found = false
+                for i in 0..c.op_tables.len() {
+                    if c.op_tables[i].name == t.name && c.op_tables[i].module == NONE && c.op_tables[i].arity == arity {
+                        for a in args { c.op_tables[i].entries.push(a) }
+                        c.op_tables[i].entries.push(val)
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    let entries: Vec<u64> = []
+                    for a in args { entries.push(a) }
+                    entries.push(val)
+                    c.op_tables.push(ConstTable { name: t.name, module: NONE, arity, entries: move entries })
+                }
+            } else if op == "=" {
                 let module = NONE
                 if v.names.text(r.toks[r.pos].name) == "[" {
                     module = r.toks[r.pos + 1].name
@@ -115,6 +147,7 @@ pub fn read_cfg(src: [u8], mut v: Vals) -> Cfg fails { Stop } {
             10 => c.view = t.name
             11 => c.deadlock = word == "TRUE"
             13 => c.post = t.name
+            15 => c.possible.push(t.name)
             12 | 14 => {}
             _ => return cfg_err(t, "unexpected $word")?
         }
