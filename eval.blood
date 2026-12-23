@@ -448,16 +448,27 @@ priv fn Cx.call(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     r
 }
 
-/// Whether an argument of call `x` is a function whose entries can be worked out one by one, so that it
-/// should not be built just to look the result up.
-priv fn Cx.piecemeal(cx: Cx, x: Ir, fp: u64) -> bool {
+/// Whether an argument of call `x` has parts that can be looked at one by one, so that it should not be
+/// built just to look the result up. For a recursive operator the state's own sets and functions do not
+/// count: it goes through all of them anyway.
+pub fn Cx.piecemeal(mut cx: Cx, x: Ir, fp: u64) -> bool {
+    let once = cx.ops[x.a.to_u64()].fl & FL_REC == 0
     for i in 0..x.c.to_u64() {
         let n = cx.xs[x.b.to_u64() + 1 + i]
         let y = cx.ir[n.to_u64()]
+        let (d, f) = (n, fp)
         if y.op == .Loc {
             let v = cx.st[cx.origin(fp + y.a.to_u64())]
-            if v & 7 == T_NONE && v != UNDEF && cx.entrywise((v >> 35).to_u32()) { return true }
-        } else if cx.entrywise(n) { return true }
+            if once && v & 7 == T_LAZY { return true }
+            if v & 7 != T_NONE || v == UNDEF { continue }
+            d = (v >> 35).to_u32()
+            f = (v >> 3) & LINK_BITS
+        } else if y.lvl == 0 { continue }
+        if cx.entrywise(d) || cx.leads(d, f) { return true }
+        if once && cx.shapes.len() > 0 {
+            let s = cx.shape_named(d, f)
+            if s != NONE && (cx.shapes[s.to_u64()].set || !cx.shapes[s.to_u64()].leaf) { return true }
+        }
     }
     false
 }

@@ -826,11 +826,16 @@ pub fn Cx.sifted(cx: Cx, n: u32) -> bool {
         let y = cx.ir[at.to_u64()]
         if y.op == .Filter {
             if y.fl & (FL_IMPURE | FL_RAND) != 0 { return false }
-            let of = cx.ir[cx.xs[y.a.to_u64()].to_u64()].op
-            return of == .Var || of == .VarP || of == .App || of == .Field || of == .Loc || cx.sifted(cx.xs[y.a.to_u64()])
+            return cx.placed(cx.xs[y.a.to_u64()]) || cx.sifted(cx.xs[y.a.to_u64()])
         }
-        if y.op == .Let { at = y.c } else if y.op == .Call && !cx.ops[y.a.to_u64()].memo && cx.ops[y.a.to_u64()].fl & FL_REC == 0 { at = cx.ops[y.a.to_u64()].body } else { return false }
+        if y.op == .Let { at = y.c } else if y.op == .Call && cx.ops[y.a.to_u64()].fl & FL_REC == 0 { at = cx.ops[y.a.to_u64()].body } else { return false }
     }
+}
+
+/// Whether `n` could be a set as the state has it.
+priv fn Cx.placed(cx: Cx, n: u32) -> bool {
+    let y = cx.ir[n.to_u64()]
+    y.op == .Var || y.op == .VarP || y.op == .App || y.op == .Field || y.op == .Loc || y.op == .Call && cx.ops[y.a.to_u64()].fl & FL_REC == 0 && cx.placed(cx.ops[y.a.to_u64()].body)
 }
 
 /// The set inside the filters that `n` stands for, with its frame; the filters go into `sifts`, innermost
