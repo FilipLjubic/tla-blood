@@ -477,6 +477,18 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             FALSE
         }
         .CounterExample => cx.named_values(["action", "state"], [cx.v.empty_set, cx.v.empty_set])?
+        .ToJson => {
+            let v = cx.evalc(cx.xs[at], fp)?
+            vstr(cx.v.names.id(cx.to_json(v, 0)?))
+        }
+        .ToJsonArray => {
+            let v = cx.evalc(cx.xs[at], fp)?
+            vstr(cx.v.names.id(cx.to_json(v, 1)?))
+        }
+        .ToJsonObject => {
+            let v = cx.evalc(cx.xs[at], fp)?
+            vstr(cx.v.names.id(cx.to_json(v, 2)?))
+        }
         .ToTrace => {
             let ce = cx.evalc(cx.xs[at], fp)?
             let k = cx.v.kind(ce)
@@ -1040,4 +1052,137 @@ priv fn Cx.tlc_get(mut cx: Cx, k: u64) -> u64 fails { Stop } {
     } else if k & 7 != T_INT { return err("The argument of TLCGet should be a nonnegative integer or a string, but instead it is ${cx.show(k)}")? }
     if cx.regs.get_cloned(k) is .Some(r) { return r }
     err("TLCGet(${cx.show(k)}) was undefined")?
+}
+
+priv fn push_json_hex(b: u8, mut out: str) {
+    let hi = b >> 4
+    let lo = b & 15
+    out.push("\\u00")
+    out.push(if hi < 10 { "${hi}" } else { match hi { 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f" } })
+    out.push(if lo < 10 { "${lo}" } else { match lo { 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f" } })
+}
+
+priv fn push_json_str(text: str, mut out: str) {
+    out.push("\"")
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' { out.push("\\\"") } else if b == '\\' { out.push("\\\\") } else if b == '\n' { out.push("\\n") } else if b == '\r' { out.push("\\r") } else if b == '\t' { out.push("\\t") } else if b == 8 { out.push("\\b") } else if b == 12 { out.push("\\f") } else if b < 32 {
+            push_json_hex(b, mut out)
+        } else if b == 0xe2 && i + 2 < text.len() && text.byte(i + 1) == 0x80 && (text.byte(i + 2) == 0xa8 || text.byte(i + 2) == 0xa9) {
+            out.push(if text.byte(i + 2) == 0xa8 { "\\u2028" } else { "\\u2029" })
+            i += 2
+        } else {
+            let n: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+            let end = if i + n <= text.len() { i + n } else { text.len() }
+            out.push(text[i..end])
+            i += end - i - 1
+        }
+        i += 1
+    }
+    out.push("\"")
+}
+
+priv fn Cx.is_seq_fcn(cx: Cx, v: u64) -> bool {
+    let k = cx.v.kind(v)
+    if k == O_SEQ { return true }
+    if k != O_FCN { return false }
+    let o = cx.v.obj(v)
+    let n = o.n.to_u64()
+    for i in 0..n {
+        if cx.v.key_at(o, i) != vint((i + 1).to_i64()) { return false }
+    }
+    true
+}
+
+/// Converts a value to compact JSON; mode: 0 = ToJson, 1 = ToJsonArray, 2 = ToJsonObject.
+priv fn Cx.to_json(mut cx: Cx, root: u64, mode: u8) -> str fails { Stop } {
+    let rt = root & 7
+    let scalar = rt < T_OBJ
+    if mode == 1 && scalar { return err("Cannot convert value: unsupported value type for ToJsonArray: ${cx.v.show(root)}")? }
+    if mode == 2 && !is_fcn_kind(cx.v.kind(root)) { return err("Cannot convert value: unsupported value type for ToJsonObject: ${cx.v.show(root)}")? }
+    let out: str = ""
+    // Job kind: 0 = value, 1 = literal close/comma, 2 = key, 3 = index key "k":
+    let jk: Vec<u8> = []
+    let jv: Vec<u64> = []
+    let root_obj_seq = mode == 2 && cx.v.kind(root) == O_SEQ
+    if root_obj_seq {
+        let o = cx.v.obj(root)
+        let n = o.n.to_u64()
+        jk.push(1); jv.push(1)
+        let i = n
+        while i > 0 {
+            i -= 1
+            jk.push(0); jv.push(cx.v.data[o.at + i])
+            jk.push(3); jv.push(i)
+            if i > 0 { jk.push(1); jv.push(2) }
+        }
+        jk.push(1); jv.push(0)
+    } else {
+        jk.push(0); jv.push(root)
+    }
+    while jk.len() > 0 {
+        let top = jk.len() - 1
+        let kind = jk[top]
+        let val = jv[top]
+        jk.truncate(top)
+        jv.truncate(top)
+        if kind == 1 {
+            out.push(match val { 0 => "{", 1 => "}", 2 => ",", 3 => "[", _ => "]" })
+        } else if kind == 3 {
+            out.push("\"$val\":")
+        } else if kind == 2 {
+            if val & 7 == T_STR {
+                push_json_str(cx.v.str_text(val), mut out)
+            } else {
+                push_json_str(cx.v.show(val), mut out)
+            }
+            out.push(":")
+        } else {
+            let t = val & 7
+            if t == T_INT {
+                out.push_i64(int_of(val))
+            } else if t == T_BOOL {
+                out.push(if val == TRUE { "true" } else { "false" })
+            } else if t == T_STR || t == T_MV {
+                push_json_str(cx.v.str_text(val), mut out)
+            } else if t == T_OBJ {
+                let k = cx.v.kind(val)
+                if k == O_SEQ || k == O_REC || k == O_FCN {
+                    let o = cx.v.obj(val)
+                    let n = o.n.to_u64()
+                    let as_arr = cx.is_seq_fcn(val)
+                    jk.push(1); jv.push(if as_arr { 4 } else { 1 })
+                    let i = n
+                    while i > 0 {
+                        i -= 1
+                        jk.push(0)
+                        jv.push(if k == O_SEQ { cx.v.data[o.at + i] } else { cx.v.val_at(o, i) })
+                        if !as_arr {
+                            jk.push(2)
+                            jv.push(cx.v.key_at(o, i))
+                        }
+                        if i > 0 { jk.push(1); jv.push(2) }
+                    }
+                    jk.push(1); jv.push(if as_arr { 3 } else { 0 })
+                } else if is_set_kind(k) {
+                    let s = cx.v.explicit(val)?
+                    let n = cx.v.set_len(s)
+                    jk.push(1); jv.push(4)
+                    let i = n
+                    while i > 0 {
+                        i -= 1
+                        jk.push(0); jv.push(cx.v.set_at(s, i))
+                        if i > 0 { jk.push(1); jv.push(2) }
+                    }
+                    jk.push(1); jv.push(3)
+                } else {
+                    return err("Cannot convert value: unsupported value type: ${cx.v.show(val)}")?
+                }
+            } else {
+                return err("Cannot convert value: unsupported value type: ${cx.v.show(val)}")?
+            }
+        }
+    }
+    out
 }

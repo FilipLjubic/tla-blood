@@ -101,6 +101,9 @@ pub enum F {
     AssertEq
     ToTrace
     CounterExample
+    ToJson
+    ToJsonArray
+    ToJsonObject
 }
 
 /// (name, function, arity, parameters that are operators as bits)
@@ -160,6 +163,9 @@ pub fn native(name: str) -> Option<(F, u32, u32)> {
         "AssertEq" => (.AssertEq, 2, 0)
         "ToTrace" => (.ToTrace, 1, 0)
         "CounterExample" => (.CounterExample, 0, 0)
+        "ToJson" => (.ToJson, 1, 0)
+        "ToJsonArray" => (.ToJsonArray, 1, 0)
+        "ToJsonObject" => (.ToJsonObject, 1, 0)
         "TLCGetOrDefault" => (.TLCGetOrDefault, 2, 0)
         "TLCGetAndSet" => (.TLCGetAndSet, 4, 2)
         "TLCCache" => (.TLCCache, 2, 0)

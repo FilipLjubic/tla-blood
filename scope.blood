@@ -13,6 +13,7 @@ priv fn brings(name: str) -> u32 {
         "Bags" => 64
         "TLCExt" => 128
         "Randomization" => 256
+        "Json" => 512
         _ => 0
     }
 }
@@ -29,6 +30,7 @@ priv fn home(name: str) -> u32 {
         "EmptyBag" | "IsABag" | "BagToSet" | "SetToBag" | "BagIn" | "(+)" | "(-)" | "BagUnion" | "\\sqsubseteq" | "SubBag" | "BagOfAll" | "BagCardinality" | "CopiesIn" => 64
         "AssertError" | "AssertEq" | "ToTrace" | "CounterExample" | "TLCGetOrDefault" | "TLCGetAndSet" | "TLCModelValue" | "TLCFP" | "TLCCache" | "TLCNoOp" | "TLCDefer" => 128
         "RandomSubset" | "RandomSetOfSubsets" => 256
+        "ToJson" | "ToJsonArray" | "ToJsonObject" | "JsonSerialize" | "JsonDeserialize" | "ndJsonSerialize" | "ndJsonDeserialize" => 512
         _ => 0
     }
 }
