@@ -574,8 +574,44 @@ pub fn Cx.check_cfg_consts(mut cx: Cx) fails { Stop } {
         let cname = cx.cfg.consts[i].name
         let q = cx.cfg.consts[i].module
         let alias = cx.cfg.consts[i].alias
-        if alias == NONE || q != NONE { continue }
-        if !cx.is_root_constant(cx.root_ctx, cname) { continue }
+        if alias == NONE { continue }
+        let ct = cx.name(cname)
+        if q != NONE {
+            let qt = cx.name(q)
+            if !is_std_module(qt) && !cx.mods.contains(q) {
+                return stop(151, "In the configuration file, the module name $qt is not a module in the specification.")?
+            }
+            if is_std_module(qt) {
+                if native(ct) is .None {
+                    return stop(151, "In the configuration file, the identifier $ct does not appear in the specification.")?
+                }
+            } else if cx.mods.get_cloned(q) is .Some(tm) {
+                let found = cx.mod_exports(tm, cname, 0) || native(ct) is .Some(_)
+                if !found {
+                    for k in cx.ast.modules[tm.to_u64()].constants { if k.name == cname { found = true } }
+                }
+                if !found {
+                    for v in cx.ast.modules[tm.to_u64()].variables { if v == cname { found = true } }
+                }
+                if !found {
+                    return stop(151, "In the configuration file, the identifier $ct does not appear in the specification.")?
+                }
+            }
+        } else {
+            if cx.find(cx.root_ctx, cname, false) is .None && native(ct) is .None {
+                return stop(151, "In the configuration file, the identifier $ct does not appear in the specification.")?
+            }
+        }
+        for j in 0..cx.cfg.consts.len() {
+            if j != i && cx.cfg.consts[j].alias != NONE && cx.cfg.consts[j].module == NONE && cx.cfg.consts[j].name == alias {
+                return stop(151, "In the configuration file, the identifier ${cx.name(alias)} appears on both sides of a substitution.")?
+            }
+        }
+        let at = cx.name(alias)
+        if at != "TRUE" && at != "FALSE" && native(at) is .None && cx.find(cx.root_ctx, alias, false) is .None && cx.symbol_op(alias) is .None {
+            return stop(151, "The configuration file substitutes for $ct with the undefined identifier $at.")?
+        }
+        if q != NONE || !cx.is_root_constant(cx.root_ctx, cname) { continue }
         let r = cx.resolve(cx.root_ctx, alias)
         if r is .Some(b) {
             if b.k == B_VAR {
