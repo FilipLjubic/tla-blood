@@ -206,6 +206,8 @@ pub fn Cx.fresh_eval(mut cx: Cx) {
     cx.v.tmp.clear()
     cx.primed = false
     cx.impure = false
+    cx.nested = 0
+    cx.pins.clear()
 }
 
 /// The successors of the state in `cs` by action `a`, as a leaf; what they depend on is in `log`.

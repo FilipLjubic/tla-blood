@@ -740,15 +740,25 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64) ->
         return false
     }
     let mask = cx.cands[c].mask.clone()
-    cx.read_known(p, part, mask)
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
+    let a = cx.alts()
     for j in 0..list.len() {
         if !cx.peek(p, list[j], part) { continue }
-        if last && sure[j] { return true }
-        cx.bind(x.a.to_u64() + 3 * i, cx.elem_value(u, list[j]), fp)?
-        if last { if cx.evalb(x.c, fp)? == want { return true } } else if cx.exists(x, fp, i + 1, want)? { return true }
+        let _ = cx.has_elem(p, list[j], part)
+        let r = last && sure[j]
+        if !r {
+            cx.bind(x.a.to_u64() + 3 * i, cx.elem_value(u, list[j]), fp)?
+            r = if last { cx.evalb(x.c, fp)? == want } else { cx.exists(x, fp, i + 1, want)? }
+        }
+        if r {
+            cx.decided(a)
+            return true
+        }
+        cx.next_alt(mut a)
     }
+    cx.undecided(a)
+    cx.read_known(p, part, mask)
     false
 }
 

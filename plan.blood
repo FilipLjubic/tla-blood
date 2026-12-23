@@ -13,7 +13,10 @@ priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
 
 priv fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
     let f = cx.frame(size, cx.st[fp - 1])
-    for i in 0..size.to_u64() { cx.st[f + i] = cx.st[fp + i] }
+    for i in 0..size.to_u64() {
+        cx.st[f + i] = cx.st[fp + i]
+        cx.born[f + i] = 0
+    }
     f
 }
 

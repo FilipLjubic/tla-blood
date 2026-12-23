@@ -16,7 +16,10 @@ pub fn lazy_id(x: u64) -> u64 { x >> 5 }
 pub fn Cx.frame(mut cx: Cx, n: u32, link: u64) -> u64 {
     let f = cx.sp + 1
     cx.sp = f + n.to_u64()
-    while cx.st.len() <= cx.sp { cx.st.push(0) }
+    while cx.st.len() <= cx.sp {
+        cx.st.push(0)
+        cx.born.push(0)
+    }
     cx.st[f - 1] = link
     f
 }
@@ -57,8 +60,10 @@ pub fn Cx.slot(mut cx: Cx, i: u64) -> u64 fails { Stop } {
     let x = cx.st[i]
     if x & 7 != T_NONE { return x }
     if x == UNDEF { return err("A variable was used before it got a value")? }
+    let from = cx.log.len()
     let r = cx.eval((x >> 35).to_u32(), (x >> 3) & LINK_BITS)?
     if cx.peeked { cx.sighted()? }
+    if cx.nested > 0 && cx.log.len() > from { cx.pins.push((from.to_u32(), cx.log.len().to_u32(), cx.born[i])) }
     cx.st[i] = r
     r
 }
@@ -76,15 +81,27 @@ pub fn Cx.eval(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
         .Var => cx.var_value(x.a.to_u64(), cx.primed)?
         .VarP => cx.var_value(x.a.to_u64(), true)?
         .And => {
+            if x.lvl > 0 { return cx.junction(x, fp, false)? }
             for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() { if !cx.evalb(cx.xs[i], fp)? { return FALSE } }
             TRUE
         }
         .Or => {
+            if x.lvl > 0 { return cx.junction(x, fp, true)? }
             for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() { if cx.evalb(cx.xs[i], fp)? { return TRUE } }
             FALSE
         }
         .Not => if cx.evalb(x.a, fp)? { FALSE } else { TRUE }
-        .Imp => if cx.evalb(x.a, fp)? { vbool(cx.evalb(x.b, fp)?) } else { TRUE }
+        .Imp => {
+            if x.lvl == 0 { return if cx.evalb(x.a, fp)? { vbool(cx.evalb(x.b, fp)?) } else { TRUE } }
+            let a = cx.alts()
+            let r = !cx.evalb(x.a, fp)?
+            if !r {
+                cx.next_alt(mut a)
+                r = cx.evalb(x.b, fp)?
+            }
+            cx.settle_alts(mut a, r)
+            vbool(r)
+        }
         .Iff => {
             let a = cx.evalb(x.a, fp)?
             vbool(a == cx.evalb(x.b, fp)?)
@@ -93,11 +110,16 @@ pub fn Cx.eval(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
         .Ne => vbool(!cx.equal(x.a, x.b, fp)?)
         .If => if cx.evalb(x.a, fp)? { cx.eval(x.b, fp)? } else { cx.eval(x.c, fp)? }
         .App => {
+            if cx.divisible(x.a, fp) {
+                let i = cx.evalf(x.b, fp)?
+                return cx.part(x.a, fp, i)?
+            }
             let f = cx.eval(x.a, fp)?
             let i = cx.evalf(x.b, fp)?
             cx.index(f, i)?
         }
         .Field => {
+            if cx.divisible(x.a, fp) { return cx.part(x.a, fp, vstr(x.b))? }
             let f = cx.eval(x.a, fp)?
             cx.field(f, x.b)?
         }
@@ -301,8 +323,17 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.eval(x.c, fp)?
         }
         .Unch => vbool(cx.unchanged(x.a, fp)?)
-        .SqAct => if cx.evalb(x.a, fp)? { TRUE } else { vbool(cx.unchanged(x.b, fp)?) }
-        .AnAct => if cx.evalb(x.a, fp)? { vbool(!cx.unchanged(x.b, fp)?) } else { FALSE }
+        .SqAct | .AnAct => {
+            let want = x.op == .SqAct
+            let a = cx.alts()
+            let r = cx.evalb(x.a, fp)? == want
+            if !r {
+                cx.next_alt(mut a)
+                r = cx.unchanged(x.b, fp)?
+            }
+            cx.settle_alts(mut a, r)
+            vbool(r == want)
+        }
         .En => vbool(cx.enabled(x.a, fp)?)
         .FcnOp => {
             let s = cx.evals(x.b, fp)?
@@ -328,6 +359,32 @@ priv fn Cx.frame_up(cx: Cx, up: u32, fp: u64) -> u64 {
     let f = fp
     for _ in 1..up { f = cx.st[f - 1] }
     f
+}
+
+/// A conjunction, or a disjunction when `stop` is true.
+priv fn Cx.junction(mut cx: Cx, x: Ir, fp: u64, stop: bool) -> u64 fails { Stop } {
+    let a = cx.alts()
+    for i in x.a.to_u64()..x.a.to_u64() + x.b.to_u64() {
+        if cx.evalb(cx.xs[i], fp)? == stop {
+            cx.decided(a)
+            return vbool(stop)
+        }
+        cx.next_alt(mut a)
+    }
+    cx.undecided(a)
+    vbool(!stop)
+}
+
+/// Whether one entry of `n` is better looked up in its definition.
+@inline(always)
+priv fn Cx.divisible(cx: Cx, n: u32, fp: u64) -> bool {
+    let x = cx.ir[n.to_u64()]
+    if x.lvl == 0 || x.op == .Var || x.op == .VarP { return false }
+    if x.op == .Loc {
+        let v = cx.st[fp + x.a.to_u64()]
+        return v & 7 == T_NONE && v != UNDEF && cx.leads(n, fp)
+    }
+    x.op == .Call || x.op == .Fcn || x.op == .Tuple || x.op == .Rec || x.op == .If || x.op == .Let
 }
 
 /// Fully built and canonical, fit to be part of another value.
@@ -358,6 +415,7 @@ pub fn Cx.bind_lets(mut cx: Cx, x: Ir, fp: u64) {
     for i in 0..x.b.to_u64() {
         let at = x.a.to_u64() + 2 * i
         cx.st[fp + cx.xs[at].to_u64()] = thunk(cx.xs[at + 1], fp)
+        cx.born[fp + cx.xs[at].to_u64()] = cx.tick
     }
 }
 
@@ -392,6 +450,7 @@ pub fn Cx.enter(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
     for i in 0..x.c.to_u64() {
         let a = cx.arg(cx.xs[at + 1 + i], fp)?
         cx.st[f + i] = a
+        cx.born[f + i] = cx.tick
     }
     f
 }
@@ -464,7 +523,10 @@ pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
     let op = cx.ops[f >> 35]
     let old = cx.sp
     let at = cx.frame(op.nslots, (f >> 3) & LINK_BITS)
-    for i in 0..args.len() { cx.st[at + i] = args[i] }
+    for i in 0..args.len() {
+        cx.st[at + i] = args[i]
+        cx.born[at + i] = cx.tick
+    }
     let r = cx.evalf(op.body, at)?
     cx.sp = old
     r
@@ -495,11 +557,25 @@ pub fn Cx.exists(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool) -> bool fails {
     let s = cx.as_set(s0)?
     let n = cx.v.card(s)?
     let k = cx.v.kind(s)
+    if x.lvl == 0 {
+        for j in 0..n {
+            let e = if k <= O_RANGE { cx.v.set_at(s, j) } else { cx.v.nth(s, j)? }
+            cx.bind(t, e, fp)?
+            if last { if cx.evalb(x.c, fp)? == want { return true } } else if cx.exists(x, fp, i + 1, want)? { return true }
+        }
+        return false
+    }
+    let a = cx.alts()
     for j in 0..n {
         let e = if k <= O_RANGE { cx.v.set_at(s, j) } else { cx.v.nth(s, j)? }
         cx.bind(t, e, fp)?
-        if last { if cx.evalb(x.c, fp)? == want { return true } } else if cx.exists(x, fp, i + 1, want)? { return true }
+        if if last { cx.evalb(x.c, fp)? == want } else { cx.exists(x, fp, i + 1, want)? } {
+            cx.decided(a)
+            return true
+        }
+        cx.next_alt(mut a)
     }
+    cx.undecided(a)
     false
 }
 
@@ -752,6 +828,10 @@ pub fn Cx.force(mut cx: Cx, x: u64) -> u64 fails { Stop } {
 }
 
 priv fn Cx.equal(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
+    if cx.given && (cx.ir[a.to_u64()].op == .Prime || cx.ir[b.to_u64()].op == .Prime) {
+        let r = cx.step_equal(a, b, fp)?
+        if r != 2 { return r == 1 }
+    }
     let x = cx.eval(a, fp)?
     let y = cx.eval(b, fp)?
     if x == y { return true }
@@ -764,6 +844,10 @@ pub fn Cx.same(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
     if x == y { return true }
     if x & 7 != T_LAZY && y & 7 != T_LAZY { return cx.v.eq(x, y)? }
     if cx.is_bits(x) || cx.is_bits(y) { return cx.same_set(x, y)? }
+    if cx.given && x & 7 == T_LAZY && y & 7 == T_LAZY {
+        let r = if lazy_kind(x) == 1 { cx.same_step(x, y)? } else if lazy_kind(y) == 1 { cx.same_step(y, x)? } else { 2 }
+        if r != 2 { return r == 1 }
+    }
     let (l, r) = if x & 7 == T_LAZY { (x, y) } else { (y, x) }
     if r & 7 != T_LAZY && !is_fcn_kind(cx.v.kind(r)) {
         let f = cx.force(l)?
@@ -772,12 +856,18 @@ pub fn Cx.same(mut cx: Cx, x: u64, y: u64) -> bool fails { Stop } {
     let d = cx.domain(l)?
     let e = cx.domain(r)?
     if d != e { return false }
+    let a = cx.alts()
     for i in 0..cx.v.set_len(d) {
         let k = cx.v.set_at(d, i)
         let p = cx.index(l, k)?
         let q = cx.index(r, k)?
-        if !cx.same(p, q)? { return false }
+        if !cx.same(p, q)? {
+            cx.decided(a)
+            return false
+        }
+        cx.next_alt(mut a)
     }
+    cx.undecided(a)
     true
 }
 
@@ -818,7 +908,16 @@ priv fn Cx.is_in_node(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop 
         cx.bind(t, c, fp)?
         return cx.evalb(y.c, fp)?
     }
-    if y.op == .Cup { return cx.is_in_node(e, y.a, fp)? || cx.is_in_node(e, y.b, fp)? }
+    if y.op == .Cup {
+        let a = cx.alts()
+        let r = cx.is_in_node(e, y.a, fp)?
+        if !r {
+            cx.next_alt(mut a)
+            r = cx.is_in_node(e, y.b, fp)?
+        }
+        cx.settle_alts(mut a, r)
+        return r
+    }
     if y.op == .Const { return cx.member(e, cx.consts[y.a.to_u64()])? }
     if y.op == .Memo && cx.is_in_structural(y.a, 0) {
         let old = cx.sp
@@ -1000,7 +1099,7 @@ pub fn Cx.var_value(mut cx: Cx, v: u64, next: bool) -> u64 fails { Stop } {
     cx.shape_value(cx.var_shape[v], next)?
 }
 
-priv fn Cx.shape_value(mut cx: Cx, s: u32, next: bool) -> u64 fails { Stop } {
+pub fn Cx.shape_value(mut cx: Cx, s: u32, next: bool) -> u64 fails { Stop } {
     let sh = cx.shapes[s.to_u64()]
     if !sh.leaf || sh.set { return lazy(if next { 1 } else { 0 }, s) }
     cx.sighted()?
@@ -1024,64 +1123,4 @@ pub fn Cx.touch_bits(mut cx: Cx, at: u64, m: u32) {
     if left == 0 { return }
     cx.got[at] = cx.got[at] | left
     cx.log.push((at.to_u32(), left))
-}
-
-/// Whether the expression has the same value in both states.
-pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
-    if cx.sink == SINK_ANY && cx.vvars_n > 0 {
-        if cx.vvar_of.get_cloned(n) is .Some(vid) {
-            let a = cx.evalf(n, fp)?
-            let b = cx.var_value(cx.vars.len() + vid.to_u64(), true)?
-            return cx.same(a, b)?
-        }
-    }
-    let x = cx.ir[n.to_u64()]
-    if x.lvl == 0 { return true }
-    if x.op == .Tuple {
-        for i in 0..x.b.to_u64() { if !cx.unchanged(cx.xs[x.a.to_u64() + i], fp)? { return false } }
-        return true
-    }
-    if x.op == .Call && x.c == 0 {
-        let op = cx.ops[x.a.to_u64()]
-        let old = cx.sp
-        let f = cx.frame(op.nslots, cx.frame_up(cx.xs[x.b.to_u64()], fp))
-        let r = cx.unchanged(op.body, f)?
-        cx.sp = old
-        return r
-    }
-    if x.op == .Var {
-        if cx.given { return cx.same_shape(cx.var_shape[x.a.to_u64()]) }
-        let a = cx.var_value(x.a.to_u64(), true)?
-        let b = cx.var_value(x.a.to_u64(), false)?
-        return cx.same(a, b)?
-    }
-    let a = cx.evalf(n, fp)?
-    let old = cx.primed
-    cx.primed = true
-    let b = cx.evalf(n, fp)?
-    cx.primed = old
-    cx.v.eq(a, b)?
-}
-
-priv fn Cx.same_shape(mut cx: Cx, s: u32) -> bool {
-    let sh = cx.shapes[s.to_u64()]
-    if sh.set {
-        for i in 0..cx.places[sh.slot.to_u64()].slots.len() {
-            let at = 3 * cx.places[sh.slot.to_u64()].slots[i].to_u64() + 2
-            let d = cx.cs[at]
-            if d != 0 {
-                cx.touch_bits(at, 1u32 << d.trailing_zeros())
-                return false
-            }
-            cx.touch_bits(at, ALL)
-        }
-        return true
-    }
-    if sh.leaf {
-        let at = 3 * sh.slot.to_u64() + 2
-        cx.touch_bits(at, ALL)
-        return cx.cs[at] == 0
-    }
-    for i in 0..sh.n { if !cx.same_shape(sh.first + i) { return false } }
-    true
 }

@@ -1,0 +1,527 @@
+/// Which reads count when one alternative settles a formula, and comparing the two states of a step
+/// without looking at what the step leaves alone.
+namespace ttlab
+
+/// Alternatives tried one after the other until one of them decides: where their reads begin in `log`,
+/// where those of the current one do, and what was pinned before.
+@derive(Copy)
+pub struct Alts {
+    start: u64
+    prev: u64
+    pins: u64
+    tick: u64
+}
+
+pub fn Cx.alts(mut cx: Cx) -> Alts {
+    cx.tick += 1
+    cx.nested += 1
+    let n = cx.log.len()
+    Alts { start: n, prev: n, pins: cx.pins.len(), tick: cx.tick }
+}
+
+/// The current alternative does not decide: what it looked at only counts if none of the others does.
+pub fn Cx.next_alt(mut cx: Cx, mut a: Alts) {
+    let n = cx.log.len()
+    if n == a.prev { return }
+    for i in a.prev..n {
+        let (at, m) = cx.log[i]
+        if !cx.pinned(a, i) { cx.got[at.to_u64()] = cx.got[at.to_u64()] & ~m }
+    }
+    a.prev = n
+}
+
+/// Whether read `i` belongs to a definition from outside the alternatives, whose value is kept.
+priv fn Cx.pinned(cx: Cx, a: Alts, i: u64) -> bool {
+    for j in a.pins..cx.pins.len() {
+        let p = cx.pins[j]
+        if p.2 < a.tick && p.0.to_u64() <= i && i < p.1.to_u64() { return true }
+    }
+    false
+}
+
+/// The current alternative decides: what the ones before it looked at does not matter.
+pub fn Cx.decided(mut cx: Cx, a: Alts) {
+    cx.nested -= 1
+    if a.prev > a.start {
+        let n = cx.log.len()
+        let to = a.start
+        if cx.pins.len() == a.pins {
+            for i in a.prev..n {
+                cx.log[to] = cx.log[i]
+                to += 1
+            }
+        } else {
+            let at: Vec<u32> = Vec.with_capacity(n + 1 - a.start)
+            for i in a.start..n {
+                at.push(to.to_u32())
+                if i >= a.prev || cx.pinned(a, i) {
+                    cx.log[to] = cx.log[i]
+                    to += 1
+                }
+            }
+            at.push(to.to_u32())
+            let k = a.pins
+            for j in a.pins..cx.pins.len() {
+                let p = cx.pins[j]
+                let from = at[p.0.to_u64() - a.start]
+                let end = at[p.1.to_u64() - a.start]
+                if from == end { continue }
+                cx.pins[k] = (from, end, p.2)
+                k += 1
+            }
+            cx.pins.truncate(k)
+        }
+        cx.log.truncate(to)
+    }
+    if cx.nested == 0 { cx.pins.clear() }
+}
+
+/// No alternative decided, so everything they looked at counts.
+pub fn Cx.undecided(mut cx: Cx, a: Alts) {
+    cx.nested -= 1
+    let n = cx.log.len()
+    if n > a.start {
+        let to = a.start
+        let whole = cx.pins.len() == a.pins
+        for i in a.start..n {
+            let (at, m) = cx.log[i]
+            let left = m & ~cx.got[at.to_u64()]
+            cx.got[at.to_u64()] = cx.got[at.to_u64()] | m
+            if !whole { continue }
+            if left == 0 { continue }
+            cx.log[to] = (at, left)
+            to += 1
+        }
+        if whole { cx.log.truncate(to) }
+    }
+    if cx.nested == 0 { cx.pins.clear() }
+}
+
+/// Ends the alternatives after the last one that was tried.
+pub fn Cx.settle_alts(mut cx: Cx, mut a: Alts, by_last: bool) {
+    if by_last { return cx.decided(a) }
+    cx.next_alt(mut a)
+    cx.undecided(a)
+}
+
+// ---------------------------------------------------------------- two states
+
+/// Whether the value at shape `s` is the same in both states.
+pub fn Cx.same_shape(mut cx: Cx, s: u32) -> bool {
+    let d = cx.differs(s)
+    if d.1 != 0 {
+        cx.touch_bits(d.0, d.1)
+        return false
+    }
+    cx.touch_same(s)
+    true
+}
+
+/// An entry of `cs`, with a bit of it, that shows that the value at shape `s` changes.
+priv fn Cx.differs(cx: Cx, s: u32) -> (u64, u32) {
+    let sh = cx.shapes[s.to_u64()]
+    if sh.set {
+        for c in cx.places[sh.slot.to_u64()].slots {
+            let at = 3 * c.to_u64() + 2
+            if cx.cs[at] != 0 { return (at, 1u32 << cx.cs[at].trailing_zeros()) }
+        }
+        return (0, 0)
+    }
+    if sh.leaf {
+        let at = 3 * sh.slot.to_u64() + 2
+        return if cx.cs[at] != 0 { (at, ALL) } else { (0u64, 0u32) }
+    }
+    for i in 0..sh.n {
+        let d = cx.differs(sh.first + i)
+        if d.1 != 0 { return d }
+    }
+    (0, 0)
+}
+
+priv fn Cx.touch_same(mut cx: Cx, s: u32) {
+    let sh = cx.shapes[s.to_u64()]
+    if sh.set {
+        for i in 0..cx.places[sh.slot.to_u64()].slots.len() { cx.touch_bits(3 * cx.places[sh.slot.to_u64()].slots[i].to_u64() + 2, ALL) }
+    } else if sh.leaf { cx.touch_bits(3 * sh.slot.to_u64() + 2, ALL) } else { for i in 0..sh.n { cx.touch_same(sh.first + i) } }
+}
+
+/// Whether the expression has the same value in both states.
+pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
+    if cx.sink == SINK_ANY && cx.vvars_n > 0 {
+        if cx.vvar_of.get_cloned(n) is .Some(vid) {
+            let a = cx.evalf(n, fp)?
+            let b = cx.var_value(cx.vars.len() + vid.to_u64(), true)?
+            return cx.same(a, b)?
+        }
+    }
+    let x = cx.ir[n.to_u64()]
+    if x.lvl == 0 { return true }
+    if x.op == .Tuple {
+        let a = cx.alts()
+        for i in 0..x.b.to_u64() {
+            if !cx.unchanged(cx.xs[x.a.to_u64() + i], fp)? {
+                cx.decided(a)
+                return false
+            }
+            cx.next_alt(mut a)
+        }
+        cx.undecided(a)
+        return true
+    }
+    if x.op == .Call && x.c == 0 {
+        let op = cx.ops[x.a.to_u64()]
+        let old = cx.sp
+        let f = cx.enter(x, op, fp)?
+        let r = cx.unchanged(op.body, f)?
+        cx.sp = old
+        return r
+    }
+    if x.op == .Var {
+        if cx.given { return cx.same_shape(cx.var_shape[x.a.to_u64()]) }
+        let a = cx.var_value(x.a.to_u64(), true)?
+        let b = cx.var_value(x.a.to_u64(), false)?
+        return cx.same(a, b)?
+    }
+    if cx.given {
+        if cx.untouched(n, fp) { return true }
+        if x.op == .Fcn && x.b == 1 && cx.steady_set(cx.xs[x.a.to_u64()]) { return cx.same_but(x, fp, UNDEF)? }
+    }
+    let a = cx.evalf(n, fp)?
+    let old = cx.primed
+    cx.primed = true
+    let b = cx.evalf(n, fp)?
+    cx.primed = old
+    cx.v.eq(a, b)?
+}
+
+/// Whether the set `n` does not depend on the state.
+priv fn Cx.steady_set(cx: Cx, n: u32) -> bool { n != NONE && cx.ir[n.to_u64()].lvl == 0 && cx.ir[n.to_u64()].fl & (FL_IMPURE | FL_RAND) == 0 }
+
+/// Whether all entries of the function `x` but the one at `key` are the same in both states.
+priv fn Cx.same_but(mut cx: Cx, x: Ir, fp: u64, key: u64) -> bool fails { Stop } {
+    let s = cx.evals(cx.xs[x.a.to_u64()], fp)?
+    let a = cx.alts()
+    for j in 0..cx.v.card(s)? {
+        let e = cx.v.nth(s, j)?
+        if e == key { continue }
+        cx.bind(x.a.to_u64(), e, fp)?
+        if !cx.unchanged(x.c, fp)? {
+            cx.decided(a)
+            return false
+        }
+        cx.next_alt(mut a)
+    }
+    cx.undecided(a)
+    true
+}
+
+/// Whether the step leaves alone whatever `n` could look at. False when that takes more than a glance.
+priv fn Cx.untouched(mut cx: Cx, n: u32, fp: u64) -> bool {
+    let sp = cx.sp
+    let a = cx.alts()
+    let r = cx.at_rest(n, fp)
+    cx.sp = sp
+    if r {
+        cx.undecided(a)
+        return true
+    }
+    cx.next_alt(mut a)
+    cx.log.truncate(a.start)
+    cx.undecided(a)
+    false
+}
+
+priv fn Cx.all_rest(mut cx: Cx, from: u32, n: u32, fp: u64) -> bool {
+    for i in from..from + n { if !cx.at_rest(cx.xs[i.to_u64()], fp) { return false } }
+    true
+}
+
+priv fn Cx.loosen(mut cx: Cx, t: u64, fp: u64) {
+    let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
+    for j in 0..width { cx.st[fp + cx.xs[t + 1].to_u64() + j] = UNDEF }
+}
+
+priv fn Cx.at_rest(mut cx: Cx, n: u32, fp: u64) -> bool {
+    if n == NONE { return true }
+    let x = cx.ir[n.to_u64()]
+    if x.lvl == 0 { return true }
+    if x.lvl > 1 || x.fl & (FL_IMPURE | FL_RAND | FL_PRIME) != 0 { return false }
+    match x.op {
+        .Var | .App | .Field => {
+            let s = cx.shape_named(n, fp)
+            if s != NONE { return cx.same_shape(s) }
+            if x.op == .Var { return false }
+            cx.at_rest(x.a, fp) && (x.op == .Field || cx.at_rest(x.b, fp))
+        }
+        .Loc => {
+            let v = cx.st[fp + x.a.to_u64()]
+            if v == UNDEF { return true }
+            if v & 7 == T_NONE { return cx.at_rest((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff) }
+            v & 7 != T_LAZY && v & 7 != T_OP
+        }
+        .And | .Or | .Tuple | .SetOf | .Prod => cx.all_rest(x.a, x.b, fp)
+        .Not | .Neg | .Subset | .Union | .Domain => cx.at_rest(x.a, fp)
+        .Imp | .Iff | .Eq | .Ne | .In | .NotIn | .SubEq | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Range | .Cup | .Cap | .Diff | .FcnSet => {
+            cx.at_rest(x.a, fp) && cx.at_rest(x.b, fp)
+        }
+        .If => cx.at_rest(x.a, fp) && cx.at_rest(x.b, fp) && cx.at_rest(x.c, fp)
+        .Case => cx.all_rest(x.a, 2 * x.b, fp) && cx.at_rest(x.c, fp)
+        .All | .Any | .Choose | .Filter | .MapSet | .Fcn => {
+            for i in 0..x.b.to_u64() {
+                if !cx.at_rest(cx.xs[x.a.to_u64() + 3 * i], fp) { return false }
+                cx.loosen(x.a.to_u64() + 3 * i, fp)
+            }
+            cx.at_rest(x.c, fp)
+        }
+        .Except => {
+            if !cx.at_rest(x.a, fp) { return false }
+            let at = x.b.to_u64()
+            for _ in 0..x.c {
+                let len = cx.xs[at].to_u64()
+                if cx.xs[at + 1] != NONE { cx.st[fp + cx.xs[at + 1].to_u64()] = UNDEF }
+                for i in 0..len + 1 { if !cx.at_rest(cx.xs[at + 2 + i], fp) { return false } }
+                at += 3 + len
+            }
+            true
+        }
+        .Rec | .RecSet => {
+            for i in 0..x.b.to_u64() { if !cx.at_rest(cx.xs[x.a.to_u64() + 2 * i + 1], fp) { return false } }
+            true
+        }
+        .B => cx.all_rest(x.b, x.c, fp)
+        .Let => {
+            cx.bind_lets(x, fp)
+            cx.at_rest(x.c, fp)
+        }
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            if op.memo { return cx.all_rest(x.b + 1, x.c, fp) }
+            if op.fl & FL_REC != 0 { return false }
+            let old = cx.sp
+            let r = try cx.enter(x, op, fp)
+            let ok = match move r {
+                .Ok(f) => cx.at_rest(op.body, f)
+                .Err(_) => false
+            }
+            cx.sp = old
+            ok
+        }
+        _ => false
+    }
+}
+
+/// The shape of the current state that `n` names whatever the state is, or NONE.
+priv fn Cx.shape_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .Var { return cx.var_shape[x.a.to_u64()] }
+    if x.op == .Loc {
+        let v = cx.st[fp + x.a.to_u64()]
+        if v == UNDEF || v & 7 != T_NONE { return NONE }
+        return cx.shape_named((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff)
+    }
+    if x.op != .App && x.op != .Field { return NONE }
+    let s = cx.shape_named(x.a, fp)
+    if s == NONE || cx.shapes[s.to_u64()].leaf { return NONE }
+    let key = vstr(x.b)
+    if x.op == .App {
+        let old = cx.blind
+        let sp = cx.sp
+        let tmp = cx.v.tmp.len()
+        let was = cx.peeked
+        cx.blind = true
+        cx.peeked = false
+        let r = try cx.evalc(x.b, fp)
+        let bad = cx.peeked
+        cx.blind = old
+        cx.peeked = was
+        cx.sp = sp
+        key = match move r {
+            .Ok(k) => if bad { UNDEF } else { k }
+            .Err(_) => {
+                cx.v.tmp.truncate(tmp)
+                UNDEF
+            }
+        }
+        if key == UNDEF { return NONE }
+    }
+    let at = try cx.v.find_key(cx.v.obj(cx.shapes[s.to_u64()].proto), key)
+    match move at {
+        .Ok(i) => if i == INFINITE { NONE } else { cx.shapes[s.to_u64()].first + i.to_u32() }
+        .Err(_) => NONE
+    }
+}
+
+/// The variable of an instantiated module that `n` was written for, or NONE.
+priv fn Cx.stands_for(cx: Cx, n: u32) -> u32 { cx.vvar_of.get_cloned(n) ?? NONE }
+
+/// `a` = `b` for a step, where one side is the next value of a function that is defined from the state
+/// and the other its old value, possibly with one entry replaced: compared entry by entry. 0 no, 1 yes,
+/// 2 not of that form.
+pub fn Cx.step_equal(mut cx: Cx, a: u32, b: u32, fp: u64) -> u8 fails { Stop } {
+    let x = cx.ir[a.to_u64()]
+    let y = cx.ir[b.to_u64()]
+    if x.op != .Prime { return if y.op == .Prime { cx.step_equal(b, a, fp)? } else { 2 } }
+    let var = cx.stands_for(x.a)
+    if var == NONE { return 2 }
+    if cx.stands_for(b) == var { return if cx.unchanged(x.a, fp)? { 1 } else { 0 } }
+    if y.op != .Except || y.c != 1 || cx.xs[y.b.to_u64()] != 1 || cx.stands_for(y.a) != var { return 2 }
+    let f = cx.ir[x.a.to_u64()]
+    let g = cx.ir[y.a.to_u64()]
+    if f.op != .Fcn || f.b != 1 || g.op != .Fcn || !cx.steady_set(cx.xs[f.a.to_u64()]) { return 2 }
+    let at = y.b.to_u64()
+    let k = cx.evalc(cx.xs[at + 3], fp)?
+    let s = cx.evals(cx.xs[f.a.to_u64()], fp)?
+    let all = cx.alts()
+    if cx.v.member(k, s)? {
+        if cx.xs[at + 1] != NONE {
+            cx.bind(g.a.to_u64(), k, fp)?
+            let old = cx.eval(g.c, fp)?
+            cx.st[fp + cx.xs[at + 1].to_u64()] = old
+        }
+        let want = cx.eval(cx.xs[at + 2], fp)?
+        cx.bind(f.a.to_u64(), k, fp)?
+        let was = cx.primed
+        cx.primed = true
+        let new = cx.evalf(f.c, fp)?
+        cx.primed = was
+        if !cx.same(new, want)? {
+            cx.decided(all)
+            return 0
+        }
+        cx.next_alt(mut all)
+    }
+    if !cx.same_but(f, fp, k)? {
+        cx.decided(all)
+        return 0
+    }
+    cx.next_alt(mut all)
+    cx.undecided(all)
+    1
+}
+
+/// `x` = `y` where `x` is a function in the next state and `y` the same one in the current state with
+/// some entries replaced. 2 when they are something else.
+pub fn Cx.same_step(mut cx: Cx, x: u64, y: u64) -> u8 fails { Stop } {
+    let s = lazy_id(x)
+    let b = y
+    let done: Vec<(u64, u64)> = []
+    while b & 7 == T_LAZY && lazy_kind(b) == 2 {
+        let p = cx.patches[lazy_id(b)]
+        let seen = false
+        for d in done { if d.0 == p.key { seen = true } }
+        if !seen { done.push((p.key, p.val)) }
+        b = p.base
+    }
+    if b != lazy(0, s.to_u32()) { return 2 }
+    let sh = cx.shapes[s]
+    if sh.leaf { return if done.len() > 0 { 2 } else if cx.same_shape(s.to_u32()) { 1 } else { 0 } }
+    let all = cx.alts()
+    let o = cx.v.obj(sh.proto)
+    for i in 0..sh.n {
+        let k = cx.v.key_at(o, i.to_u64())
+        let val = UNDEF
+        for d in done { if d.0 == k { val = d.1 } }
+        let ok = if val == UNDEF { cx.same_shape(sh.first + i) } else {
+            let new = cx.shape_value(sh.first + i, true)?
+            cx.same(new, val)?
+        }
+        if !ok {
+            cx.decided(all)
+            return 0
+        }
+        cx.next_alt(mut all)
+    }
+    cx.undecided(all)
+    1
+}
+
+// ---------------------------------------------------------------- one entry of a function
+
+/// Whether definition `n` is a tuple or record written out, whose parts are cheap to look up again.
+pub fn Cx.leads(cx: Cx, n: u32, fp: u64) -> bool {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Tuple => {
+            for i in 0..x.b.to_u64() { if !cx.plain(cx.xs[x.a.to_u64() + i]) { return false } }
+            x.lvl > 0
+        }
+        .Rec => {
+            for i in 0..x.b.to_u64() { if !cx.plain(cx.xs[x.a.to_u64() + 2 * i + 1]) { return false } }
+            x.lvl > 0
+        }
+        .Call => x.c == 0 && !cx.ops[x.a.to_u64()].memo && cx.ops[x.a.to_u64()].fl & FL_REC == 0 && cx.leads(cx.ops[x.a.to_u64()].body, 0)
+        .Loc => {
+            if fp == 0 { return false }
+            let v = cx.st[fp + x.a.to_u64()]
+            v & 7 == T_NONE && v != UNDEF && cx.leads((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff)
+        }
+        _ => false
+    }
+}
+
+priv fn Cx.plain(cx: Cx, n: u32) -> bool {
+    let op = cx.ir[n.to_u64()].op
+    op == .Var || op == .VarP || op == .Const || op == .Loc
+}
+
+/// `n`[`key`], without building the rest of `n` where its definition allows.
+pub fn Cx.part(mut cx: Cx, n: u32, fp: u64, key: u64) -> u64 fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    if x.lvl > 0 {
+        match x.op {
+            .Call => {
+                let op = cx.ops[x.a.to_u64()]
+                if !op.memo && op.fl & FL_REC == 0 {
+                    let old = cx.sp
+                    let f = cx.enter(x, op, fp)?
+                    let r = cx.part(op.body, f, key)?
+                    cx.sp = old
+                    return r
+                }
+            }
+            .Let => {
+                cx.bind_lets(x, fp)
+                return cx.part(x.c, fp, key)?
+            }
+            .If => { return if cx.evalb(x.a, fp)? { cx.part(x.b, fp, key)? } else { cx.part(x.c, fp, key)? } }
+            .Loc => {
+                let v = cx.st[fp + x.a.to_u64()]
+                if v & 7 == T_NONE && v != UNDEF && cx.leads((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff) {
+                    return cx.part((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff, key)?
+                }
+            }
+            .Tuple => {
+                if key & 7 == T_INT {
+                    let i = int_of(key)
+                    if i >= 1 && i <= x.b.to_i64() { return cx.eval(cx.xs[x.a.to_u64() + (i - 1).to_u64()], fp)? }
+                }
+            }
+            .Rec => { for i in 0..x.b.to_u64() { if vstr(cx.xs[x.a.to_u64() + 2 * i]) == key { return cx.eval(cx.xs[x.a.to_u64() + 2 * i + 1], fp)? } } }
+            .Fcn => {
+                let k = cx.canon(key)?
+                if x.b == 1 {
+                    let s = cx.evals(cx.xs[x.a.to_u64()], fp)?
+                    if cx.v.member(k, s)? {
+                        cx.bind(x.a.to_u64(), k, fp)?
+                        return cx.eval(x.c, fp)?
+                    }
+                } else if cx.v.kind(k) == O_SEQ && cx.v.obj(k).n == x.b {
+                    let inside = true
+                    let at = cx.v.obj(k).at
+                    for i in 0..x.b.to_u64() {
+                        let s = cx.evals(cx.xs[x.a.to_u64() + 3 * i], fp)?
+                        if !cx.v.member(cx.v.data[at + i], s)? { inside = false }
+                    }
+                    if inside {
+                        for i in 0..x.b.to_u64() { cx.bind(x.a.to_u64() + 3 * i, cx.v.data[at + i], fp)? }
+                        return cx.eval(x.c, fp)?
+                    }
+                }
+                return err("Attempted to apply a function to argument ${cx.show(key)}, which is not in its domain")?
+            }
+            _ => {}
+        }
+    }
+    let f = cx.eval(n, fp)?
+    cx.index(f, key)?
+}

@@ -131,6 +131,12 @@ pub struct Cx {
     /// Frames of the evaluator; the word before a frame links to the enclosing one.
     pub st: Vec<u64>
     pub sp: u64
+    /// When each slot got its definition, counted in scopes of alternatives; how many of those are open;
+    /// and (reads from, to, `born`) of definitions evaluated meanwhile.
+    pub born: Vec<u64>
+    pub tick: u64
+    pub nested: u64
+    pub pins: Vec<(u32, u32, u64)>
     pub primed: bool
     /// Next values come from the second part of `cs` instead of `nxt`.
     pub given: bool
@@ -219,7 +225,7 @@ pub fn Cx.new() -> Cx {
         ir: [Ir { op: .Nop, lvl: 0, fl: 0, a: 0, b: 0, c: 0 }], low: [NONE], xs: [], consts: [], fns: [], natives: [], scopes: [], ctxs: [],
         insts: [], minsts: [], ops: [], vars: [], vvar_of: Map.new(), vvar_ids: Map.new(), vvars_n: 0, assumes: [], root_ctx: 0,
         kids: [], low0: NONE, cur: 0, depth: 0, flevel: 1, nslots: 0, in_prime: false, at_used: false, expanding: 0, ready_stack: [], ready_back: NONE,
-        st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], patches: [], grows: [],
+        st: Vec.filled(4096, 0), sp: 1, born: Vec.filled(4096, 0), tick: 0, nested: 0, pins: [], primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], patches: [], grows: [],
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
