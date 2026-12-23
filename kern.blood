@@ -1011,102 +1011,184 @@ pub fn least(h: [u64], g: u64) -> (u64, u64) {
 /// Like `gen_n`, with states compared by the smallest hash among their permuted forms. A compiled
 /// successor also has: slots whose old part has to be taken out, then what to add to every hash.
 @inline(never)
-@overflow(wrap)
 pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h: [u64]) -> u32 {
-    let nap = k.nap
+    if k.nap { gen_sym_as(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.lo, mut b.hi, mut b.rest, mut h, true) } else { gen_sym_as(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.lo, mut b.hi, mut b.rest, mut h, false) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gen_sym_as(
+    k: Kern, data: [u64], dead: bool, mut p: Pos,
+    mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64],
+    mut h: [u64], nap: bool,
+) -> u32 {
     let w = k.w
+    let bit = k.bit.view_of()
+    let mask = k.mask.view_of()
     let gw = k.gword.view_of()
     let gs = k.gshift.view_of()
     let gm = k.gmask.view_of()
     let gb = k.gbase.view_of()
     let disp = k.disp.view_of()
     let lists = k.lists.view_of()
+    let hot = k.go.hot.view_of()
+    let pw = k.go.pw.view_of()
+    let pm = k.go.pm.view_of()
+    let cells = k.go.cells.view_of()
     let rec = k.rec.view_of()
     let ng = gs.len()
-    let cap = b.need.len()
+    let nv = k.nv
+    let cap = bn.len() - p.o
+    let n = p.n
+    let gen = p.gen
+    let any = p.any
+    let g = p.g
+    let j = p.j
+    let x = p.x
+    let id = p.id
+    let end = p.end
+    let done = p.done
+    let none = p.none
+    let summed = p.summed
     let g2 = 2 * k.g
-    while p.id < p.end {
-        let base = p.id * w
+    let code = GO_DONE
+    while id < end {
+        let base = id * w
         let s = data[base..base + w]
-        if nap { wake(k, mut p) }
-        while p.g < ng {
-            let g = p.g
-            if p.x == 0 { p.x = if g < k.nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
-            if p.x == 0 {
-                p.g += 1
-                continue
-            }
-            let l = disp[gb[g] + if g < k.nv { (s[gw[g]] >> gs[g]) & gm[g] } else { p.x.trailing_zeros() }].to_u64()
-            if l == 0 { return GO_GROUP }
-            let ln = lists[l].to_u64()
-            while p.j < ln {
-                let sp = lists[l + 1 + p.j].to_u64()
-                if nap && (p.done | p.none) & k.bit[sp] != 0 {
-                    p.j += 1
-                    continue
-                }
-                let r = k.go.find(sp, s)
-                if r == 0 { return GO_SPOT }
-                let m = rec[r + 1]
-                let o = rec[r + 2]
-                if p.n + p.o + m + o > cap { return GO_FULL }
-                p.gen += rec[r]
-                p.any = p.any | rec[r]
-                if m > 0 && p.summed != p.id + 1 { sum_up(k, s, mut p, mut h) }
-                let q = r + FRONT
-                for i in 0..m + o {
-                    let n = if i < m { p.n } else { cap - 1 - p.o }
-                    b.need[n] = rec[q]
-                    b.par[n] = p.id.to_u32()
-                    let nw = rec[q + 2]
-                    if nap {
-                        b.rest[2 * n] = p.done & rec[q + 3]
-                        b.rest[2 * n + 1] = p.none & rec[q + 3]
-                    }
-                    q += 4
-                    for x in 0..w { b.v[n * w + x] = s[x] }
-                    for _ in 0..nw {
-                        let x = rec[q]
-                        b.v[n * w + x] = (s[x] & rec[q + 1]) | rec[q + 2]
-                        q += 3
-                    }
-                    if i < m {
-                        let (lo, hi) = turned(k, s, q, mut h)
-                        b.lo[n] = lo
-                        b.hi[n] = hi
-                    }
-                    q += 1 + rec[q] + g2
-                    if i < m { p.n += 1 } else { p.o += 1 }
-                }
-                if nap {
-                    p.done = p.done | rec[r + 3]
-                    p.none = p.none | rec[r + 4]
-                }
-                p.j += 1
-            }
-            p.j = 0
-            p.x = p.x & (p.x - 1)
-            if p.x == 0 { p.g += 1 }
+        if nap && g == 0 && x == 0 && j == 0 {
+            done = mask[2 * (id - k.from)]
+            none = mask[2 * (id - k.from) + 1]
+            gen += done.popcount()
+            any = done
         }
-        if p.any == 0 && dead { return GO_DEAD }
-        p.any = 0
-        p.g = 0
-        p.id += 1
-        p.gen0 = p.gen
+        while g < ng {
+            if x == 0 { x = if g < nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
+            while x != 0 {
+                let l = disp[gb[g] + if g < nv { (s[gw[g]] >> gs[g]) & gm[g] } else { x.trailing_zeros() }].to_u64()
+                if l == 0 {
+                    code = GO_GROUP
+                    break
+                }
+                let ln = lists[l].to_u64()
+                while j < ln {
+                    let sp = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp] != 0 {
+                        j += 1
+                        continue
+                    }
+                    sp *= 4
+                    let np = hot[sp + 3]
+                    let at = hot[sp]
+                    let hv = TOP
+                    for i in 0..np { hv = stir(hv, s[pw[at + i].to_u64()] & pm[at + i]) }
+                    let c = hot[sp + 1] + (np + 1) * (spread(hv) >> hot[sp + 2])
+                    let same = cells[c] == (s[pw[at].to_u64()] & pm[at] | TOP)
+                    for i in 1..np { if cells[c + i] != (s[pw[at + i].to_u64()] & pm[at + i]) { same = false } }
+                    if !same {
+                        code = GO_SPOT
+                        break
+                    }
+                    let r = cells[c + np]
+                    let m = rec[r + 1]
+                    let o = rec[r + 2]
+                    if n + m + o > cap {
+                        code = GO_FULL
+                        break
+                    }
+                    gen += rec[r]
+                    any = any | rec[r]
+                    if m > 0 && summed != id + 1 {
+                        summed = id + 1
+                        sum_up_raw(k, s, mut h)
+                    }
+                    let q = r + FRONT
+                    for _ in 0..m {
+                        bn[n] = rec[q]
+                        bp[n] = id.to_u32()
+                        let nw = rec[q + 2]
+                        if nap {
+                            bs[2 * n] = done & rec[q + 3]
+                            bs[2 * n + 1] = none & rec[q + 3]
+                        }
+                        q += 4
+                        for wx in 0..w { bv[n * w + wx] = s[wx] }
+                        for _ in 0..nw {
+                            let wx = rec[q]
+                            bv[n * w + wx] = (s[wx] & rec[q + 1]) | rec[q + 2]
+                            q += 3
+                        }
+                        let (lo, hi) = turned(k, s, q, mut h)
+                        blo[n] = lo
+                        bhi[n] = hi
+                        q += 1 + rec[q] + g2
+                        n += 1
+                    }
+                    for _ in 0..o {
+                        cap -= 1
+                        bn[cap] = rec[q]
+                        let nw = rec[q + 2]
+                        q += 4
+                        for wx in 0..w { bv[cap * w + wx] = s[wx] }
+                        for _ in 0..nw {
+                            let wx = rec[q]
+                            bv[cap * w + wx] = (s[wx] & rec[q + 1]) | rec[q + 2]
+                            q += 3
+                        }
+                        q += 1 + rec[q] + g2
+                    }
+                    if nap {
+                        done = done | rec[r + 3]
+                        none = none | rec[r + 4]
+                    }
+                    j += 1
+                }
+                if code != GO_DONE { break }
+                j = 0
+                x = x & (x - 1)
+            }
+            if code != GO_DONE { break }
+            g += 1
+        }
+        if code != GO_DONE { break }
+        if any == 0 && dead {
+            code = GO_DEAD
+            break
+        }
+        any = 0
+        g = 0
+        id += 1
+        p.gen0 = gen
     }
-    GO_DONE
+    p.n = n
+    p.o = bn.len() - cap
+    p.gen = gen
+    p.any = any
+    p.g = g
+    p.x = x
+    p.j = j
+    p.id = id
+    p.done = done
+    p.none = none
+    p.summed = summed
+    code
 }
 
 /// Adds up in `h` what the slots of state `s` give the hash of each permuted form.
 @inline(always)
 @overflow(wrap)
 pub fn sum_up(k: Kern, s: [u64], mut p: Pos, mut h: [u64]) {
+    p.summed = p.id + 1
+    sum_up_raw(k, s, mut h)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_up_raw(k: Kern, s: [u64], mut h: [u64]) {
     let terms = k.terms.view_of()
     let tbase = k.tbase.view_of()
     let sslot = k.sslot.view_of()
     let bitted = k.bitted.view_of()
     let g2 = 2 * k.g
-    p.summed = p.id + 1
     for i in 0..g2 { h[i] = 0 }
     for x in 0..sslot.len() {
         let y = sslot[x]
@@ -1136,12 +1218,14 @@ pub fn turned(k: Kern, s: [u64], q: u64, mut h: [u64]) -> (u64, u64) {
     if un == 0 { return least_sum(h, rec[from..from + g2], k.g) }
     let terms = k.terms.view_of()
     let tbase = k.tbase.view_of()
+    let sslot = k.sslot.view_of()
+    let bitted = k.bitted.view_of()
     for x in 0..g2 { h[g2 + x] = rec[from + x] }
     for u in 0..un {
         let slot = rec[q + 1 + u] & 0xffff_ffff
-        let z = k.sslot[slot]
+        let z = sslot[slot]
         let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
-        if !k.bitted[slot] {
+        if !bitted[slot] {
             let t = terms[tbase[slot] + g2 * c..tbase[slot] + g2 * c + g2]
             for x in 0..g2 { h[g2 + x] -= t[x] }
             continue
