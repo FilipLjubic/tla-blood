@@ -1839,19 +1839,6 @@ fn Cx.live_orbit_key(mut cx: Cx, sym: Sym, terms: [u64], tbase: [u64], tcap: [u3
     least(h, g)
 }
 
-@overflow(wrap)
-fn live_lookup_sym(r: Run, lo: u64, hi: u64) -> u32 {
-    let mask = r.s.table.len() / 2 - 1
-    let hi_m = hi & 0xffff_ffff_0000_0000
-    let h = ((lo ^ (hi >> 32)) * 0x9E37_79B9_7F4A_7C15) >> r.s.shift
-    loop {
-        let e = r.s.table[2 * h + 1]
-        if e == 0 { return L_NONE }
-        if r.s.table[2 * h] == lo && (e ^ hi_m) >> 32 == 0 { return (e & 0xffff_ffff).to_u32() - 1 }
-        h = (h + 1) & mask
-    }
-}
-
 /// Evaluates whether the raw successor in `cx.nxt` passes constraints and action constraints.
 fn Cx.live_raw_allowed(mut cx: Cx, mut rt: LiveRt) -> bool fails { Stop } {
     for c in rt.constraints {
@@ -1961,7 +1948,7 @@ fn Cx.live_expand_alt(mut cx: Cx, r: Run, mut rt: LiveRt, src: u64) fails { Stop
             cx.inits = move saved_inits2
             if er is .Ok(_) {
                 let (lo, hi) = cx.live_orbit_key(rt.alt.sym, [], [], [], mut h_buf)?
-                let d = live_lookup_sym(r, lo, hi)
+                let d = r.s.number(lo, hi)
                 if d != L_NONE {
                     dst_hit = d
                     matched = true

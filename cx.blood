@@ -1,6 +1,10 @@
 /// Everything one run of the checker holds.
 namespace ttlab
 
+/// Words of address space, 1 GB, that each list which can get large takes at once. It costs nothing until it is
+/// used, while a list that moves leaves its old memory behind for a while (not one beyond this size).
+pub const VAST: u64 = 1 << 27
+
 /// A value of a state variable: one slot, or a function whose entries are stored separately.
 @derive(Copy)
 pub struct Shape {

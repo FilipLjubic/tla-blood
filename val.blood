@@ -49,11 +49,11 @@ pub const INFINITE: u64 = 0xffff_ffff_ffff_ffff
 @derive(Copy)
 pub struct Obj {
     pub kind: u8
+    /// Whether this is an explicit set of pairs of integers.
+    pub pairs: bool
     /// Elements for Seq, Rec, Fcn and Set; otherwise the number of data words.
     pub n: u32
     pub words: u32
-    /// Whether this is an explicit set of pairs of integers.
-    pub pairs: bool
     /// The explicit set a described set stands for, once known.
     pub mat: u32
     pub at: u64
@@ -140,7 +140,7 @@ pub fn name_of(x: u64) -> u32 { (x >> 3).to_u32() }
 
 pub fn Vals.new() -> Vals {
     let v = Vals {
-        objs: Vec.with_capacity(1024), data: Vec.with_capacity(4096), table: Vec.filled(4096, 0), mask: 4095,
+        objs: Vec.with_capacity(VAST / 4), data: Vec.with_capacity(VAST), table: Vec.filled(4096, 0), mask: 4095,
         names: Names.new(), tmp: Vec.with_capacity(1024), aux: [], empty_set: 0, empty_seq: 0, booleans: 0,
         err_rc: 0, err_msg: "",
         nm_meta: [], nm_from: [], nm_len: [], nm_free: [], nm_cache: [],

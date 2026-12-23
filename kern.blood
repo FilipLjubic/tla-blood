@@ -52,11 +52,44 @@ pub struct Spots {
     pub set_only: bool
     /// Entries that a cache does not grow beyond.
     most: u64
+    /// Cells that caches have left: how many, and from where on.
+    free: Vec<(u64, u64)>
 }
 
-pub fn Spots.new(one: bool, two: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, two, set_only: false, most: 1 << 16 } }
+/// `n` empty cells in a row.
+priv fn Spots.take(mut s: Spots, n: u64) -> u64 {
+    for i in 0..s.free.len() {
+        let (have, at) = s.free[i]
+        if have < n { continue }
+        if have == n {
+            let last = s.free.len() - 1
+            s.free[i] = s.free[last]
+            s.free.truncate(last)
+        } else { s.free[i] = (have - n, at + n) }
+        for j in at..at + n { s.cells[j] = 0 }
+        return at
+    }
+    let at = s.cells.len()
+    for _ in 0..n { s.cells.push(0) }
+    at
+}
 
-pub fn Spots.new_set(one: bool, two: bool, most: u64) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, two, set_only: true, most } }
+pub fn Spots.new(one: bool, two: bool) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, two, set_only: false, most: 1 << 16, free: [] } }
+
+/// Empties it, for states of other words.
+pub fn Spots.renew(mut s: Spots, one: bool, two: bool) {
+    s.hot.clear()
+    s.of.clear()
+    s.lost.clear()
+    s.pw.clear()
+    s.pm.clear()
+    s.cells.clear()
+    s.free.clear()
+    s.one = one
+    s.two = two
+}
+
+pub fn Spots.new_set(one: bool, two: bool, most: u64) -> Spots { Spots { hot: [], of: [], lost: [], pw: [], pm: [], cells: [], one, two, set_only: true, most, free: [] } }
 
 /// Words of an entry of cache `i`.
 @inline(always)
@@ -70,10 +103,11 @@ pub fn Spots.add(mut s: Spots, of: u32) -> u32 {
         s.pw.push(0)
         s.pm.push(0)
     }
-    s.hot.push(s.cells.len())
+    s.hot.push(0)
     s.hot.push(61)
     s.hot.push(if s.two { 0 } else { 1 })
-    for _ in 0..8 * s.stride(s.of.len() - 1) { s.cells.push(0) }
+    let i = s.of.len() - 1
+    s.hot[4 * i + 1] = s.take(8 * s.stride(i))
     s.of.len().to_u32() - 1
 }
 
@@ -162,10 +196,10 @@ pub fn Spots.put(mut s: Spots, i: u64, x: [u64], rm: [u64], val: u64) {
                     s.pm.push(rm[w])
                 }
             }
+            s.free.push(((np + vw) << (64 - s.hot[4 * i + 2]), s.hot[4 * i + 1]))
             s.hot[4 * i] = to
-            s.hot[4 * i + 1] = s.cells.len()
+            s.hot[4 * i + 1] = s.take((np + more + vw) << (64 - s.hot[4 * i + 2]))
             s.hot[4 * i + 3] = np + more
-            for _ in 0..(np + more + vw) << (64 - s.hot[4 * i + 2]) { s.cells.push(0) }
             s.lost[i] = 0
         } else if grown { s.wipe(i) }
     }
@@ -198,11 +232,10 @@ priv fn Spots.enlarge(mut s: Spots, i: u64) {
     let np = s.hot[4 * i + 3]
     let stride = s.stride(i)
     let old = 1u64 << (64 - s.hot[4 * i + 2])
-    let to = s.cells.len()
+    let to = s.take(stride * old * 4)
     s.hot[4 * i + 1] = to
     s.hot[4 * i + 2] -= 2
     s.lost[i] = 0
-    for _ in 0..stride * old * 4 { s.cells.push(0) }
     for e in 0..old {
         let c = from + stride * e
         if s.cells[c] == 0 { continue }
@@ -214,6 +247,7 @@ priv fn Spots.enlarge(mut s: Spots, i: u64) {
         let d = to + stride * (h >> s.hot[4 * i + 2])
         for j in 0..stride { s.cells[d + j] = s.cells[c + j] }
     }
+    s.free.push((stride * old, from))
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -242,6 +276,9 @@ pub struct Kern {
     /// step) with one-word states, (checks, leaf place, the same, keep, set, keep, set) with two words that
     /// are not turned, otherwise (checks, leaf place, words, the same, (word, keep, set)..).
     pub rec: Vec<u64>
+    /// The different rows of sums that `turned` adds, two per permutation, and where each is, plus one, by hash.
+    pub sums: Vec<u64>
+    pub sum_at: Vec<u32>
     /// Whether steps that are sure to lead to known states are left out: when instance j was taken before i
     /// and neither looks at or changes what the other does, j after i leads to where i after j does. Bit of
     /// the instance behind each cache; for the states of the current level from number `from` on, the
@@ -1282,7 +1319,7 @@ priv fn gen_sym_as(
                         let (lo, hi) = turned(k, s, q, mut h)
                         blo[n] = lo
                         bhi[n] = hi
-                        q += 1 + rec[q] + g2
+                        q += 2 + rec[q]
                         n += 1
                     }
                     for _ in 0..o {
@@ -1306,7 +1343,7 @@ priv fn gen_sym_as(
                                 q += 3
                             }
                         }
-                        q += 1 + rec[q] + g2
+                        q += 2 + rec[q]
                     }
                     if nap {
                         done = done | rec[r + 3]
@@ -1379,22 +1416,74 @@ priv fn sum_up_raw(k: Kern, s: [u64], mut h: [u64]) {
     }
 }
 
-/// Key of the successor of `s` whose slots to take out and sums to add are at `rec[q]`, given `sum_up`.
+/// The number of the row `sum`, added when new.
+@overflow(wrap)
+pub fn Kern.sum_row(mut k: Kern, sum: [u64]) -> u64 {
+    let g2 = sum.len()
+    if k.sum_at.len() == 0 { k.sum_at = Vec.filled(1024, 0) }
+    let n = k.sums.len() / g2
+    if 2 * n + 2 > k.sum_at.len() {
+        k.sum_at = Vec.filled(2 * k.sum_at.len(), 0)
+        for i in 0..n {
+            let at = spread(k.sums[i * g2]) & (k.sum_at.len() - 1)
+            while k.sum_at[at] != 0 { at = (at + 1) & (k.sum_at.len() - 1) }
+            k.sum_at[at] = i.to_u32() + 1
+        }
+    }
+    let at = spread(sum[0]) & (k.sum_at.len() - 1)
+    while k.sum_at[at] != 0 {
+        let i = k.sum_at[at].to_u64() - 1
+        let same = true
+        for x in 0..g2 {
+            if k.sums[i * g2 + x] != sum[x] {
+                same = false
+                break
+            }
+        }
+        if same { return i }
+        at = (at + 1) & (k.sum_at.len() - 1)
+    }
+    k.sum_at[at] = n.to_u32() + 1
+    for x in sum { k.sums.push(x) }
+    n
+}
+
+/// Forgets the rows after the first `keep` words of them.
+@overflow(wrap)
+pub fn Kern.drop_sums(mut k: Kern, keep: u64) {
+    if keep == 0 {
+        k.sums.clear()
+        for i in 0..k.sum_at.len() { k.sum_at[i] = 0 }
+        return
+    }
+    let g2 = 2 * k.g
+    while k.sums.len() > keep {
+        let i = k.sums.len() / g2 - 1
+        let at = spread(k.sums[i * g2]) & (k.sum_at.len() - 1)
+        while k.sum_at[at] != i.to_u32() + 1 { at = (at + 1) & (k.sum_at.len() - 1) }
+        k.sum_at[at] = 0
+        k.sums.truncate(i * g2)
+    }
+}
+
+/// Key of the successor of `s` given `sum_up`: `rec[q]` tells how many slots to take out, then come the row
+/// of sums to add and those slots.
 @inline(always)
 @overflow(wrap)
 pub fn turned(k: Kern, s: [u64], q: u64, mut h: [u64]) -> (u64, u64) {
     let rec = k.rec.view_of()
     let g2 = 2 * k.g
     let un = rec[q]
-    let from = q + 1 + un
-    if un == 0 { return least_sum(h, rec[from..from + g2], k.g) }
+    let sums = k.sums.view_of()
+    let from = rec[q + 1] * g2
+    if un == 0 { return least_sum(h, sums[from..from + g2], k.g) }
     let terms = k.terms.view_of()
     let tbase = k.tbase.view_of()
     let sslot = k.sslot.view_of()
     let bitted = k.bitted.view_of()
-    for x in 0..g2 { h[g2 + x] = rec[from + x] }
+    for x in 0..g2 { h[g2 + x] = sums[from + x] }
     for u in 0..un {
-        let slot = rec[q + 1 + u] & 0xffff_ffff
+        let slot = rec[q + 2 + u] & 0xffff_ffff
         let z = sslot[slot]
         let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
         if !bitted[slot] {
@@ -1402,7 +1491,7 @@ pub fn turned(k: Kern, s: [u64], q: u64, mut h: [u64]) -> (u64, u64) {
             for x in 0..g2 { h[g2 + x] -= t[x] }
             continue
         }
-        c = c & (rec[q + 1 + u] >> 32)
+        c = c & (rec[q + 2 + u] >> 32)
         while c != 0 {
             let t = terms[tbase[slot] + g2 * c.trailing_zeros()..tbase[slot] + g2 * c.trailing_zeros() + g2]
             for x in 0..g2 { h[g2 + x] -= t[x] }
@@ -1440,9 +1529,9 @@ pub struct Space {
     pub rest: Vec<u64>
     /// States are their own keys: one word each, compared as they are.
     pub exact: bool
-    /// Exact: state | TOP. Otherwise two words: hash, more hash above the state number + 1.
+    /// Exact: lines of states | TOP. When the states are recorded two words: hash, more hash above the state number + 1.
+    /// Otherwise lines, see `LINE`; the lowest bit of the second half of a hash is set there.
     pub table: Vec<u64>
-    pub shift: u64
     pub record: bool
     pub word: Vec<u32>
     pub off: Vec<u32>
@@ -1450,7 +1539,7 @@ pub struct Space {
 }
 
 pub fn Space.new() -> Space {
-    Space { w: 0, data: [], n: 0, parent: [], nap: false, rest: [], exact: false, table: [], shift: 0, record: false, word: [], off: [], width: [] }
+    Space { w: 0, data: Vec.with_capacity(VAST), n: 0, parent: Vec.with_capacity(VAST), nap: false, rest: Vec.with_capacity(VAST), exact: false, table: Vec.with_capacity(VAST), record: false, word: [], off: [], width: [] }
 }
 
 @inline(always)
@@ -1461,42 +1550,51 @@ priv fn place(lo: u64, hi: u64) -> u64 { (lo ^ (hi >> 32)) * K1 }
 @inline(never)
 @overflow(wrap)
 priv fn add1(
-    mut table: [u64], mask: u64, shift: u64,
+    mut table: [u64],
     bv: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64],
     n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool,
-) -> u64 requires table.len > 0 && mask < table.len && n <= bv.len && n <= bat.len && n <= bneed.len && n <= bpar.len {
+) -> u64 requires table.len >= 8 && n <= bv.len && n <= bat.len && n <= bneed.len && n <= bpar.len {
+    let lines = table.len / SPAN
     let more: u64 = 0
+    // The first loop does little for each state, so that many lines are on their way from memory at once.
     let from: u64 = 0
     while from < n {
         let to = if from + 256 < n { from + 256 } else { n }
         for i in from..to {
             let v = bv[i]
-            let h = (spread(v) >> shift) & mask
-            let e = table[h]
-            bat[i] = if e == (v | TOP) { std.u64.MAX } else { h }
+            let l = start_of(spread(v), lines)
+            bat[i] = l | (table[SPAN * l] ^ v) & TOP ^ TOP
         }
+        let left = from
         for i in from..to {
-            let h = bat[i]
-            if h == std.u64.MAX { continue }
+            let l = bat[i] & ~TOP
+            bat[left] = i
+            left += if holds_state(table[SPAN * l..SPAN * l + SPAN], bv[i] | TOP) { 0 } else { 1 }
+        }
+        for m in from..left {
+            let i = bat[m]
             let v = bv[i]
-            let key = v | TOP
+            let l = start_of(spread(v), lines)
+            let known = false
+            let have: u64 = 0
             loop {
-                let e = table[h]
-                if e == key { break }
-                if e == 0 {
-                    table[h] = key
-                    data.push(v)
-                    parent.push(bpar[i])
-                    fresh.push(bneed[i])
-                    if nap {
-                        rest.push(brest[2 * i])
-                        rest.push(brest[2 * i + 1])
-                    }
-                    more += 1
-                    break
-                }
-                h = (h + 1) & mask
+                let t = table[SPAN * l..SPAN * l + SPAN]
+                known = holds_state(t, v | TOP)
+                have = filled(t)
+                if known || have < SPAN { break }
+                l += 1
+                if l == lines { l = 0 }
             }
+            if known { continue }
+            table[SPAN * l + have] = v | TOP
+            data.push(v)
+            parent.push(bpar[i])
+            fresh.push(bneed[i])
+            if nap {
+                rest.push(brest[2 * i])
+                rest.push(brest[2 * i + 1])
+            }
+            more += 1
         }
         from = to
     }
@@ -1506,10 +1604,11 @@ priv fn add1(
 @inline(never)
 @overflow(wrap)
 priv fn add_n(
-    mut table: [u64], mask: u64, shift: u64, w: u64, record: bool,
+    mut table: [u64], w: u64, record: bool,
     bv: [u64], blo: [u64], bhi: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64], mut bids: [u32],
     n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool, old: u64,
-) -> u64 requires table.len > 1 && 2 * mask + 1 < table.len && n <= blo.len && n <= bhi.len && n <= bat.len && n <= bids.len && n <= bneed.len && n <= bpar.len {
+) -> u64 requires table.len > 1 && n <= blo.len && n <= bhi.len && n <= bat.len && n <= bids.len && n <= bneed.len && n <= bpar.len {
+    let size = table.len / 2
     let have = old
     let from: u64 = 0
     while from < n {
@@ -1518,7 +1617,7 @@ priv fn add_n(
             for i in from..to {
                 let lo = blo[i]
                 let hi_raw = bhi[i]
-                let h = (place(lo, hi_raw) >> shift) & mask
+                let h = start_of(place(lo, hi_raw), size)
                 let k = table[2 * h]
                 let e = table[2 * h + 1]
                 let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
@@ -1529,7 +1628,7 @@ priv fn add_n(
             for i in from..to {
                 let lo = blo[i]
                 let hi_raw = bhi[i]
-                let h = (place(lo, hi_raw) >> shift) & mask
+                let h = start_of(place(lo, hi_raw), size)
                 let k = table[2 * h]
                 let e = table[2 * h + 1]
                 let diff = (k ^ lo) | ((e ^ hi_raw) >> 32)
@@ -1568,7 +1667,8 @@ priv fn add_n(
                     if record { bids[i] = (e & 0xffff_ffff).to_u32() - 1 }
                     break
                 }
-                h = (h + 1) & mask
+                h += 1
+                if h == size { h = 0 }
             }
         }
         from = to
@@ -1579,78 +1679,267 @@ priv fn add_n(
 /// Moves the batch into the space; the checks its new states need are in `b.fresh`.
 pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
     b.fresh.clear()
-    let unit: u64 = if s.exact { 1 } else { 2 }
     while s.crowded(n) { s.grow() }
     let more = if s.exact {
-        let mask = s.table.len() - 1
-        add1(mut s.table, mask, s.shift, b.v, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
+        add1(mut s.table, b.v, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
+    } else if !s.record {
+        add_lines(mut s.table, s.w, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
     } else {
-        let mask = s.table.len() / 2 - 1
-        add_n(mut s.table, mask, s.shift, s.w, s.record, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, mut b.ids, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap, s.n)
+        add_n(mut s.table, s.w, s.record, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, mut b.ids, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap, s.n)
     }
     s.n += more
 }
 
 /// Words from which on a table takes less room at the price of longer searches.
-const ROOMY: u64 = 1 << 24
+const ROOMY: u64 = 1 << 17
 
-/// Whether `n` more states would fill more than half of the table, or two thirds of a big one.
+/// Where the search for a hash begins in a table of `slots`: hashes keep their order.
+@inline(always)
+priv fn start_of(h: u64, slots: u64) -> u64 { h.mul_hi(slots) }
+
+/// Words of a line of the table, for `LINE` states: their hashes, then the second halves of those in pairs, with
+/// the number of states above the last.
+const SPAN: u64 = 8
+const LINE: u64 = 5
+
+/// How many states the table has places for.
+priv fn Space.places(s: Space) -> u64 { if s.exact { s.table.len() } else if s.record { s.table.len() / 2 } else { s.table.len() / SPAN * LINE } }
+
+/// Whether `n` more states would fill more than half of the table, or most of a big one.
 priv fn Space.crowded(s: Space, n: u64) -> bool {
-    let size = if s.exact { s.table.len() } else { s.table.len() / 2 }
-    if s.table.len() < ROOMY { (s.n + n) * 2 > size } else { (s.n + n) * 3 > size * 2 }
+    let size = s.places()
+    if s.table.len() < ROOMY { (s.n + n) * 2 > size } else if s.record { (s.n + n) * 3 > size * 2 } else { (s.n + n) * 6 > size * 5 }
 }
 
-/// A table of four times the size, or twice when it is big.
-@overflow(wrap)
+/// Makes the table four times as large, or half as large again when it is big, without a second copy.
 priv fn Space.grow(mut s: Space) {
-    let old = std.mem.replace(mut s.table, [])
-    let by: u64 = if old.len() < ROOMY { 2 } else { 1 }
-    s.table = Vec.filled(old.len() << by.to_u32(), 0)
-    s.shift -= by
+    let old = s.table.len()
+    let more = if old < ROOMY { 3 * old } else { old / (2 * SPAN) * SPAN }
+    for _ in 0..more { s.table.push(0) }
+    let aside: Vec<u64> = []
     if s.exact {
-        let mask = s.table.len() - 1
-        refill1(mut s.table, mask, s.shift, old, false)
-        return
+        widen1(mut s.table, old / SPAN, mut aside)
+        refill1(mut s.table, aside)
+    } else if s.record {
+        widen_n(mut s.table, old / 2, mut aside)
+        refill_n(mut s.table, aside)
+    } else {
+        widen_lines(mut s.table, old / SPAN, mut aside)
+        for i in 0..aside.len() / 2 { enter(mut s.table, aside[2 * i], aside[2 * i + 1]) }
     }
-    let mask = s.table.len() / 2 - 1
-    refill_n(mut s.table, mask, s.shift, old)
+}
+
+/// The top bit when `x` is 0; other bits of it mean nothing.
+@inline(always)
+@overflow(wrap)
+priv fn zero(x: u64) -> u64 { (x - 1) & ~x }
+
+/// Whether the hash is in a line; without branches, which nothing could foresee.
+@inline(always)
+priv fn holds_key(t: [u64], lo: u64, hi: u64) -> bool requires t.len == 8 {
+    let a = zero((t[0] ^ lo) | (t[5] & 0xffff_ffff ^ hi)) | zero((t[1] ^ lo) | (t[5] >> 32 ^ hi))
+    let b = zero((t[2] ^ lo) | (t[6] & 0xffff_ffff ^ hi)) | zero((t[3] ^ lo) | (t[6] >> 32 ^ hi))
+    (a | b | zero((t[4] ^ lo) | (t[7] & 0xffff_ffff ^ hi))) >> 63 != 0
+}
+
+/// Whether a line of an exact table has `key`.
+@inline(always)
+priv fn holds_state(t: [u64], key: u64) -> bool requires t.len == 8 {
+    (zero(t[0] ^ key) | zero(t[1] ^ key) | zero(t[2] ^ key) | zero(t[3] ^ key) | zero(t[4] ^ key) | zero(t[5] ^ key) | zero(t[6] ^ key) | zero(t[7] ^ key)) >> 63 != 0
+}
+
+/// How many states a line of an exact table has; every one has its top bit set, and they come first.
+@inline(always)
+priv fn filled(t: [u64]) -> u64 requires t.len == 8 { (t[0] >> 63) + (t[1] >> 63) + (t[2] >> 63) + (t[3] >> 63) + (t[4] >> 63) + (t[5] >> 63) + (t[6] >> 63) + (t[7] >> 63) }
+
+/// Puts a state that is not in the table in the line for its hash, or the next one with a place.
+@inline(always)
+@overflow(wrap)
+priv fn enter(mut table: [u64], lo: u64, hi: u64) requires table.len >= 8 {
+    let lines = table.len / SPAN
+    let l = start_of(place(lo, hi), lines)
+    while table[SPAN * l + 7] >> 32 == LINE {
+        l += 1
+        if l == lines { l = 0 }
+    }
+    put_in(mut table, SPAN * l, lo, hi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_in(mut table: [u64], at: u64, lo: u64, hi: u64) {
+    let i = table[at + 7] >> 32
+    table[at + i] = lo
+    table[at + LINE + i / 2] = table[at + LINE + i / 2] | (hi >> 32) << (i % 2 * 32).to_u32()
+    table[at + 7] += 1u64 << 32
+}
+
+/// `widen1` by lines.
+@inline(never)
+@overflow(wrap)
+priv fn widen_lines(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 8 * old <= table.len {
+    let lines = table.len / SPAN
+    let l = old
+    while l > 0 {
+        l -= 1
+        let at = SPAN * l
+        let n = table[at + 7] >> 32
+        if n == 0 { continue }
+        let (k0, k1, k2, k3, k4) = (table[at], table[at + 1], table[at + 2], table[at + 3], table[at + 4])
+        let (u0, u1, u2) = (table[at + 5], table[at + 6], table[at + 7])
+        for i in 0..SPAN { table[at + i] = 0 }
+        for i in 0..n {
+            let lo = if i == 0 { k0 } else if i == 1 { k1 } else if i == 2 { k2 } else if i == 3 { k3 } else { k4 }
+            let hi = if i == 0 { u0 << 32 } else if i == 1 { u0 >> 32 << 32 } else if i == 2 { u1 << 32 } else if i == 3 { u1 >> 32 << 32 } else { u2 << 32 }
+            let to = start_of(place(lo, hi), lines)
+            if to >= l { while to < lines && table[SPAN * to + 7] >> 32 == LINE { to += 1 } }
+            if to < l || to >= lines {
+                aside.push(lo)
+                aside.push(hi)
+            } else { put_in(mut table, SPAN * to, lo, hi) }
+        }
+    }
+}
+
+/// `add_n` for a table that need not know the numbers of the states.
+@inline(never)
+@overflow(wrap)
+priv fn add_lines(
+    mut table: [u64], w: u64, bv: [u64], blo: [u64], bhi: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64],
+    n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool,
+) -> u64 requires table.len >= 8 && n <= blo.len && n <= bhi.len && n <= bat.len && n <= bneed.len && n <= bpar.len {
+    let lines = table.len / SPAN
+    let more: u64 = 0
+    // The first loop does little for each state, so that many lines are on their way from memory at once.
+    let from: u64 = 0
+    while from < n {
+        let to = if from + 256 < n { from + 256 } else { n }
+        for i in from..to {
+            let l = start_of(place(blo[i], bhi[i] | 1u64 << 32), lines)
+            bat[i] = l | table[SPAN * l + 7] & TOP
+        }
+        let left = from
+        for i in from..to {
+            let l = bat[i] & ~TOP
+            bat[left] = i
+            left += if holds_key(table[SPAN * l..SPAN * l + SPAN], blo[i], bhi[i] >> 32 | 1) { 0 } else { 1 }
+        }
+        for m in from..left {
+            let i = bat[m]
+            let lo = blo[i]
+            let hi = bhi[i] | 1u64 << 32
+            let l = start_of(place(lo, hi), lines)
+            let known = false
+            loop {
+                let t = table[SPAN * l..SPAN * l + SPAN]
+                known = holds_key(t, lo, hi >> 32)
+                if known || t[7] >> 32 < LINE { break }
+                l += 1
+                if l == lines { l = 0 }
+            }
+            if known { continue }
+            put_in(mut table, SPAN * l, lo, hi)
+            more += 1
+            if w == 2 {
+                data.push(bv[2 * i])
+                data.push(bv[2 * i + 1])
+            } else { for j in 0..w { data.push(bv[i * w + j]) } }
+            parent.push(bpar[i])
+            fresh.push(bneed[i])
+            if nap {
+                rest.push(brest[2 * i])
+                rest.push(brest[2 * i + 1])
+            }
+        }
+        from = to
+    }
+    more
+}
+
+/// Moves the entries in the first `old` lines of a table to where they belong now that it is longer. As
+/// hashes keep their order, going down from the last one each finds its place among those already moved;
+/// the few that do not are put `aside`.
+@inline(never)
+@overflow(wrap)
+priv fn widen1(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 8 * old <= table.len {
+    let lines = table.len / SPAN
+    let l = old
+    while l > 0 {
+        l -= 1
+        let at = SPAN * l
+        if table[at] == 0 { continue }
+        let (k0, k1, k2, k3) = (table[at], table[at + 1], table[at + 2], table[at + 3])
+        let (k4, k5, k6, k7) = (table[at + 4], table[at + 5], table[at + 6], table[at + 7])
+        for i in 0..SPAN { table[at + i] = 0 }
+        let keys = [k0, k1, k2, k3, k4, k5, k6, k7]
+        for i in 0..SPAN {
+            let e = keys[i]
+            if e == 0 { break }
+            let to = start_of(spread(e & ~TOP), lines)
+            if to >= l { while to < lines && table[SPAN * to + 7] != 0 { to += 1 } }
+            if to < l || to >= lines { aside.push(e) } else { table[SPAN * to + filled(table[SPAN * to..SPAN * to + SPAN])] = e }
+        }
+    }
 }
 
 @inline(never)
 @overflow(wrap)
-priv fn refill1(mut table: [u64], mask: u64, shift: u64, old: [u64], all: bool) requires table.len > 0 && mask < table.len {
-    for i in 0..old.len() {
-        let e = old[i]
-        if e == 0 && !all { continue }
-        let h = (spread(e & ~TOP) >> shift) & mask
-        while table[h] != 0 { h = (h + 1) & mask }
-        table[h] = e | TOP
-    }
-}
-
-@inline(never)
-@overflow(wrap)
-priv fn refill_n(mut table: [u64], mask: u64, shift: u64, old: [u64]) requires table.len > 1 && 2 * mask + 1 < table.len {
-    for i in 0..old.len() / 2 {
-        let e = old[2 * i + 1]
+priv fn widen_n(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 2 * old <= table.len {
+    let size = table.len / 2
+    let i = old
+    while i > 0 {
+        i -= 1
+        let e = table[2 * i + 1]
         if e == 0 { continue }
-        let k = old[2 * i]
-        let h = (place(k, e) >> shift) & mask
-        while table[2 * h + 1] != 0 { h = (h + 1) & mask }
-        table[2 * h] = k
-        table[2 * h + 1] = e
+        let k = table[2 * i]
+        table[2 * i] = 0
+        table[2 * i + 1] = 0
+        let h = start_of(place(k, e), size)
+        if h >= i { while h < size && table[2 * h + 1] != 0 { h += 1 } }
+        if h < i || h >= size {
+            aside.push(k)
+            aside.push(e)
+        } else {
+            table[2 * h] = k
+            table[2 * h + 1] = e
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn refill1(mut table: [u64], from: [u64]) requires table.len >= 8 {
+    let lines = table.len / SPAN
+    for i in 0..from.len() {
+        let l = start_of(spread(from[i] & ~TOP), lines)
+        while table[SPAN * l + 7] != 0 {
+            l += 1
+            if l == lines { l = 0 }
+        }
+        table[SPAN * l + filled(table[SPAN * l..SPAN * l + SPAN])] = from[i] | TOP
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn refill_n(mut table: [u64], from: [u64]) requires table.len > 1 {
+    let size = table.len / 2
+    for i in 0..from.len() / 2 {
+        let h = start_of(place(from[2 * i], from[2 * i + 1]), size)
+        while table[2 * h + 1] != 0 {
+            h += 1
+            if h == size { h = 0 }
+        }
+        table[2 * h] = from[2 * i]
+        table[2 * h + 1] = from[2 * i + 1]
     }
 }
 
 /// An empty table for about `n` states.
 pub fn Space.clear_table(mut s: Space, n: u64) {
-    let size: u64 = 1024
-    s.shift = 54
-    while size < 3 * n {
-        size *= 4
-        s.shift -= 2
-    }
-    s.table = Vec.filled(if s.exact { size } else { 2 * size }, 0)
+    let size: u64 = if n < 256 { 1024 } else if n < ROOMY / 4 { 4 * n } else { 2 * n }
+    s.table.clear()
+    for _ in 0..if s.exact { size / SPAN * SPAN + SPAN } else if s.record { 2 * size } else { (size / LINE + 1) * SPAN } { s.table.push(0) }
 }
 
 /// Looks up the invariants that the states in `data` need, from number `j` of state `i` on. Stops at the
@@ -1749,17 +2038,35 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
 }
 
 /// Enters every one-word state in an empty table.
-pub fn Space.refill_exact(mut s: Space) {
-    let mask = s.table.len() - 1
-    refill1(mut s.table, mask, s.shift, s.data, true)
-}
+pub fn Space.refill_exact(mut s: Space) { refill1(mut s.table, s.data) }
 
 /// Enters state `id` under its hash.
 @overflow(wrap)
 pub fn Space.link(mut s: Space, lo: u64, hi: u64, id: u64) {
-    let mask = s.table.len() / 2 - 1
-    let h = place(lo, hi) >> s.shift
-    while s.table[2 * h + 1] != 0 { h = (h + 1) & mask }
+    if !s.record {
+        enter(mut s.table, lo, hi | 1u64 << 32)
+        return
+    }
+    let size = s.table.len() / 2
+    let h = start_of(place(lo, hi), size)
+    while s.table[2 * h + 1] != 0 {
+        h += 1
+        if h == size { h = 0 }
+    }
     s.table[2 * h] = lo
     s.table[2 * h + 1] = (hi & 0xffff_ffff_0000_0000) | (id + 1)
+}
+
+/// The number of the state with this hash, or NONE.
+@overflow(wrap)
+pub fn Space.number(s: Space, lo: u64, hi: u64) -> u32 {
+    let size = s.table.len() / 2
+    let h = start_of(place(lo, hi), size)
+    loop {
+        let e = s.table[2 * h + 1]
+        if e == 0 { return NONE }
+        if s.table[2 * h] == lo && (e ^ hi) >> 32 == 0 { return (e & 0xffff_ffff).to_u32() - 1 }
+        h += 1
+        if h == size { h = 0 }
+    }
 }

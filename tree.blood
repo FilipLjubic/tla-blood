@@ -6,8 +6,12 @@ pub const LEAF: u32 = 0x8000_0000
 /// Every bit of an entry.
 pub const ALL: u32 = 0xffff_ffff
 
-/// Set in the size word of a node whose children are kept in a hash table.
-const HASHED: u32 = 0x8000_0000
+/// Set in the third word of a node with room for several children, whose low bits are then the power of
+/// two that is; otherwise that word is the key of its only child, which is the fourth.
+const MANY: u32 = 0x8000_0000
+
+/// Set beside `MANY` when the children are kept in a hash table.
+const HASHED: u32 = 0x4000_0000
 
 /// Words of a node before its children.
 const HEAD: u64 = 4
@@ -16,9 +20,11 @@ const HEAD: u64 = 4
 pub const LEAD: u64 = 5
 
 pub struct Trees {
-    /// A node is [entry of `cs`, mask, size, used, children..]; a wide and sparse one has size | HASHED
-    /// and (key + 1, child) pairs. Child 0 is unknown.
+    /// A node is [entry of `cs`, mask, key, child], or [entry, mask, size | MANY, used, children..]; a wide
+    /// and sparse one has HASHED too, and (key + 1, child) pairs. Child 0 is unknown.
     pub t: Vec<u32>
+    /// Nodes that were left for larger ones, by their size: the first, which links to the next.
+    free: Vec<u32>
     /// A leaf of an action is [successors, compiled form, epoch of that, successors that are the same as one
     /// of those in two words, then for each successor: writes, (slot, keep, set)..].
     pub lv: Vec<u32>
@@ -28,7 +34,11 @@ pub struct Trees {
     pub misses: u64
 }
 
-pub fn Trees.new() -> Trees { Trees { t: [0, 0], lv: [0, 0], cov: [], visits: 0, misses: 0 } }
+pub fn Trees.new() -> Trees {
+    let f = Trees { t: Vec.with_capacity(VAST), free: [], lv: Vec.with_capacity(VAST), cov: [], visits: 0, misses: 0 }
+    f.clear([])
+    f
+}
 
 /// A place for a root; holds 0 until something is learned.
 pub fn Trees.root(mut f: Trees) -> u64 {
@@ -43,8 +53,9 @@ priv fn spot(c: u32, mask: u32) -> u32 { (c * 0x9E37_79B1 >> 15) & mask }
 @inline(always)
 priv fn Trees.step(f: Trees, n: u64, c: u32) -> u32 {
     let size = f.t[n + 2]
-    if size & HASHED == 0 { return if c >= size { 0 } else { f.t[n + HEAD + c.to_u64()] } }
-    let mask = (size & 0x7fff_ffff) - 1
+    if size & MANY == 0 { return if c == size { f.t[n + 3] } else { 0 } }
+    let mask = (1u32 << (size & 31)) - 1
+    if size & HASHED == 0 { return if c > mask { 0 } else { f.t[n + HEAD + c.to_u64()] } }
     let i = spot(c, mask)
     loop {
         let k = f.t[n + HEAD + 2 * i.to_u64()]
@@ -140,16 +151,28 @@ priv fn Trees.child(mut f: Trees, at: u64, c: u32, dict: u64) -> u64 {
     let n = f.t[at].to_u64()
     let e = f.t[n]
     let m = f.t[n + 1]
-    let size = f.t[n + 2]
-    if size & HASHED == 0 {
+    let kind = f.t[n + 2]
+    if kind & MANY == 0 {
+        if c == kind { return n + 3 }
+        // A second child.
+        let kid = f.t[n + 3]
+        f.t[at] = f.node(e, m, if c > kind { c } else { kind }, dict, m != ALL || dict > 32).to_u32()
+        f.leave(n, 33)
+        let place = f.child(at, kind, dict)
+        f.t[place] = kid
+        return f.child(at, c, dict)
+    }
+    let size = 1u32 << (kind & 31)
+    if kind & HASHED == 0 {
         if c < size { return n + HEAD + c.to_u64() }
         // More values than when the node was made.
         let to = f.node(e, m, c, dict, false)
         for j in 0..size.to_u64() { f.t[to + HEAD + j] = f.t[n + HEAD + j] }
         f.t[at] = to.to_u32()
+        f.leave(n, kind & 31)
         return to + HEAD + c.to_u64()
     }
-    let cap = size & 0x7fff_ffff
+    let cap = size
     let mask = cap - 1
     let i = spot(c, mask)
     loop {
@@ -174,30 +197,58 @@ priv fn Trees.child(mut f: Trees, at: u64, c: u32, dict: u64) -> u64 {
         let place = f.child(at, k - 1, dict)
         f.t[place] = f.t[n + HEAD + 1 + 2 * j]
     }
+    f.leave(n, (kind & 31) + 1)
     f.child(at, c, dict)
+}
+
+/// Keeps node `n` with room for `1 << size` words of children, or one without (33), for later use.
+priv fn Trees.leave(mut f: Trees, n: u64, size: u32) {
+    f.t[n] = f.free[size.to_u64()]
+    f.free[size.to_u64()] = n.to_u32()
+}
+
+/// A node with room for `1 << size` words of children, all unknown.
+priv fn Trees.room(mut f: Trees, e: u32, m: u32, kind: u32, size: u32) -> u64 {
+    let n = f.free[size.to_u64()].to_u64()
+    let words = 1u64 << size
+    if n != 0 {
+        f.free[size.to_u64()] = f.t[n]
+        for j in 0..words { f.t[n + HEAD + j] = 0 }
+    } else {
+        n = f.t.len()
+        for _ in 0..HEAD + words { f.t.push(0) }
+    }
+    f.t[n] = e
+    f.t[n + 1] = m
+    f.t[n + 2] = kind
+    f.t[n + 3] = 0
+    n
+}
+
+/// A node whose only child, not known yet, is for key `c`.
+priv fn Trees.single(mut f: Trees, e: u32, m: u32, c: u32) -> u64 {
+    let n = f.free[33].to_u64()
+    if n != 0 { f.free[33] = f.t[n] } else {
+        n = f.t.len()
+        for _ in 0..4 { f.t.push(0) }
+    }
+    f.t[n] = e
+    f.t[n + 1] = m
+    f.t[n + 2] = c
+    f.t[n + 3] = 0
+    n
 }
 
 priv fn Trees.node(mut f: Trees, e: u32, m: u32, need: u32, dict: u64, wide: bool) -> u64 {
     if wide { return f.hashed(e, m, 4) }
-    let cap: u64 = 2
-    while cap < dict || cap <= need.to_u64() { cap *= 2 }
-    let n = f.t.len()
-    f.t.push(e)
-    f.t.push(m)
-    f.t.push(cap.to_u32())
-    f.t.push(0)
-    for _ in 0..cap { f.t.push(0) }
-    n
+    let log: u32 = 1
+    while (1u64 << log) < dict || (1u64 << log) <= need.to_u64() { log += 1 }
+    f.room(e, m, MANY | log, log)
 }
 
 priv fn Trees.hashed(mut f: Trees, e: u32, m: u32, cap: u32) -> u64 {
-    let n = f.t.len()
-    f.t.push(e)
-    f.t.push(m)
-    f.t.push(cap | HASHED)
-    f.t.push(0)
-    for _ in 0..2 * cap { f.t.push(0) }
-    n
+    let log = cap.trailing_zeros()
+    f.room(e, m, MANY | HASHED | log, log + 1)
 }
 
 /// How many different codes entry `e` of `cs` can have.
@@ -219,7 +270,8 @@ pub fn Cx.learn(mut cx: Cx, root: u64, leaf: u32) {
         }
         if cx.trees.t[at] == 0 {
             let dict = cx.codes_of(e)
-            let n = cx.trees.node(e, left, cx.cs[e.to_u64()] & left, dict, left != ALL || dict > 32 && at != root || cx.chunk[e.to_u64() / 3] != NONE)
+            let c = cx.cs[e.to_u64()] & left
+            let n = if at != root && dict > 2 && c < MANY { cx.trees.single(e, left, c) } else { cx.trees.node(e, left, c, dict, left != ALL || dict > 32 && at != root || cx.chunk[e.to_u64() / 3] != NONE) }
             cx.trees.t[at] = n.to_u32()
         }
         let p = cx.trees.t[at].to_u64()
@@ -242,9 +294,12 @@ pub fn Cx.learn(mut cx: Cx, root: u64, leaf: u32) {
 
 /// Forgets everything learned; the roots stay where they are.
 pub fn Trees.clear(mut f: Trees, roots: Vec<u64>) {
-    f.t = Vec.filled(2, 0)
-    f.lv = [0, 0]
-    let top: u64 = 0
+    f.t.clear()
+    f.free = Vec.filled(34, 0)
+    f.lv.clear()
+    f.lv.push(0)
+    f.lv.push(0)
+    let top: u64 = 1
     for r in roots { if r > top { top = r } }
     while f.t.len() <= top { f.t.push(0) }
 }

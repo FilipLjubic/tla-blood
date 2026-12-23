@@ -114,7 +114,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     loop {
         cx.generated = 0
         cx.distinct = 0
-        cx.trees = Trees.new()
+        cx.trees.clear([])
         let r = try cx.explore(a.memo)
         match move r {
             .Ok(x) => {

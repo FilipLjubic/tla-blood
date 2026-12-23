@@ -151,9 +151,9 @@ priv fn bits_for(n: u64) -> u32 {
 }
 
 priv fn Run.new(memo: bool) -> Run {
-    Run {
+    let r = Run {
         k: Kern {
-            w: 1, go: Spots.new(true, false), ok: Spots.new(true, false), part: Spots.new(true, false), step: Spots.new(true, false), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
+            w: 1, go: Spots.new(true, false), ok: Spots.new(true, false), part: Spots.new(true, false), step: Spots.new(true, false), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], sums: [], sum_at: [], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
         s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], look_by: [], put_by: [], watched: 0, cells: [], croots: [], cfrom: Map.new(), end: Ending { under: INFINITE, fell: false }, trail: [], under: INFINITE, ckeep: [], twins: Twins { words: [], count: 0, table: [], used: [] }, cput: [],
@@ -162,6 +162,13 @@ priv fn Run.new(memo: bool) -> Run {
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
         has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), probe: LiveProbe.new(), rep: Report.new()
     }
+    r.k.mask.reserve(VAST)
+    r.k.rec.reserve(VAST)
+    r.k.sums.reserve(VAST)
+    r.k.go.cells.reserve(VAST)
+    r.to.reserve(VAST)
+    r.first.reserve(VAST)
+    r
 }
 
 // ---------------------------------------------------------------- packing
@@ -292,7 +299,6 @@ priv fn Run.hash_next(mut r: Run) -> (u64, u64) {
 
 /// A code outgrew its field: packs every state again. The current state starts over.
 priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
-    let old = std.mem.replace(mut r.s.data, [])
     let (w, word, off, width) = (r.s.w, r.s.word.clone(), r.s.off.clone(), r.s.width.clone())
     let short = cx.short()
     if short { cx.stretch() }
@@ -308,12 +314,15 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
         let last = moves.len()
         if last > 0 && moves[last - 1].0 == from && moves[last - 1].1 == to && moves[last - 1].2 == by { moves[last - 1].3 = moves[last - 1].3 | bits } else { moves.push((from, to, by, bits)) }
     }
-    r.s.data = Vec.with_capacity((r.s.n + 1024) * r.s.w)
-    for id in 0..r.s.n {
+    // In place, so from the end when a state takes more words now.
+    for _ in w * r.s.n..r.s.w * r.s.n { r.s.data.push(0) }
+    for k in 0..r.s.n {
+        let id = if r.s.w > w { r.s.n - 1 - k } else { k }
         for i in 0..r.s.w { r.next[i] = 0 }
-        for (from, to, by, bits) in moves { r.next[to] = r.next[to] | (old[id * w + from] & bits).rotate_left(by) }
-        for i in 0..r.s.w { r.s.data.push(r.next[i]) }
+        for (from, to, by, bits) in moves { r.next[to] = r.next[to] | (r.s.data[id * w + from] & bits).rotate_left(by) }
+        for i in 0..r.s.w { r.s.data[id * r.s.w + i] = r.next[i] }
     }
+    r.s.data.truncate(r.s.w * r.s.n)
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
     r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
@@ -333,6 +342,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
 priv fn Run.void(mut r: Run) {
     r.epoch += 1
     r.k.rec.truncate(1)
+    r.k.drop_sums(0)
     r.k.step = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 12)
 }
 
@@ -450,7 +460,7 @@ priv fn Cx.restart(mut cx: Cx, mut r: Run) {
 
 /// Sorts the instances by the slot they look at first, those for an element of a set by its bit.
 priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
-    r.k.go = Spots.new(r.s.w == 1, r.s.w == 2)
+    r.k.go.renew(r.s.w == 1, r.s.w == 2)
     r.k.part = Spots.new(r.s.exact, r.s.w == 2)
     for i in 0..r.cells.len() { let _ = r.k.part.add(i.to_u32()) }
     r.k.gword = []
@@ -536,8 +546,10 @@ priv fn Cx.nap(mut cx: Cx, mut r: Run, lo: u64, hi: u64, moved: bool) {
     r.watched = if r.looks0.len() == 64 { INFINITE } else { (1u64 << r.looks0.len().to_u32()) - 1 }
     if !r.k.nap || old && !moved { return }
     r.k.from = lo
-    r.k.mask = Vec.filled(2 * (hi - lo), 0)
-    r.s.rest = Vec.filled(2 * (r.s.n - hi), 0)
+    r.k.mask.clear()
+    for _ in 0..2 * (hi - lo) { r.k.mask.push(0) }
+    r.s.rest.clear()
+    for _ in 0..2 * (r.s.n - hi) { r.s.rest.push(0) }
 }
 
 /// The instances among `some` that have any of `bits` of slot `s` in their masks `by`.
@@ -1317,12 +1329,13 @@ priv fn Twins.has(mut t: Twins, kw: Vec<u64>, sw: Vec<u64>) -> bool {
 }
 
 /// Adds to the compiled successor how the hash of each permuted form changes: the slots whose old part
-/// is only known from the state, with the bits that count, then one pair per permutation.
+/// is only known from the state, with the bits that count, after the row with one pair per permutation.
 @overflow(wrap)
 priv fn Cx.turn(mut cx: Cx, mut r: Run, p: u64, n: u64) fails { Stop } {
     let g = r.sym.count
     let sum: Vec<u64> = Vec.filled(2 * g, 0)
     let at = r.k.rec.len()
+    r.k.rec.push(0)
     r.k.rec.push(0)
     for j in 0..n {
         let s = cx.trees.lv[p + 3 * j].to_u64()
@@ -1360,7 +1373,7 @@ priv fn Cx.turn(mut cx: Cx, mut r: Run, p: u64, n: u64) fails { Stop } {
             r.k.rec.push(s)
         }
     }
-    for x in sum { r.k.rec.push(x) }
+    r.k.rec[at + 1] = r.k.sum_row(sum)
 }
 
 /// Takes the successors in compiled leaf `a` of instance `i`; answers like `fill`.
@@ -1482,7 +1495,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
         }
         if r.symmetric {
             turn = q
-            q += 1 + r.k.rec[q] + 2 * r.sym.count
+            q += 2 + r.k.rec[q]
         }
         if cells {
             place = INFINITE
@@ -1867,6 +1880,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     cx.tally(r, 0)
     let lv0 = cx.trees.lv.len()
     let rec0 = r.k.rec.len()
+    let sum0 = r.k.sums.len()
     let before = cx.trees.misses
     cx.level = r.rep.depth
     let got = try cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])
@@ -1900,6 +1914,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         leaf = LEAF | new_at
         lv0 = new_at.to_u64()
         rec0 = r.k.rec.len()
+        sum0 = 0
         r.p.g = old_g
         r.p.j = old_j
         r.p.x = old_x
@@ -1924,6 +1939,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
             leaf = LEAF | new_at
             lv0 = new_at.to_u64()
             rec0 = r.k.rec.len()
+            sum0 = 0
             r.p.g = old_g
             r.p.j = old_j
             r.p.x = old_x
@@ -1941,6 +1957,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         if cx.trees.lv.len() == lv1 && r.k.rec.len() == rec1 {
             if !pure || !r.memo || r.direct[i] { cx.trees.lv.truncate(lv0) }
             r.k.rec.truncate(rec0)
+            r.k.drop_sums(sum0)
         }
         r.p.j += 1
         return 0
@@ -2245,6 +2262,8 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
             }
         }
     }
+    codes = []
+    cx.inits = []
     r.rep.init_generated = total
     r.rep.init_distinct = r.s.n
     if wrong is .Some(e) { fail Stop { rc: e.rc, msg: e.msg.clone() } }
@@ -2376,7 +2395,9 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     while lo < hi {
         cx.level = r.rep.depth
         if r.k.nap {
-            r.k.mask = std.mem.replace(mut r.s.rest, [])
+            let mask = std.mem.replace(mut r.k.mask, [])
+            r.k.mask = std.mem.replace(mut r.s.rest, move mask)
+            r.s.rest.clear()
             r.k.from = lo
         }
         r.p.id = lo
@@ -2513,6 +2534,15 @@ pub fn Cx.stats(cx: Cx, r: Run) -> str {
         }
         out.push(" ${r.kinds[c]}:${r.members[c].len()}x${bits}b=${if c < r.judged.len() { r.judged[c] } else { 0u64 }}")
     }
+    out.push("; memory in kB, used/kept:")
+    let sizes: Vec<(str, u64, u64)> = [("states", r.s.data.len() * 8, r.s.data.cap() * 8), ("parents", r.s.parent.len() * 4, r.s.parent.cap() * 4), ("table", r.s.table.len() * 8, r.s.table.cap() * 8), ("rest", r.s.rest.len() * 8, r.s.rest.cap() * 8), ("masks", r.k.mask.len() * 8, r.k.mask.cap() * 8), ("batch", r.b.v.len() * 8, r.b.v.cap() * 8), ("transition cache", r.k.go.cells.len() * 8, r.k.go.cells.cap() * 8), ("check cache", r.k.ok.cells.len() * 8, r.k.ok.cells.cap() * 8), ("cell cache", r.k.part.cells.len() * 8, r.k.part.cells.cap() * 8), ("step cache", r.k.step.cells.len() * 8, r.k.step.cells.cap() * 8), ("compiled", r.k.rec.len() * 8, r.k.rec.cap() * 8), ("sums", r.k.sums.len() * 8, r.k.sums.cap() * 8), ("needs", r.k.needs.len() * 4, r.k.needs.cap() * 4), ("terms", r.k.terms.len() * 8, r.k.terms.cap() * 8), ("trees", cx.trees.t.len() * 4, cx.trees.t.cap() * 4), ("leaves", cx.trees.lv.len() * 4, cx.trees.lv.cap() * 4), ("objects", cx.v.objs.len() * 32, cx.v.objs.cap() * 32), ("object words", cx.v.data.len() * 8, cx.v.data.cap() * 8), ("operands", cx.v.tmp.len() * 8, cx.v.tmp.cap() * 8), ("recursion reads", cx.v.rec_reads.len() * 8, cx.v.rec_reads.cap() * 8), ("frames", cx.st.len() * 8, cx.st.cap() * 8), ("memo", cx.memo.len() * 24, cx.memo.cap() * 24), ("memo keys", cx.memo_keys.len() * 8, cx.memo_keys.cap() * 8), ("inits", cx.inits.len() * 8, cx.inits.cap() * 8), ("edges", r.to.len() * 4, r.to.cap() * 4), ("edge starts", r.first.len() * 4, r.first.cap() * 4)]
+    for (name, used, kept) in sizes { if used >= 1 << 18 { out.push(" $name ${used >> 10}/${kept >> 10}") } }
+    let (dv, dt): (u64, u64) = (0, 0)
+    for d in cx.dicts {
+        dv += d.vals.cap() * 8
+        dt += d.table.cap() * 4
+    }
+    out.push(" dictionaries ${dv + dt >> 10}")
     out.push("\n")
     out
 }
