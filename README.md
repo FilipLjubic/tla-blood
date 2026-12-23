@@ -97,6 +97,7 @@ Where ttla and TLC disagree, ttlab follows TLC. These cases still differ from TL
 - An error inside a temporal formula ends with 75, as in ttla. TLC ends with 255.
 - A safety property that needs more than one state can be missed when a VIEW is set. ttla misses it too.
 - `CHOOSE` over strings can pick another element when a name in the spec has the same text as one of the strings.
+- In a counterexample, long values are printed on one line. A counterexample to a temporal property can be longer than TLC's.
 - `IOExec` and the other operators that start programs are missing.
 - Recursion stops at about 32,000 nested calls. TLC stops much earlier, ttla later.
 

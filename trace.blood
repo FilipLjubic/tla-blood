@@ -35,7 +35,7 @@ priv fn Cx.call_label(mut cx: Cx, n: u32, fp: u64) -> str {
     if args.len() == 0 { return label }
     label.push("(")
     for i in 0..args.len() {
-        if i > 0 { label.push(", ") }
+        if i > 0 { label.push(",") }
         let v = if args[i] == NONE { UNDEF } else { cx.evalc(args[i], fp) catch { _ => UNDEF } }
         label.push(if v == UNDEF { "?" } else { cx.show(v) })
     }
@@ -96,7 +96,7 @@ priv fn Cx.taken(mut cx: Cx, n: u32, fp: u64, who0: str, at: u32) -> str fails {
                 if op.nparams > 0 {
                     label.push("(")
                     for i in 0..op.nparams.to_u64() {
-                        if i > 0 { label.push(", ") }
+                        if i > 0 { label.push(",") }
                         let v = try cx.slot(f + i)
                         match move v {
                             .Ok(y) => {
@@ -167,17 +167,8 @@ priv fn Cx.state_lines(mut cx: Cx, r: Run, s: [u64], t: [u64]) -> str {
         }
     }
     if names.len() == 0 {
-        let order: Vec<u64> = Vec.from_fn(cx.vars.len(), { i => i })
-        for i in 1..order.len() {
-            let j = i
-            while j > 0 && cx.name(cx.vars[order[j]]) < cx.name(cx.vars[order[j - 1]]) {
-                let k = order[j]
-                order[j] = order[j - 1]
-                order[j - 1] = k
-                j -= 1
-            }
-        }
-        for v in order {
+        for n in cx.hash_order() {
+            let v = n.to_u64()
             cx.fresh_eval()
             let got = try cx.var_value(v, false)
             let text: str = "?"
