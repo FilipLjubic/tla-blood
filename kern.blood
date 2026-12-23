@@ -414,7 +414,28 @@ priv fn gen1_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut
 /// Expands states of several words until something needs attention.
 @inline(never)
 pub fn gen_n(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
-    if k.nap { gen_n_as(k, data, dead, mut p, mut b, true, false) } else if k.viewed { gen_n_as(k, data, dead, mut p, mut b, false, true) } else { gen_n_as(k, data, dead, mut p, mut b, false, false) }
+    if k.w == 2 {
+        gen_n2(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.lo, mut b.hi, mut b.rest)
+    } else if k.w == 1 {
+        gen_n1(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.lo, mut b.hi, mut b.rest)
+    } else {
+        gen_nw(k, data, dead, mut p, mut b.v, mut b.need, mut b.par, mut b.lo, mut b.hi, mut b.rest)
+    }
+}
+
+@inline(never)
+priv fn gen_n1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64]) -> u32 {
+    if k.nap { gen_n1_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, true, false) } else if k.viewed { gen_n1_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, false, true) } else { gen_n1_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, false, false) }
+}
+
+@inline(never)
+priv fn gen_n2(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64]) -> u32 {
+    if k.nap { gen_n2_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, true, false) } else if k.viewed { gen_n2_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, false, true) } else { gen_n2_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, false, false) }
+}
+
+@inline(never)
+priv fn gen_nw(k: Kern, data: [u64], dead: bool, mut p: Pos, mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64]) -> u32 {
+    if k.nap { gen_n_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, true, false) } else if k.viewed { gen_n_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, false, true) } else { gen_n_as(k, data, dead, mut p, mut bv, mut bn, mut bp, mut blo, mut bhi, mut bs, false, false) }
 }
 
 /// Takes over what is known about the steps of the state that comes next.
@@ -429,8 +450,383 @@ priv fn wake(k: Kern, mut p: Pos) {
 
 @inline(always)
 @overflow(wrap)
-priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap: bool, view: bool) -> u32 {
+priv fn gen_n1_as(
+    k: Kern, data: [u64], dead: bool, mut p: Pos,
+    mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64],
+    nap: bool, view: bool,
+) -> u32 {
+    let bit = k.bit.view_of()
+    let mask = k.mask.view_of()
+    let vm0 = k.vm[0]
+    let f1_0 = k.f1[0]
+    let f2_0 = k.f2[0]
+    let gs = k.gshift.view_of()
+    let gm = k.gmask.view_of()
+    let gb = k.gbase.view_of()
+    let disp = k.disp.view_of()
+    let lists = k.lists.view_of()
+    let hot = k.go.hot.view_of()
+    let pm = k.go.pm.view_of()
+    let cells = k.go.cells.view_of()
+    let rec = k.rec.view_of()
+    let ng = gs.len()
+    let nv = k.nv
+    let cap = bn.len() - p.o
+    let n = p.n
+    let gen = p.gen
+    let any = p.any
+    let g = p.g
+    let j = p.j
+    let x = p.x
+    let id = p.id
+    let end = p.end
+    let done = p.done
+    let none = p.none
+    let code = GO_DONE
+    while id < end {
+        let s0 = data[id]
+        let x0 = if view { s0 & vm0 } else { s0 }
+        let lo = x0 * f1_0
+        let hi = x0.rotate_left(32) * f2_0
+        if nap && g == 0 && x == 0 && j == 0 {
+            done = mask[2 * (id - k.from)]
+            none = mask[2 * (id - k.from) + 1]
+            gen += done.popcount()
+            any = done
+        }
+        while g < ng {
+            if x == 0 { x = if g < nv { 1 } else { (s0 >> gs[g]) & gm[g] } }
+            while x != 0 {
+                let l = disp[gb[g] + if g < nv { (s0 >> gs[g]) & gm[g] } else { x.trailing_zeros() }].to_u64()
+                if l == 0 {
+                    code = GO_GROUP
+                    break
+                }
+                let ln = lists[l].to_u64()
+                while j < ln {
+                    let sp = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp] != 0 {
+                        j += 1
+                        continue
+                    }
+                    sp *= 4
+                    let at = hot[sp]
+                    let y = s0 & pm[at]
+                    let c = hot[sp + 1] + 2 * (spread(stir(TOP, y)) >> hot[sp + 2])
+                    if cells[c] != (y | TOP) {
+                        code = GO_SPOT
+                        break
+                    }
+                    let r = cells[c + 1]
+                    let m = rec[r + 1]
+                    let o = rec[r + 2]
+                    if n + m + o > cap {
+                        code = GO_FULL
+                        break
+                    }
+                    gen += rec[r]
+                    any = any | rec[r]
+                    let q = r + FRONT
+                    for _ in 0..m {
+                        bn[n] = rec[q]
+                        bp[n] = id.to_u32()
+                        let nw = rec[q + 2]
+                        if nap {
+                            bs[2 * n] = done & rec[q + 3]
+                            bs[2 * n + 1] = none & rec[q + 3]
+                        }
+                        q += 4
+                        let n0 = s0
+                        let lo2 = lo
+                        let hi2 = hi
+                        if nw != 0 {
+                            n0 = (s0 & rec[q + 1]) | rec[q + 2]
+                            q += 3
+                            let nv0 = if view { n0 & vm0 } else { n0 }
+                            lo2 = nv0 * f1_0
+                            hi2 = nv0.rotate_left(32) * f2_0
+                        }
+                        bv[n] = n0
+                        blo[n] = lo2
+                        bhi[n] = hi2
+                        n += 1
+                    }
+                    for _ in 0..o {
+                        cap -= 1
+                        bn[cap] = rec[q]
+                        let nw = rec[q + 2]
+                        q += 4
+                        let n0 = s0
+                        if nw != 0 {
+                            n0 = (s0 & rec[q + 1]) | rec[q + 2]
+                            q += 3
+                        }
+                        bv[cap] = n0
+                    }
+                    if nap {
+                        done = done | rec[r + 3]
+                        none = none | rec[r + 4]
+                    }
+                    j += 1
+                }
+                if code != GO_DONE { break }
+                j = 0
+                x = x & (x - 1)
+            }
+            if code != GO_DONE { break }
+            g += 1
+        }
+        if code != GO_DONE { break }
+        if any == 0 && dead {
+            code = GO_DEAD
+            break
+        }
+        any = 0
+        g = 0
+        id += 1
+        p.gen0 = gen
+    }
+    p.n = n
+    p.o = bn.len() - cap
+    p.gen = gen
+    p.any = any
+    p.g = g
+    p.x = x
+    p.j = j
+    p.id = id
+    p.done = done
+    p.none = none
+    code
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gen_n2_as(
+    k: Kern, data: [u64], dead: bool, mut p: Pos,
+    mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64],
+    nap: bool, view: bool,
+) -> u32 {
+    let bit = k.bit.view_of()
+    let mask = k.mask.view_of()
+    let vm0 = k.vm[0]
+    let vm1 = k.vm[1]
+    let f1_0 = k.f1[0]
+    let f1_1 = k.f1[1]
+    let f2_0 = k.f2[0]
+    let f2_1 = k.f2[1]
+    let gw = k.gword.view_of()
+    let gs = k.gshift.view_of()
+    let gm = k.gmask.view_of()
+    let gb = k.gbase.view_of()
+    let disp = k.disp.view_of()
+    let lists = k.lists.view_of()
+    let hot = k.go.hot.view_of()
+    let pw = k.go.pw.view_of()
+    let pm = k.go.pm.view_of()
+    let cells = k.go.cells.view_of()
+    let rec = k.rec.view_of()
+    let ng = gs.len()
+    let nv = k.nv
+    let cap = bn.len() - p.o
+    let n = p.n
+    let gen = p.gen
+    let any = p.any
+    let g = p.g
+    let j = p.j
+    let x = p.x
+    let id = p.id
+    let end = p.end
+    let done = p.done
+    let none = p.none
+    let code = GO_DONE
+    while id < end {
+        let s0 = data[2 * id]
+        let s1 = data[2 * id + 1]
+        let x0 = if view { s0 & vm0 } else { s0 }
+        let x1 = if view { s1 & vm1 } else { s1 }
+        let lo = x0 * f1_0 + x1 * f1_1
+        let hi = x0.rotate_left(32) * f2_0 + x1.rotate_left(32) * f2_1
+        if nap && g == 0 && x == 0 && j == 0 {
+            done = mask[2 * (id - k.from)]
+            none = mask[2 * (id - k.from) + 1]
+            gen += done.popcount()
+            any = done
+        }
+        while g < ng {
+            if x == 0 {
+                let sw = if gw[g] == 0 { s0 } else { s1 }
+                x = if g < nv { 1 } else { (sw >> gs[g]) & gm[g] }
+            }
+            while x != 0 {
+                let sw = if gw[g] == 0 { s0 } else { s1 }
+                let l = disp[gb[g] + if g < nv { (sw >> gs[g]) & gm[g] } else { x.trailing_zeros() }].to_u64()
+                if l == 0 {
+                    code = GO_GROUP
+                    break
+                }
+                let ln = lists[l].to_u64()
+                while j < ln {
+                    let sp = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp] != 0 {
+                        j += 1
+                        continue
+                    }
+                    sp *= 4
+                    let np = hot[sp + 3]
+                    let at = hot[sp]
+                    let c: u64 = 0
+                    let same = false
+                    if np == 1 {
+                        let y0 = (if pw[at] == 0 { s0 } else { s1 }) & pm[at]
+                        c = hot[sp + 1] + 2 * (spread(stir(TOP, y0)) >> hot[sp + 2])
+                        same = cells[c] == (y0 | TOP)
+                    } else if np == 2 {
+                        let y0 = (if pw[at] == 0 { s0 } else { s1 }) & pm[at]
+                        let y1 = (if pw[at + 1] == 0 { s0 } else { s1 }) & pm[at + 1]
+                        c = hot[sp + 1] + 3 * (spread(stir(stir(TOP, y0), y1)) >> hot[sp + 2])
+                        same = cells[c] == (y0 | TOP) && cells[c + 1] == y1
+                    } else {
+                        let h = TOP
+                        for i in 0..np { h = stir(h, (if pw[at + i] == 0 { s0 } else { s1 }) & pm[at + i]) }
+                        c = hot[sp + 1] + (np + 1) * (spread(h) >> hot[sp + 2])
+                        same = cells[c] == ((if pw[at] == 0 { s0 } else { s1 }) & pm[at] | TOP)
+                        for i in 1..np { if cells[c + i] != ((if pw[at + i] == 0 { s0 } else { s1 }) & pm[at + i]) { same = false } }
+                    }
+                    if !same {
+                        code = GO_SPOT
+                        break
+                    }
+                    let r = cells[c + np]
+                    let m = rec[r + 1]
+                    let o = rec[r + 2]
+                    if n + m + o > cap {
+                        code = GO_FULL
+                        break
+                    }
+                    gen += rec[r]
+                    any = any | rec[r]
+                    let q = r + FRONT
+                    for _ in 0..m {
+                        bn[n] = rec[q]
+                        bp[n] = id.to_u32()
+                        let nw = rec[q + 2]
+                        if nap {
+                            bs[2 * n] = done & rec[q + 3]
+                            bs[2 * n + 1] = none & rec[q + 3]
+                        }
+                        q += 4
+                        let n0 = s0
+                        let n1 = s1
+                        let lo2 = lo
+                        let hi2 = hi
+                        if nw == 1 {
+                            let idx = rec[q]
+                            if idx == 0 {
+                                n0 = (s0 & rec[q + 1]) | rec[q + 2]
+                                let nv0 = if view { n0 & vm0 } else { n0 }
+                                lo2 += (nv0 - x0) * f1_0
+                                hi2 += (nv0.rotate_left(32) - x0.rotate_left(32)) * f2_0
+                            } else {
+                                n1 = (s1 & rec[q + 1]) | rec[q + 2]
+                                let nv1 = if view { n1 & vm1 } else { n1 }
+                                lo2 += (nv1 - x1) * f1_1
+                                hi2 += (nv1.rotate_left(32) - x1.rotate_left(32)) * f2_1
+                            }
+                            q += 3
+                        } else if nw == 2 {
+                            let idx0 = rec[q]
+                            let v0 = ((if idx0 == 0 { s0 } else { s1 }) & rec[q + 1]) | rec[q + 2]
+                            let idx1 = rec[q + 3]
+                            let v1 = ((if idx1 == 0 { s0 } else { s1 }) & rec[q + 4]) | rec[q + 5]
+                            q += 6
+                            if idx0 == 0 { n0 = v0 } else { n1 = v0 }
+                            if idx1 == 0 { n0 = v1 } else { n1 = v1 }
+                            let nv0 = if view { n0 & vm0 } else { n0 }
+                            let nv1 = if view { n1 & vm1 } else { n1 }
+                            lo2 = nv0 * f1_0 + nv1 * f1_1
+                            hi2 = nv0.rotate_left(32) * f2_0 + nv1.rotate_left(32) * f2_1
+                        } else if nw > 2 {
+                            for _ in 0..nw {
+                                let idx = rec[q]
+                                let old = if idx == 0 { s0 } else { s1 }
+                                let new = (old & rec[q + 1]) | rec[q + 2]
+                                if idx == 0 { n0 = new } else { n1 = new }
+                                let ov = if view { old & (if idx == 0 { vm0 } else { vm1 }) } else { old }
+                                let nv = if view { new & (if idx == 0 { vm0 } else { vm1 }) } else { new }
+                                let k1 = if idx == 0 { f1_0 } else { f1_1 }
+                                let k2 = if idx == 0 { f2_0 } else { f2_1 }
+                                lo2 += (nv - ov) * k1
+                                hi2 += (nv.rotate_left(32) - ov.rotate_left(32)) * k2
+                                q += 3
+                            }
+                        }
+                        bv[2 * n] = n0
+                        bv[2 * n + 1] = n1
+                        blo[n] = lo2
+                        bhi[n] = hi2
+                        n += 1
+                    }
+                    for _ in 0..o {
+                        cap -= 1
+                        bn[cap] = rec[q]
+                        let nw = rec[q + 2]
+                        q += 4
+                        let n0 = s0
+                        let n1 = s1
+                        for _ in 0..nw {
+                            let idx = rec[q]
+                            if idx == 0 { n0 = (s0 & rec[q + 1]) | rec[q + 2] } else { n1 = (s1 & rec[q + 1]) | rec[q + 2] }
+                            q += 3
+                        }
+                        bv[2 * cap] = n0
+                        bv[2 * cap + 1] = n1
+                    }
+                    if nap {
+                        done = done | rec[r + 3]
+                        none = none | rec[r + 4]
+                    }
+                    j += 1
+                }
+                if code != GO_DONE { break }
+                j = 0
+                x = x & (x - 1)
+            }
+            if code != GO_DONE { break }
+            g += 1
+        }
+        if code != GO_DONE { break }
+        if any == 0 && dead {
+            code = GO_DEAD
+            break
+        }
+        any = 0
+        g = 0
+        id += 1
+        p.gen0 = gen
+    }
+    p.n = n
+    p.o = bn.len() - cap
+    p.gen = gen
+    p.any = any
+    p.g = g
+    p.x = x
+    p.j = j
+    p.id = id
+    p.done = done
+    p.none = none
+    code
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gen_n_as(
+    k: Kern, data: [u64], dead: bool, mut p: Pos,
+    mut bv: [u64], mut bn: [u64], mut bp: [u32], mut blo: [u64], mut bhi: [u64], mut bs: [u64],
+    nap: bool, view: bool,
+) -> u32 {
     let w = k.w
+    let bit = k.bit.view_of()
+    let mask = k.mask.view_of()
     let vm = k.vm.view_of()
     let gw = k.gword.view_of()
     let gs = k.gshift.view_of()
@@ -446,97 +842,147 @@ priv fn gen_n_as(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, nap
     let f1 = k.f1.view_of()
     let f2 = k.f2.view_of()
     let ng = gs.len()
-    let cap = b.need.len()
-    while p.id < p.end {
-        let base = p.id * w
+    let nv = k.nv
+    let cap = bn.len() - p.o
+    let n = p.n
+    let gen = p.gen
+    let any = p.any
+    let g = p.g
+    let j = p.j
+    let x = p.x
+    let id = p.id
+    let end = p.end
+    let done = p.done
+    let none = p.none
+    let code = GO_DONE
+    while id < end {
+        let base = id * w
         let s = data[base..base + w]
         let lo: u64 = 0
         let hi: u64 = 0
         for i in 0..w {
-            let x = if view { s[i] & vm[i] } else { s[i] }
-            lo += x * f1[i]
-            hi += x.rotate_left(32) * f2[i]
+            let y = if view { s[i] & vm[i] } else { s[i] }
+            lo += y * f1[i]
+            hi += y.rotate_left(32) * f2[i]
         }
-        if nap { wake(k, mut p) }
-        while p.g < ng {
-            let g = p.g
-            if p.x == 0 { p.x = if g < k.nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
-            if p.x == 0 {
-                p.g += 1
-                continue
-            }
-            let l = disp[gb[g] + if g < k.nv { (s[gw[g]] >> gs[g]) & gm[g] } else { p.x.trailing_zeros() }].to_u64()
-            if l == 0 { return GO_GROUP }
-            let ln = lists[l].to_u64()
-            while p.j < ln {
-                let sp = lists[l + 1 + p.j].to_u64()
-                if nap && (p.done | p.none) & k.bit[sp] != 0 {
-                    p.j += 1
-                    continue
+        if nap && g == 0 && x == 0 && j == 0 {
+            done = mask[2 * (id - k.from)]
+            none = mask[2 * (id - k.from) + 1]
+            gen += done.popcount()
+            any = done
+        }
+        while g < ng {
+            if x == 0 { x = if g < nv { 1 } else { (s[gw[g]] >> gs[g]) & gm[g] } }
+            while x != 0 {
+                let l = disp[gb[g] + if g < nv { (s[gw[g]] >> gs[g]) & gm[g] } else { x.trailing_zeros() }].to_u64()
+                if l == 0 {
+                    code = GO_GROUP
+                    break
                 }
-                sp *= 4
-                let np = hot[sp + 3]
-                let at = hot[sp]
-                let h = TOP
-                for i in 0..np { h = stir(h, s[pw[at + i].to_u64()] & pm[at + i]) }
-                let c = hot[sp + 1] + (np + 1) * (spread(h) >> hot[sp + 2])
-                let same = cells[c] == s[pw[at].to_u64()] & pm[at] | TOP
-                for i in 1..np { if cells[c + i] != s[pw[at + i].to_u64()] & pm[at + i] { same = false } }
-                if !same { return GO_SPOT }
-                let r = cells[c + np]
-                let m = rec[r + 1]
-                let o = rec[r + 2]
-                if p.n + p.o + m + o > cap { return GO_FULL }
-                p.gen += rec[r]
-                p.any = p.any | rec[r]
-                let q = r + FRONT
-                for i in 0..m + o {
-                    let n = if i < m { p.n } else { cap - 1 - p.o }
-                    b.need[n] = rec[q]
-                    b.par[n] = p.id.to_u32()
-                    let nw = rec[q + 2]
-                    if nap {
-                        b.rest[2 * n] = p.done & rec[q + 3]
-                        b.rest[2 * n + 1] = p.none & rec[q + 3]
+                let ln = lists[l].to_u64()
+                while j < ln {
+                    let sp = lists[l + 1 + j].to_u64()
+                    if nap && (done | none) & bit[sp] != 0 {
+                        j += 1
+                        continue
                     }
-                    q += 4
-                    for i in 0..w { b.v[n * w + i] = s[i] }
-                    let lo2 = lo
-                    let hi2 = hi
-                    for _ in 0..nw {
-                        let x = rec[q]
-                        let old = s[x]
-                        let new = (old & rec[q + 1]) | rec[q + 2]
-                        b.v[n * w + x] = new
-                        if view {
-                            old = old & vm[x]
-                            new = new & vm[x]
+                    sp *= 4
+                    let np = hot[sp + 3]
+                    let at = hot[sp]
+                    let h = TOP
+                    for i in 0..np { h = stir(h, s[pw[at + i].to_u64()] & pm[at + i]) }
+                    let c = hot[sp + 1] + (np + 1) * (spread(h) >> hot[sp + 2])
+                    let same = cells[c] == s[pw[at].to_u64()] & pm[at] | TOP
+                    for i in 1..np { if cells[c + i] != s[pw[at + i].to_u64()] & pm[at + i] { same = false } }
+                    if !same {
+                        code = GO_SPOT
+                        break
+                    }
+                    let r = cells[c + np]
+                    let m = rec[r + 1]
+                    let o = rec[r + 2]
+                    if n + m + o > cap {
+                        code = GO_FULL
+                        break
+                    }
+                    gen += rec[r]
+                    any = any | rec[r]
+                    let q = r + FRONT
+                    for _ in 0..m {
+                        bn[n] = rec[q]
+                        bp[n] = id.to_u32()
+                        let nw = rec[q + 2]
+                        if nap {
+                            bs[2 * n] = done & rec[q + 3]
+                            bs[2 * n + 1] = none & rec[q + 3]
                         }
-                        lo2 += (new - old) * f1[x]
-                        hi2 += (new.rotate_left(32) - old.rotate_left(32)) * f2[x]
-                        q += 3
+                        q += 4
+                        for i in 0..w { bv[n * w + i] = s[i] }
+                        let lo2 = lo
+                        let hi2 = hi
+                        for _ in 0..nw {
+                            let idx = rec[q]
+                            let old = s[idx]
+                            let new = (old & rec[q + 1]) | rec[q + 2]
+                            bv[n * w + idx] = new
+                            if view {
+                                old = old & vm[idx]
+                                new = new & vm[idx]
+                            }
+                            lo2 += (new - old) * f1[idx]
+                            hi2 += (new.rotate_left(32) - old.rotate_left(32)) * f2[idx]
+                            q += 3
+                        }
+                        blo[n] = lo2
+                        bhi[n] = hi2
+                        n += 1
                     }
-                    b.lo[n] = lo2
-                    b.hi[n] = hi2
-                    if i < m { p.n += 1 } else { p.o += 1 }
+                    for _ in 0..o {
+                        cap -= 1
+                        bn[cap] = rec[q]
+                        let nw = rec[q + 2]
+                        q += 4
+                        for i in 0..w { bv[cap * w + i] = s[i] }
+                        for _ in 0..nw {
+                            let idx = rec[q]
+                            bv[cap * w + idx] = (s[idx] & rec[q + 1]) | rec[q + 2]
+                            q += 3
+                        }
+                    }
+                    if nap {
+                        done = done | rec[r + 3]
+                        none = none | rec[r + 4]
+                    }
+                    j += 1
                 }
-                if nap {
-                    p.done = p.done | rec[r + 3]
-                    p.none = p.none | rec[r + 4]
-                }
-                p.j += 1
+                if code != GO_DONE { break }
+                j = 0
+                x = x & (x - 1)
             }
-            p.j = 0
-            p.x = p.x & (p.x - 1)
-            if p.x == 0 { p.g += 1 }
+            if code != GO_DONE { break }
+            g += 1
         }
-        if p.any == 0 && dead { return GO_DEAD }
-        p.any = 0
-        p.g = 0
-        p.id += 1
-        p.gen0 = p.gen
+        if code != GO_DONE { break }
+        if any == 0 && dead {
+            code = GO_DEAD
+            break
+        }
+        any = 0
+        g = 0
+        id += 1
+        p.gen0 = gen
     }
-    GO_DONE
+    p.n = n
+    p.o = bn.len() - cap
+    p.gen = gen
+    p.any = any
+    p.g = g
+    p.x = x
+    p.j = j
+    p.id = id
+    p.done = done
+    p.none = none
+    code
 }
 
 /// The smallest of `g` hashes, with its second half.
