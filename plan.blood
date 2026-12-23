@@ -570,7 +570,65 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, of: Act, kind: u8, n
             return cx.split_and(op.body, f, op.nslots, of, kind, name, mut out)?
         }
     }
+    if x.op == .In && cx.shapes.len() > 0 {
+        let parts = cx.split_in(x, fp)?
+        if parts.len() > 0 {
+            for p in parts { cx.split_and(p, fp, size, of, kind, name, mut out)? }
+            return
+        }
+    }
     out.push(Act { node: n, size, fp, place: of.place, elem: of.elem, from: 0, n: 0, cells: NONE })
+}
+
+/// `x`, which says that something is in a set of functions, records or tuples, entry by entry when its
+/// entries are stored separately; nothing otherwise.
+priv fn Cx.split_in(mut cx: Cx, x: Ir, fp: u64) -> Vec<u32> fails { Stop } {
+    let y = cx.ir[x.b.to_u64()]
+    if y.lvl != 0 || y.fl & (FL_IMPURE | FL_RAND) != 0 { return [] }
+    let s = cx.shape_always(x.a, fp)
+    if s == NONE { return [] }
+    let sh = cx.shapes[s.to_u64()]
+    if sh.leaf || sh.set { return [] }
+    let r = try cx.evals(x.b, fp)
+    let v = match move r {
+        .Ok(v) => v
+        .Err(_) => return []
+    }
+    let k = cx.v.kind(v)
+    if k != O_FCNSET && k != O_RECSET && k != O_PROD { return [] }
+    let o = cx.v.obj(v)
+    let keys = cx.v.obj(sh.proto)
+    let n = sh.n.to_u64()
+    if k == O_FCNSET {
+        if cx.v.canon(cx.v.data[o.at])? != sh.dom { return [] }
+    } else if k == O_RECSET {
+        if o.words.to_u64() != 2 * n { return [] }
+        for i in 0..n { if cx.v.key_at(keys, i) != cx.v.data[o.at + i] { return [] } }
+    } else {
+        if o.words.to_u64() != n { return [] }
+        for i in 0..n { if cx.v.key_at(keys, i) != vint(i.to_i64() + 1) { return [] } }
+    }
+    let out: Vec<u32> = []
+    for i in 0..n {
+        let set = cx.v.data[o.at + if k == O_FCNSET { 1 } else if k == O_RECSET { n + i } else { i }]
+        let f = cx.constant(cx.v.key_at(keys, i))
+        cx.ir.push(Ir { op: .App, lvl: 1, fl: x.fl, a: x.a, b: f, c: 0 })
+        cx.low.push(0)
+        let e = cx.ir.len().to_u32() - 1
+        let t = cx.constant(set)
+        cx.ir.push(Ir { op: .In, lvl: 1, fl: x.fl, a: e, b: t, c: 0 })
+        cx.low.push(0)
+        out.push(cx.ir.len().to_u32() - 1)
+    }
+    out
+}
+
+/// A node for the value `v`.
+priv fn Cx.constant(mut cx: Cx, v: u64) -> u32 {
+    cx.consts.push(v)
+    cx.ir.push(Ir { op: .Const, lvl: 0, fl: 0, a: cx.consts.len().to_u32() - 1, b: 0, c: 0 })
+    cx.low.push(NONE)
+    cx.ir.len().to_u32() - 1
 }
 
 /// Whether `n` is nothing but a tuple of variables, which go into `out`.

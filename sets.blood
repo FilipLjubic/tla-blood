@@ -561,6 +561,12 @@ priv fn Cx.quick_leaf(mut cx: Cx, n: u32, fp: u64) -> u8 {
 
 /// The place that set expression `n` always names, as a shape, or NONE.
 pub fn Cx.place_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
+    let s = cx.shape_always(n, fp)
+    if s != NONE && cx.shapes[s.to_u64()].set { s } else { NONE }
+}
+
+/// The stored value that `n` always names, as a shape, or NONE.
+pub fn Cx.shape_always(mut cx: Cx, n: u32, fp: u64) -> u32 {
     if cx.shapes.len() == 0 { return NONE }
     let old = cx.blind
     let sp = cx.sp
@@ -572,7 +578,7 @@ pub fn Cx.place_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
     cx.peeked = false
     cx.blind = old
     match move r {
-        .Ok(v) => if !bad && cx.is_bits(v) && lazy_kind(v) == 0 { lazy_id(v).to_u32() } else { NONE }
+        .Ok(v) => if !bad && v & 7 == T_LAZY && lazy_kind(v) == 0 { lazy_id(v).to_u32() } else { NONE }
         .Err(_) => {
             cx.sp = sp
             cx.v.tmp.truncate(tmp)
