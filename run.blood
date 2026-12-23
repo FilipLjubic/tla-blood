@@ -111,6 +111,10 @@ pub struct Run {
     record: bool
     pub first: Vec<u32>
     pub to: Vec<u32>
+    has_possible: bool
+    pub possible_hits: Vec<u64>
+    possible_roots: Vec<u64>
+    pub safety: SafetyMon
     pub rep: Report
 }
 
@@ -129,7 +133,8 @@ priv fn Run.new(memo: bool) -> Run {
         s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, outside: false, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
-        view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
+        view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
+        has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), rep: Report.new()
     }
 }
 
@@ -300,6 +305,7 @@ priv fn Cx.forget(mut cx: Cx, mut r: Run) {
     for x in r.croots { roots.push(x) }
     for c in 0..r.checks.len() { roots.push(r.checks[c].root) }
     if r.view_root != 0 { roots.push(r.view_root) }
+    if r.has_possible { for x in r.possible_roots { roots.push(x) } }
     cx.trees.clear(roots)
     r.epoch += 1
     r.k.rec.truncate(1)
@@ -473,7 +479,7 @@ priv fn Run.ask(mut r: Run, i: u32) {
 /// and changed so far as all they do. `moved` tells that they have new numbers.
 priv fn Cx.nap(mut cx: Cx, mut r: Run, lo: u64, hi: u64, moved: bool) {
     let old = r.k.nap
-    r.k.nap = r.memo && cx.plan.view.node == NONE && !r.record && r.insts.len() > 1 && r.p.gen > 2 * r.s.n
+    r.k.nap = r.memo && cx.plan.view.node == NONE && !r.record && !r.has_possible && r.insts.len() > 1 && r.p.gen > 2 * r.s.n
     r.s.nap = r.k.nap
     r.looks0 = []
     r.puts0 = []
@@ -722,6 +728,7 @@ priv fn Cx.note(mut cx: Cx, mut r: Run, i: u64) {
             grown = true
         }
     }
+    if cx.impure { r.checks[i].wide = true }
     if grown && r.learned && !r.checks[i].wide {
         r.stale = true
         r.checks[i].grown += 1
@@ -788,6 +795,7 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
             .Err(_) => { res = 1 }
             .Ok(ok) => {
                 if !beside { cx.note(mut r, i.to_u64()) }
+                if cx.impure { r.checks[i.to_u64()].wide = true }
                 if cx.impure || !cx.settled(r, beside) { res = 1 } else if !ok { return 2 }
             }
         }
@@ -900,8 +908,9 @@ priv fn note_edges(b: Batch, n: u64, mut first: Vec<u32>, mut to: Vec<u32>) {
 priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let first = r.s.n
     let w = r.s.w
-    r.s.take(mut r.b, r.p.n)
-    if r.record { note_edges(r.b, r.p.n, mut r.first, mut r.to) }
+    let n_batch = r.p.n
+    r.s.take(mut r.b, n_batch)
+    if r.record { note_edges(r.b, n_batch, mut r.first, mut r.to) }
     r.p.n = 0
     let i: u64 = 0
     let j: u64 = 0
@@ -915,6 +924,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if !cx.judge(mut r, r.k.needs[(r.b.fresh[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
         j += 1
     }
+    if r.safety.active && !cx.safety_batch(mut r, n_batch)? { return false }
     if r.p.o == 0 { return true }
     let from = r.b.need.len() - r.p.o
     let left: Vec<u64> = Vec.from_fn(r.p.o, { x => r.b.need[from + x] })
@@ -962,7 +972,7 @@ priv fn Cx.compile(mut cx: Cx, mut r: Run, leaf: u32, once: bool, pure: bool, in
     for _ in 1..FRONT { r.k.rec.push(0) }
     let m: u64 = 0
     let o: u64 = 0
-    let care = r.keyed && !r.symmetric || cells != NONE
+    let care = r.keyed && !r.symmetric || cells != NONE || r.has_possible
     let places: Vec<u64> = []
     let outer: Vec<u64> = []
     let p = at + LEAD
@@ -1223,6 +1233,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             r.b.rest[2 * n] = r.p.done & others
             r.b.rest[2 * n + 1] = r.p.none & others
             r.p.n += 1
+            if r.has_possible { cx.note_possible_step(mut r, place)? }
         } else {
             r.outside = true
             for c in list { if r.kinds[c.to_u64()] == INVARIANT && !cx.passes(mut r, c.to_u64(), place)? { return false } }
@@ -1231,6 +1242,55 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
         for c in list { if r.kinds[c.to_u64()] == IMPLIED && !cx.passes(mut r, c.to_u64(), place)? { return false } }
     }
     true
+}
+
+/// Evaluates state-level `_POSSIBLE` predicates on the initial state in `cs`.
+priv fn Cx.note_possible_init(mut cx: Cx, mut r: Run) fails { Stop } {
+    for i in 0..cx.plan.possible.len() {
+        if cx.plan.possible_is_action[i] { continue }
+        if cx.holds(cx.plan.possible[i], r.possible_roots[i], false, r.memo)? {
+            r.possible_hits[i] += 1
+        }
+    }
+}
+
+/// Evaluates `_POSSIBLE` predicates on the transition from `r.p.id` to `r.next` written at `lv[place..]`.
+priv fn Cx.note_possible_step(mut cx: Cx, mut r: Run, place: u64) fails { Stop } {
+    let any_state = false
+    let any_act = false
+    for is_act in cx.plan.possible_is_action {
+        if is_act { any_act = true } else { any_state = true }
+    }
+    cx.visit(mut r, r.p.id)
+    if any_state {
+        if place == INFINITE {
+            cx.enter_next(mut r, false)
+        } else {
+            cx.swap_in(mut r, place + 1, cx.trees.lv[place].to_u64(), false)
+        }
+        for i in 0..cx.plan.possible.len() {
+            if cx.plan.possible_is_action[i] { continue }
+            if cx.holds(cx.plan.possible[i], r.possible_roots[i], false, r.memo)? {
+                r.possible_hits[i] += 1
+            }
+        }
+        if place != INFINITE { cx.swap_out(mut r, place + 1, cx.trees.lv[place].to_u64(), false) }
+    }
+    if any_act {
+        cx.visit(mut r, r.p.id)
+        if place == INFINITE {
+            cx.enter_next(mut r, true)
+        } else {
+            cx.swap_in(mut r, place + 1, cx.trees.lv[place].to_u64(), true)
+        }
+        for i in 0..cx.plan.possible.len() {
+            if !cx.plan.possible_is_action[i] { continue }
+            if cx.holds(cx.plan.possible[i], r.possible_roots[i], true, r.memo)? {
+                r.possible_hits[i] += 1
+            }
+        }
+        if place != INFINITE { cx.swap_out(mut r, place + 1, cx.trees.lv[place].to_u64(), true) }
+    }
 }
 
 /// Whether group `c` holds for the successor in `next`, written at `lv[place..]`.
@@ -1390,7 +1450,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     r.evals[i] += cx.trees.misses - before
     if cx.outgrown(mut r)? { return 1 }
     let pure = !cx.impure
-    let once = !pure || !r.memo || r.direct[i]
+    let once = !pure || !r.memo || r.direct[i] || r.has_possible
     cx.masks(mut r, true)
     let rm = r.rm.clone()
     let a = cx.compile(mut r, leaf, once, pure, i)?
@@ -1402,7 +1462,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         if how != 0 { return how }
         // Cells may have added something that stays.
         if cx.trees.lv.len() == lv1 && r.k.rec.len() == rec1 {
-            cx.trees.lv.truncate(lv0)
+            if !pure || !r.memo || r.direct[i] { cx.trees.lv.truncate(lv0) }
             r.k.rec.truncate(rec0)
         }
         r.p.j += 1
@@ -1469,9 +1529,15 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
         r.k.tcap = Vec.filled(cx.ns, 0)
         r.symmetric = true
     }
-    r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0
+    r.has_possible = cx.plan.possible.len() > 0
+    if r.has_possible {
+        r.possible_hits = Vec.filled(cx.plan.possible.len(), 0)
+        r.possible_roots = Vec.from_fn(cx.plan.possible.len(), { _ => cx.trees.root() })
+    }
+    r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0 || r.has_possible
     r.record = cx.plan.live.len() > 0
     r.s.record = r.record
+    cx.init_safety(mut r)?
     cx.layout(mut r)
     r.s.clear_table(total)
     cx.grows = []
@@ -1555,6 +1621,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         r.s.take(mut r.b, 1)
         new = r.b.fresh.len() > 0
     }
+    if ok && r.has_possible { cx.note_possible_init(mut r)? }
     if !new { return true }
     for c in 0..r.members.len() {
         if r.kinds[c] == INVARIANT && r.k.ok.find(c, r.next) == 0 && !cx.judge(mut r, c, false)? {
@@ -1564,6 +1631,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             return false
         }
     }
+    if r.safety.active && !cx.safety_init(mut r, r.s.n - 1)? { return false }
     true
 }
 
@@ -1577,6 +1645,12 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let expanded: u64 = 0
     let plan: u64 = 1
     r.rep.depth = if r.rep.init_generated > 0 { 1 } else { 0 }
+    if !cx.plan.has_next && hi > 0 {
+        cx.generated = r.p.gen
+        cx.distinct = hi
+        cx.queue = hi
+        return stop(75, "No next state actions defined to generate successor states from.")?
+    }
     while lo < hi {
         cx.level = r.rep.depth
         if r.k.nap {

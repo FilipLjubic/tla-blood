@@ -80,6 +80,7 @@ pub enum I {
     Unch
     SqAct
     AnAct
+    Cdot
     En
     Always
     Event
@@ -246,6 +247,7 @@ pub struct Cfg {
     pub symmetry: u32
     pub view: u32
     pub post: u32
+    pub posts: Vec<u32>
     pub possible: Vec<u32>
     pub deadlock: bool
     pub consts: Vec<ConstVal>
@@ -255,6 +257,6 @@ pub struct Cfg {
 pub fn Cfg.new() -> Cfg {
     Cfg {
         spec: NONE, init: NONE, next: NONE, invs: [], props: [], constraints: [], act_constraints: [], symmetry: NONE,
-        view: NONE, post: NONE, possible: [], deadlock: true, consts: [], op_tables: []
+        view: NONE, post: NONE, posts: [], possible: [], deadlock: true, consts: [], op_tables: []
     }
 }

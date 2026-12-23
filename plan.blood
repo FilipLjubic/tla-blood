@@ -614,6 +614,11 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
             cx.plan.next = move out
             return
         }
+        if a.op == .Event || a.op == .Wf || a.op == .Sf {
+            cx.plan.fair_raw.push(act_of(n, size, fp))
+            return
+        }
+        return stop<()>(75, "TLC cannot handle the temporal formula [](...) in SPECIFICATION.")?
     }
     if x.op == .Wf || x.op == .Sf {
         cx.plan.fair.push(Fair { strong: x.op == .Sf, vars: act_of(x.a, size, fp), act: act_of(x.b, size, fp) })
@@ -622,6 +627,10 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
     if x.op == .If && cx.ir[x.a.to_u64()].lvl == 0 { return cx.spec_part(if cx.evalb(x.a, fp)? { x.b } else { x.c }, fp, size)? }
     if x.op == .Imp && cx.ir[x.a.to_u64()].lvl == 0 {
         if cx.evalb(x.a, fp)? { cx.spec_part(x.b, fp, size)? }
+        return
+    }
+    if x.lvl == 3 {
+        cx.plan.fair_raw.push(act_of(n, size, fp))
         return
     }
     stop<()>(150, "The specification has a part of a form that is not supported")?
@@ -705,6 +714,51 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let (a, _) = cx.root(cx.cfg.symmetry)?
         let v = cx.evalf(a.node, a.fp)?
         cx.plan.symmetry = cx.v.explicit(v)?
+    }
+    let poss = cx.cfg.possible.clone()
+    for i in poss {
+        let (a, _) = cx.root(i)?
+        cx.plan.possible.push(a)
+        cx.plan.possible_names.push(i)
+        cx.plan.possible_is_action.push(cx.ir[a.node.to_u64()].lvl == 2)
+    }
+}
+
+/// Evaluates postconditions and checks that every `_POSSIBLE` predicate was hit.
+pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
+    if r.rep.rc != 0 { return }
+    cx.level = r.rep.depth
+    let posts = cx.cfg.posts.clone()
+    for p in posts {
+        let (a, _) = cx.root(p)?
+        let name = cx.name(p)
+        cx.fresh_eval()
+        let res = try cx.evalb(a.node, a.fp)
+        match move res {
+            .Ok(ok) => {
+                if !ok {
+                    r.rep.rc = 10
+                    r.rep.status = "assumption"
+                    r.rep.msg = "Postcondition $name is false."
+                    return
+                }
+            }
+            .Err(e) => {
+                r.rep.rc = if e.rc == 14 { 14 } else { 10 }
+                r.rep.status = if e.rc == 14 { "assertion" } else { "assumption" }
+                r.rep.msg = "Evaluating postcondition $name failed.\n${e.msg}"
+                return
+            }
+        }
+    }
+    for i in 0..cx.plan.possible.len() {
+        if r.possible_hits[i] == 0 {
+            let name = cx.name(cx.plan.possible_names[i])
+            r.rep.rc = 10
+            r.rep.status = "assumption"
+            r.rep.msg = "The _POSSIBLE predicate $name was never satisfied."
+            return
+        }
     }
 }
 
