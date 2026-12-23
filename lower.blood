@@ -339,14 +339,51 @@ pub fn Cx.at(cx: Cx, n: u32) -> str {
 
 // ---------------------------------------------------------------- modules
 
-/// Module `name` as seen from module `from`: a nested one first, then a file.
-priv fn Cx.find_module(cx: Cx, from: u32, name: u32) -> u32 fails { Stop } {
-    for u in cx.ast.modules[from.to_u64()].units {
-        if u is .Module(id) {
-            if cx.ast.modules[id.to_u64()].name == name { return id }
+/// Index of nested module `sub` inside `outer`'s units, or NONE.
+priv fn Cx.nested_pos(cx: Cx, outer: u32, sub: u32) -> u32 {
+    let units = cx.ast.modules[outer.to_u64()].units
+    for i in 0..units.len() {
+        if units[i] is .Module(id) { if id == sub { return i.to_u32() } }
+    }
+    NONE
+}
+
+/// True when `name` is declared as a definition or constant/variable before unit index `before`.
+priv fn Cx.defined_before(cx: Cx, mod_id: u32, name: u32, before: u32) -> bool {
+    let m = cx.ast.modules[mod_id.to_u64()]
+    for c in m.constants { if c.name == name { return true } }
+    for x in m.variables { if x == name { return true } }
+    let limit = before.to_u64()
+    if limit > m.units.len() { limit = m.units.len() }
+    for i in 0..limit {
+        match m.units[i] {
+            .Def(d) => { if cx.ast.defs[d.to_u64()].name == name { return true } }
+            .Inst { .. } => { return true }
+            _ => {}
         }
     }
-    if cx.mods.get_cloned(name) is .Some(id) { return id }
+    false
+}
+
+/// Module `name` as seen from module `from` (in context `from_ctx`, enclosed by `outer`): nested first,
+/// then enclosing modules' nested modules, then files. Returns `(module_id, enclosing_ctx)`.
+priv fn Cx.find_module(cx: Cx, from: u32, from_ctx: u32, outer: u32, name: u32) -> (u32, u32) fails { Stop } {
+    for u in cx.ast.modules[from.to_u64()].units {
+        if u is .Module(id) {
+            if cx.ast.modules[id.to_u64()].name == name { return (id, from_ctx) }
+        }
+    }
+    let at = outer
+    while at != NONE {
+        let pm = cx.ctxs[at.to_u64()].module
+        for u in cx.ast.modules[pm.to_u64()].units {
+            if u is .Module(id) {
+                if cx.ast.modules[id.to_u64()].name == name { return (id, at) }
+            }
+        }
+        at = cx.ctxs[at.to_u64()].outer
+    }
+    if cx.mods.get_cloned(name) is .Some(id) { return (id, NONE) }
     stop(150, "Cannot find module ${cx.name(name)}")?
 }
 
@@ -359,16 +396,17 @@ pub fn Cx.new_inst(mut cx: Cx, move with: Vec<Subst>, ctx: u32, scope: u32, root
 /// The context of `module` inside instantiation `inst`, set up on first use.
 pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { Stop } {
     if cx.insts[inst.to_u64()].mods.get_cloned(module) is .Some(c) { return c }
+    let pos = if outer != NONE { cx.nested_pos(cx.ctxs[outer.to_u64()].module, module) } else { NONE }
     let id = cx.ctxs.len().to_u32()
-    cx.ctxs.push(Ctx { module, inst, outer, map: Map.new(), exts: [], locals: Map.new() })
+    cx.ctxs.push(Ctx { module, inst, outer, pos, map: Map.new(), exts: [], locals: Map.new() })
     cx.insts[inst.to_u64()].mods.insert(module, id)
     let mname = cx.name(cx.ast.modules[module.to_u64()].name)
     let own = cx.own_modules.get_cloned(module) ?? false
     let exts = cx.ast.modules[module.to_u64()].extends.clone()
     for e in exts {
         if is_std_module(cx.v.names.text(e)) { continue }
-        let m = cx.find_module(module, e)?
-        let c = cx.ctx_of(inst, m, outer)?
+        let (m, m_outer) = cx.find_module(module, id, outer, e)?
+        let c = cx.ctx_of(inst, m, m_outer)?
         cx.ctxs[id.to_u64()].exts.push(c)
     }
     let root = cx.insts[inst.to_u64()].root
@@ -412,9 +450,9 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
                 let with = cx.ast.insts[i.to_u64()].with.clone()
                 let mod = cx.ast.insts[i.to_u64()].module
                 if is_std_module(cx.v.names.text(mod)) { continue }
-                let m = cx.find_module(module, mod)?
+                let (m, m_outer) = cx.find_module(module, id, outer, mod)?
                 let inner = cx.new_inst(move with, id, NONE, false)
-                let c = cx.ctx_of(inner, m, if cx.is_nested(module, m) { id } else { NONE })?
+                let c = cx.ctx_of(inner, m, m_outer)?
                 cx.ctxs[id.to_u64()].exts.push(c)
             }
             .Assume(body) => { if root { cx.assumes.push((id, body)) } }
@@ -988,12 +1026,16 @@ priv fn Cx.native_op(mut cx: Cx, t: (F, u32, u32)) -> u32 {
 
 /// Finds a name in a context: its own names, then what it extends, then the enclosing module.
 pub fn Cx.find(cx: Cx, ctx: u32, name: u32, outside: bool) -> Option<Bind> {
+    cx.find_before(ctx, name, outside, NONE)
+}
+
+priv fn Cx.find_before(cx: Cx, ctx: u32, name: u32, outside: bool, before: u32) -> Option<Bind> {
     let c = cx.ctxs[ctx.to_u64()]
     if c.map.get_cloned(name) is .Some(b) {
-        if !outside || !c.locals.contains(name) { return .Some(b) }
+        if (!outside || !c.locals.contains(name)) && (before == NONE || cx.defined_before(c.module, name, before)) { return .Some(b) }
     }
-    for e in c.exts { if cx.find(e, name, true) is .Some(b) { return .Some(b) } }
-    if c.outer != NONE && !outside { return cx.find(c.outer, name, false) }
+    for e in c.exts { if cx.find_before(e, name, true, NONE) is .Some(b) { return .Some(b) } }
+    if c.outer != NONE && !outside { return cx.find_before(c.outer, name, false, c.pos) }
     .None
 }
 
@@ -2258,8 +2300,8 @@ pub fn Cx.enter_instance(mut cx: Cx, m: u32, args: Vec<Arg>) -> u32 fails { Stop
     let mi = cx.minsts[m.to_u64()]
     let d = cx.ast.defs[mi.def.to_u64()].inst
     let module = cx.ctxs[mi.ctx.to_u64()].module
-    let target = cx.find_module(module, cx.ast.insts[d.to_u64()].module)?
-    let outer = if cx.is_nested(module, target) { mi.ctx } else { NONE }
+    let outer0 = cx.ctxs[mi.ctx.to_u64()].outer
+    let (target, outer) = cx.find_module(module, mi.ctx, outer0, cx.ast.insts[d.to_u64()].module)?
     if mi.made != NONE { return cx.ctx_of(mi.made, target, outer)? }
     let s = mi.scope
     let params = cx.ast.defs[mi.def.to_u64()].params.clone()

@@ -168,6 +168,8 @@ pub struct Ctx {
     pub module: u32
     pub inst: u32
     pub outer: u32
+    /// Position of a nested module inside `outer`'s units, or NONE.
+    pub pos: u32
     /// Contexts whose exported names are visible here.
     pub exts: Vec<u32>
     pub map: Map<u32, Bind>
