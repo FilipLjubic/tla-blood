@@ -89,6 +89,8 @@ pub struct Run {
     /// State whose codes are in `cs`.
     cur: u64
     pair: bool
+    /// Room for the sums of hash terms, see `sum_up`.
+    orb: Vec<u64>
     keyed: bool
     symmetric: bool
     fresh: u64
@@ -122,7 +124,7 @@ priv fn Run.new(memo: bool) -> Run {
             w: 1, go: Spots.new(true), ok: Spots.new(true), part: Spots.new(true), nv: 0, gword: [], gshift: [], gmask: [], gbase: [], disp: [], lists: [0], rec: [0], nap: false, bit: [], mask: [], from: 0, needs: [0, 0], viewed: false, vm: [], f1: [], f2: [], g: 0,
             orbit: [], terms: [], tbase: [], tcap: [], bitted: [], sslot: []
         },
-        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
+        s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, x: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 }, orb: [], memo, insts: [], roots: [], evals: [], split: [], direct: [], looks: [], puts: [], looks0: [], puts0: [], cells: [], croots: [], cfrom: Map.new(), ckeep: [], cput: [],
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
@@ -185,6 +187,7 @@ priv fn Cx.layout(mut cx: Cx, mut r: Run) {
         }
     }
     r.b = Batch.new(1024, w)
+    r.p.summed = 0
     r.next = Vec.filled(w, 0)
     r.rm = Vec.filled(w, 0)
     r.ckeep = Vec.filled(w, 0)
@@ -1148,6 +1151,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
     for i in 0..m + o {
         let need = r.k.rec[q]
         let others = r.k.rec[q + 3]
+        let turn: u64 = 0
         for j in 0..r.s.w { r.next[j] = r.s.data[base + j] }
         let place: u64 = 0
         if one {
@@ -1163,7 +1167,10 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
                 r.next[x] = r.next[x] & r.k.rec[q + 1] | r.k.rec[q + 2]
                 q += 3
             }
-            if r.symmetric { q += 1 + r.k.rec[q] + 2 * r.sym.count }
+            if r.symmetric {
+                turn = q
+                q += 1 + r.k.rec[q] + 2 * r.sym.count
+            }
         }
         if cells {
             place = INFINITE
@@ -1190,7 +1197,10 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             if r.kinds[c.to_u64()] == ACT_CONSTRAINT || r.kinds[c.to_u64()] == CONSTRAINT { ok = cx.passes(mut r, c.to_u64(), place)? }
         }
         if ok {
-            let (lo, hi) = if r.keyed { cx.key(mut r, place)? } else if r.s.exact { (0u64, 0u64) } else { r.hash_next() }
+            let (lo, hi) = if turn != 0 && !cells {
+                if r.p.summed != r.p.id + 1 { sum_up(r.k, r.s.data[base..base + r.s.w], mut r.p, mut r.orb) }
+                turned(r.k, r.s.data[base..base + r.s.w], turn, mut r.orb)
+            } else if r.keyed { cx.key(mut r, place)? } else if r.s.exact { (0u64, 0u64) } else { r.hash_next() }
             let n = r.p.n
             for j in 0..r.s.w { r.b.v[n * r.s.w + j] = r.next[j] }
             r.b.lo[n] = lo
@@ -1541,7 +1551,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let lo: u64 = 0
     let hi = r.s.n
-    let orbit: Vec<u64> = Vec.filled(4 * r.sym.count + 1, 0)
+    r.orb = Vec.filled(4 * r.sym.count + 1, 0)
     let mark: u64 = 1
     let since: u64 = 0
     let expanded: u64 = 0
@@ -1556,7 +1566,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         r.p.id = lo
         r.p.end = if mark > lo && mark < hi { mark } else { hi }
         loop {
-            let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut orbit) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b) } else {
+            let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut r.orb) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b) } else {
                 gen_n(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b)
             }
             if code == GO_DONE {

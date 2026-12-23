@@ -256,6 +256,8 @@ pub struct Pos {
     /// Instances whose only successor of the current state is known or in the batch, and those that have none.
     pub done: u64
     pub none: u64
+    /// One more than the state whose sums of hash terms are at hand, under symmetry.
+    pub summed: u64
 }
 
 /// Words of a compiled leaf before its successors.
@@ -565,17 +567,12 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
     let disp = k.disp.view_of()
     let lists = k.lists.view_of()
     let rec = k.rec.view_of()
-    let terms = k.terms.view_of()
-    let tbase = k.tbase.view_of()
-    let sslot = k.sslot.view_of()
-    let bitted = k.bitted.view_of()
     let ng = gs.len()
     let cap = b.need.len()
     let g2 = 2 * k.g
     while p.id < p.end {
         let base = p.id * w
         let s = data[base..base + w]
-        let ready = false
         if nap { wake(k, mut p) }
         while p.g < ng {
             let g = p.g
@@ -600,25 +597,7 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
                 if p.n + p.o + m + o > cap { return GO_FULL }
                 p.gen += rec[r]
                 p.any = p.any | rec[r]
-                if m > 0 && !ready {
-                    ready = true
-                    for i in 0..g2 { h[i] = 0 }
-                    for x in 0..sslot.len() {
-                        let y = sslot[x]
-                        let c = (s[y >> 32] >> ((y >> 8) & 0xff)) & ((1u64 << (y & 0xff)) - 1)
-                        let from = tbase[x]
-                        if bitted[x] {
-                            while c != 0 {
-                                let t = terms[from + g2 * c.trailing_zeros()..from + g2 * c.trailing_zeros() + g2]
-                                for i in 0..g2 { h[i] += t[i] }
-                                c = c & (c - 1)
-                            }
-                            continue
-                        }
-                        let t = terms[from + g2 * c..from + g2 * c + g2]
-                        for i in 0..g2 { h[i] += t[i] }
-                    }
-                }
+                if m > 0 && p.summed != p.id + 1 { sum_up(k, s, mut p, mut h) }
                 let q = r + FRONT
                 for i in 0..m + o {
                     let n = if i < m { p.n } else { cap - 1 - p.o }
@@ -636,35 +615,12 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
                         b.v[n * w + x] = (s[x] & rec[q + 1]) | rec[q + 2]
                         q += 3
                     }
-                    let un = rec[q]
-                    let from = q + 1 + un
-                    if un == 0 {
-                        let (lo, hi) = least_sum(h, rec[from..from + g2], k.g)
-                        b.lo[n] = lo
-                        b.hi[n] = hi
-                    } else {
-                        for x in 0..g2 { h[g2 + x] = rec[from + x] }
-                        for u in 0..un {
-                            let slot = rec[q + 1 + u] & 0xffff_ffff
-                            let z = sslot[slot]
-                            let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
-                            if !bitted[slot] {
-                                let t = terms[tbase[slot] + g2 * c..tbase[slot] + g2 * c + g2]
-                                for x in 0..g2 { h[g2 + x] -= t[x] }
-                                continue
-                            }
-                            c = c & (rec[q + 1 + u] >> 32)
-                            while c != 0 {
-                                let t = terms[tbase[slot] + g2 * c.trailing_zeros()..tbase[slot] + g2 * c.trailing_zeros() + g2]
-                                for x in 0..g2 { h[g2 + x] -= t[x] }
-                                c = c & (c - 1)
-                            }
-                        }
-                        let (lo, hi) = least_sum(h, h[g2..2 * g2], k.g)
+                    if i < m {
+                        let (lo, hi) = turned(k, s, q, mut h)
                         b.lo[n] = lo
                         b.hi[n] = hi
                     }
-                    q = from + g2
+                    q += 1 + rec[q] + g2
                     if i < m { p.n += 1 } else { p.o += 1 }
                 }
                 if nap {
@@ -684,6 +640,65 @@ pub fn gen_sym(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch, mut h
         p.gen0 = p.gen
     }
     GO_DONE
+}
+
+/// Adds up in `h` what the slots of state `s` give the hash of each permuted form.
+@inline(always)
+@overflow(wrap)
+pub fn sum_up(k: Kern, s: [u64], mut p: Pos, mut h: [u64]) {
+    let terms = k.terms.view_of()
+    let tbase = k.tbase.view_of()
+    let sslot = k.sslot.view_of()
+    let bitted = k.bitted.view_of()
+    let g2 = 2 * k.g
+    p.summed = p.id + 1
+    for i in 0..g2 { h[i] = 0 }
+    for x in 0..sslot.len() {
+        let y = sslot[x]
+        let c = (s[y >> 32] >> ((y >> 8) & 0xff)) & ((1u64 << (y & 0xff)) - 1)
+        let from = tbase[x]
+        if bitted[x] {
+            while c != 0 {
+                let t = terms[from + g2 * c.trailing_zeros()..from + g2 * c.trailing_zeros() + g2]
+                for i in 0..g2 { h[i] += t[i] }
+                c = c & (c - 1)
+            }
+            continue
+        }
+        let t = terms[from + g2 * c..from + g2 * c + g2]
+        for i in 0..g2 { h[i] += t[i] }
+    }
+}
+
+/// Key of the successor of `s` whose slots to take out and sums to add are at `rec[q]`, given `sum_up`.
+@inline(always)
+@overflow(wrap)
+pub fn turned(k: Kern, s: [u64], q: u64, mut h: [u64]) -> (u64, u64) {
+    let rec = k.rec.view_of()
+    let g2 = 2 * k.g
+    let un = rec[q]
+    let from = q + 1 + un
+    if un == 0 { return least_sum(h, rec[from..from + g2], k.g) }
+    let terms = k.terms.view_of()
+    let tbase = k.tbase.view_of()
+    for x in 0..g2 { h[g2 + x] = rec[from + x] }
+    for u in 0..un {
+        let slot = rec[q + 1 + u] & 0xffff_ffff
+        let z = k.sslot[slot]
+        let c = (s[z >> 32] >> ((z >> 8) & 0xff)) & ((1u64 << (z & 0xff)) - 1)
+        if !k.bitted[slot] {
+            let t = terms[tbase[slot] + g2 * c..tbase[slot] + g2 * c + g2]
+            for x in 0..g2 { h[g2 + x] -= t[x] }
+            continue
+        }
+        c = c & (rec[q + 1 + u] >> 32)
+        while c != 0 {
+            let t = terms[tbase[slot] + g2 * c.trailing_zeros()..tbase[slot] + g2 * c.trailing_zeros() + g2]
+            for x in 0..g2 { h[g2 + x] -= t[x] }
+            c = c & (c - 1)
+        }
+    }
+    least_sum(h, h[g2..2 * g2], k.g)
 }
 
 /// `least` of the sums of two rows of hashes.
