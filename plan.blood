@@ -786,6 +786,7 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
 pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     if r.rep.rc != 0 { return }
     cx.level = r.rep.depth
+    cx.over = true
     if cx.plan.possible.len() > 0 { cx.publish_possible(r.possible_hits)? }
     let posts = cx.cfg.posts.clone()
     for p in posts {

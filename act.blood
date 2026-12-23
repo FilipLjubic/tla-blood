@@ -20,6 +20,7 @@ priv fn Cx.run_cont(mut cx: Cx, k: u32) -> bool fails { Stop } {
         return cx.run_cont(c.next)?
     }
     if c.item == CELLS_ITEM { return cx.assign(c.node.to_u64(), lazy(0, cx.var_shape[c.node.to_u64()]), c.next)? }
+    if c.item == BACK_ITEM { return cx.back_in(c.node.to_u64(), c.next, false)? }
     if cx.left == 0 { return if (if k != NONE && cx.conts[k.to_u64()].tree != 0 { cx.known_rest(k)? } else { cx.rest_holds(k)? }) { cx.emit()? } else { false } }
     if c.node & CHANGED != 0 {
         if cx.unchanged(c.node & 0x7fff_ffff, c.fp)? { return false }
@@ -130,6 +131,7 @@ priv fn Cx.rest_holds(mut cx: Cx, k: u32) -> bool fails { Stop } {
             i = c.next
             continue
         }
+        if c.item == BACK_ITEM { return cx.back_in(c.node.to_u64(), c.next, true)? }
         let ok = if c.node & CHANGED != 0 { !cx.unchanged(c.node & 0x7fff_ffff, c.fp)? } else if c.item == UNCHANGED_ITEM { cx.unchanged(c.node, c.fp)? } else if c.item != NONE {
             cx.all_from(c.node, c.fp, c.item)?
         } else { cx.evalb(c.node, c.fp)? }
@@ -226,6 +228,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             r
         }
         .All => {
+            if !cx.init && x.lvl <= 1 && !cx.may_fork(n, x.c) { return cx.guard(n, fp, k)? }
             let plain = cx.bound()
             let r = cx.act_all(n, fp, 0, k)?
             cx.tests.plain = plain
@@ -367,6 +370,14 @@ pub fn Cx.forks(cx: Cx, n: u32, mut seen: Vec<u32>) -> bool {
     }
 }
 
+/// `forks` of the body `body` of node `n`, remembered.
+priv fn Cx.may_fork(mut cx: Cx, n: u32, body: u32) -> bool {
+    let at = n.to_u64()
+    while cx.forked.len() <= at { cx.forked.push(0) }
+    if cx.forked[at] == 0 { cx.forked[at] = if cx.forks(body, mut []) { 2 } else { 1 } }
+    cx.forked[at] == 2
+}
+
 priv fn Cx.op_forks(mut cx: Cx, o: u32) -> bool {
     if cx.forking.get_cloned(o) is .Some(b) { return b }
     let b = cx.forks(cx.ops[o.to_u64()].body, mut [o])
@@ -374,76 +385,105 @@ priv fn Cx.op_forks(mut cx: Cx, o: u32) -> bool {
     b
 }
 
-/// Action composition `lhs \cdot rhs`: finds complete intermediate states `u` satisfying `lhs(s, u)`,
-/// then runs `rhs(u, t)` for each `u`.
-priv fn Cx.act_cdot(mut cx: Cx, lhs: u32, rhs: u32, fp: u64, k: u32) -> bool fails { Stop } {
-    cx.impure = true
+/// The values of all variables in the states that `a` leads to from the current one, state by state.
+priv fn Cx.midway(mut cx: Cx, a: u32, fp: u64) -> Vec<u64> fails { Stop } {
     let nv = cx.vars.len()
-    let old_inits = std.mem.replace(mut cx.inits, [])
-    let old_nxt = std.mem.replace(mut cx.nxt, Vec.filled(nv, UNDEF))
-    let old_conts = std.mem.replace(mut cx.conts, [])
-    let (old_left, old_sink, old_init, old_primed, old_given) = (cx.left, cx.sink, cx.init, cx.primed, cx.given)
+    let inits = std.mem.replace(mut cx.inits, [])
+    let nxt = std.mem.replace(mut cx.nxt, Vec.filled(nv, UNDEF))
+    let (left, sink, init, primed, given, within) = (cx.left, cx.sink, cx.init, cx.primed, cx.given, cx.within)
+    let plain = cx.bound()
     cx.left = nv
     cx.sink = SINK_INIT
     cx.init = false
     cx.primed = false
     cx.given = false
-    let r_lhs = try cx.act(lhs, fp, NONE)
-    let mids = std.mem.replace(mut cx.inits, old_inits)
-    cx.nxt = move old_nxt
-    cx.conts = move old_conts
-    cx.left = old_left
-    cx.sink = old_sink
-    cx.init = old_init
-    cx.primed = old_primed
-    cx.given = old_given
-    let _ = r_lhs?
-    let count = if nv == 0 { 0 } else { mids.len() / nv }
-    if count == 0 { return false }
-    let old_cs = cx.cs.clone()
-    let old_w = cx.w.clone()
-    let old_wstart = cx.wstart
-    let old_wpos = cx.wpos.clone()
-    for m in 0..count {
-        cx.w.clear()
-        cx.wstart = 0
-        for i in 0..nv {
-            let wr = try cx.write(cx.var_shape[i], mids[m * nv + i])
-            match move wr {
-                .Ok(()) => {}
-                .Err(e) => {
-                    cx.cs = move old_cs
-                    cx.w = move old_w
-                    cx.wstart = old_wstart
-                    cx.wpos = move old_wpos
-                    fail Stop { rc: e.rc, msg: e.msg.clone() }
-                }
-            }
+    let r = try cx.act(a, fp, NONE)
+    let found = std.mem.replace(mut cx.inits, move inits)
+    cx.nxt = move nxt
+    cx.left = left
+    cx.sink = sink
+    cx.init = init
+    cx.primed = primed
+    cx.given = given
+    cx.within = within
+    cx.tests.plain = plain
+    let _ = r?
+    found
+}
+
+/// Makes `vals`, found from the current state, the current state; answers what `step_out` needs.
+priv fn Cx.step_in(mut cx: Cx, vals: [u64]) -> Mid fails { Stop } {
+    let old = Mid { cs: cx.cs.clone(), prior: cx.prior.clone(), within: cx.within }
+    if cx.var_shape.len() == 0 {
+        for i in 0..vals.len() { cx.prior[i] = vals[i] }
+    } else {
+        let (w, start) = (cx.w.len(), cx.wstart)
+        cx.wstart = w
+        for i in 0..vals.len() { cx.write(cx.var_shape[i], vals[i])? }
+        for i in w..cx.w.len() {
+            let (slot, keep, set) = cx.w[i]
+            let c = 3 * slot.to_u64()
+            cx.cs[c] = cx.cs[c] & keep | set
         }
-        let enc_w = std.mem.replace(mut cx.w, old_w.clone())
-        cx.wstart = old_wstart
-        cx.wpos = old_wpos.clone()
-        for i in 0..cx.ns { cx.cs[3 * i] = 0 }
-        for p in enc_w { cx.cs[3 * p.0.to_u64()] = cx.cs[3 * p.0.to_u64()] & p.1 | p.2 }
-        cx.moved_on()
-        let r_rhs = try cx.act(rhs, fp, k)
-        cx.moved_on()
-        old_w = cx.w.clone()
-        old_wstart = cx.wstart
-        old_wpos = cx.wpos.clone()
-        match move r_rhs {
-            .Ok(true) => {
-                cx.cs = move old_cs
-                return true
-            }
-            .Ok(false) => {}
-            .Err(e) => {
-                cx.cs = move old_cs
-                fail Stop { rc: e.rc, msg: e.msg.clone() }
-            }
-        }
+        cx.w.truncate(w)
+        cx.wstart = start
     }
-    cx.cs = move old_cs
+    cx.within = true
+    cx.moved_on()
+    old
+}
+
+priv fn Cx.step_out(mut cx: Cx, move old: Mid) -> Mid {
+    let m = Mid { cs: std.mem.replace(mut cx.cs, old.cs.clone()), prior: std.mem.replace(mut cx.prior, old.prior.clone()), within: cx.within }
+    cx.within = old.within
+    cx.moved_on()
+    m
+}
+
+/// `a \cdot b`: from each state that `a` leads to, everything that `b` leads to. What follows is about the
+/// state it all started from again.
+priv fn Cx.act_cdot(mut cx: Cx, a: u32, b: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    cx.impure = true
+    let nv = cx.vars.len()
+    let mids = cx.midway(a, fp)?
+    let len = cx.conts.len()
+    if nv == 0 { return false }
+    if cx.sink == SINK_NEXT { cx.ghosts += mids.len() / nv }
+    for m in 0..mids.len() / nv {
+        let old = cx.step_in(mids[m * nv..(m + 1) * nv])?
+        cx.mids.push(old)
+        cx.conts.push(Cont { node: cx.mids.len().to_u32() - 1, next: k, fp, item: BACK_ITEM, tree: 0 })
+        let r = try cx.act(b, fp, cx.conts.len().to_u32() - 1)
+        cx.conts.truncate(len)
+        let top = cx.mids.len() - 1
+        let back = std.mem.replace(mut cx.mids[top], Mid { cs: [], prior: [], within: false })
+        cx.mids.truncate(top)
+        let _ = cx.step_out(move back)
+        if r? { return true }
+    }
+    false
+}
+
+/// Runs what follows a composition in the state that it started from, number `m` of those.
+priv fn Cx.back_in(mut cx: Cx, m: u64, k: u32, settled: bool) -> bool fails { Stop } {
+    let mid = cx.step_out(Mid { cs: cx.mids[m].cs.clone(), prior: cx.mids[m].prior.clone(), within: cx.mids[m].within })
+    let r = if settled { try cx.rest_holds(k) } else { try cx.run_cont(k) }
+    let _ = cx.step_out(move mid)
+    r?
+}
+
+/// Whether the step to the given next state is `a \cdot b`.
+pub fn Cx.composed(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
+    cx.impure = true
+    let nv = cx.vars.len()
+    let mids = cx.midway(a, fp)?
+    if nv == 0 { return false }
+    for m in 0..mids.len() / nv {
+        let old = cx.step_in(mids[m * nv..(m + 1) * nv])?
+        let r = try cx.evalb(b, fp)
+        let _ = cx.step_out(move old)
+        if r? { return true }
+    }
     false
 }
 
@@ -591,7 +631,7 @@ priv fn Cx.guard(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
 }
 
 priv fn Cx.assign(mut cx: Cx, v: u64, x: u64, k: u32) -> bool fails { Stop } {
-    let y = if cx.init && x & 7 >= T_OBJ { cx.canon(x)? } else { x }
+    let y = if (cx.init || cx.within) && x & 7 >= T_OBJ { cx.canon(x)? } else { x }
     if y & 7 >= T_OP {
         let vname = if v < cx.vars.len() { cx.name(cx.vars[v]) } else { "a variable" }
         return err("The value of $vname is not a value")?
@@ -756,6 +796,9 @@ pub const BIND_ITEM: u32 = 0xffff_fffd
 
 /// A continuation that stands for assigning variable `node`, whose entries are worked out elsewhere.
 pub const CELLS_ITEM: u32 = 0xffff_fffc
+
+/// What comes after this one is about state number `node` of `mids` again.
+priv const BACK_ITEM: u32 = 0xffff_fffb
 
 /// Finds the successors for action `a`.
 pub fn Cx.act_all_ways(mut cx: Cx, a: Act) fails { Stop } {

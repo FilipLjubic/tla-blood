@@ -209,6 +209,7 @@ pub fn Cx.fresh_eval(mut cx: Cx) {
     cx.impure = false
     cx.nested = 0
     cx.pins.clear()
+    cx.v.rec_gen += 1
 }
 
 /// The successors of the state in `cs` by action `a`, as a leaf; what they depend on is in `log`.
@@ -225,6 +226,9 @@ pub fn Cx.act_leaf(mut cx: Cx, a: Act, root: u64, memo: bool) -> u32 fails { Sto
     cx.out.clear()
     cx.sink = SINK_NEXT
     cx.given = false
+    cx.within = false
+    cx.ghosts = 0
+    cx.mids.clear()
     // An error may have left some of them assigned.
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
     cx.left = cx.nxt.len()

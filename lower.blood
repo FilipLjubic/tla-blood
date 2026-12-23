@@ -424,6 +424,16 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
     id
 }
 
+/// Whether module `m` or one that it extends declares constants or variables.
+priv fn Cx.has_params(mut cx: Cx, m: u32) -> bool {
+    if cx.ast.modules[m.to_u64()].constants.len() + cx.ast.modules[m.to_u64()].variables.len() > 0 { return true }
+    for e in cx.ast.modules[m.to_u64()].extends.clone() {
+        if is_std_module(cx.v.names.text(e)) { continue }
+        for i in 0..cx.ast.modules.len() { if cx.ast.modules[i].name == e && cx.has_params(i.to_u32()) { return true } }
+    }
+    false
+}
+
 priv fn Cx.is_nested(cx: Cx, outer: u32, m: u32) -> bool {
     for u in cx.ast.modules[outer.to_u64()].units { if u is .Module(id) { if id == m { return true } } }
     false
@@ -1796,7 +1806,7 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
         b = cx.ir[body.to_u64()]
     }
     if b.fl & FL_FOLD != 0 { cx.wrap(body) }
-    if op.nparams == 0 && op.scope == NONE && cx.ir[body.to_u64()].op == .Memo && cx.insts[cx.ctxs[op.ctx.to_u64()].inst.to_u64()].root { cx.ir[body.to_u64()].c = 1 }
+    if op.nparams == 0 && op.scope == NONE && cx.ir[body.to_u64()].op == .Memo && (cx.insts[cx.ctxs[op.ctx.to_u64()].inst.to_u64()].root || !cx.has_params(cx.ctxs[op.ctx.to_u64()].module)) { cx.ir[body.to_u64()].c = 1 }
     cx.ops[o.to_u64()].body = body
     cx.ops[o.to_u64()].nslots = cx.nslots
     cx.ops[o.to_u64()].lvl = b.lvl

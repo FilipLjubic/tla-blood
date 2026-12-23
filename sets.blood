@@ -235,7 +235,7 @@ pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
                 let id = ord[i]
                 let ch = id / 31
                 let sh = id - ch * 31
-                if (ws[ch.to_u64()] >> sh) & 1 != 0 { cx.v.tmp.push(vals[id.to_u64()]) }
+                if ch.to_u64() < nslots && (ws[ch.to_u64()] >> sh) & 1 != 0 { cx.v.tmp.push(vals[id.to_u64()]) }
             }
         }
         let r = cx.v.mk_sorted_set(base)
@@ -254,7 +254,7 @@ pub fn Cx.set_there(mut cx: Cx, p: u64, part: u64) -> u64 {
         let id = ord[i]
         let ch = id / 31
         let sh = id - ch * 31
-        if (cs[3 * slots[ch.to_u64()].to_u64() + part] >> sh) & 1 != 0 {
+        if ch.to_u64() < nslots && (cs[3 * slots[ch.to_u64()].to_u64() + part] >> sh) & 1 != 0 {
             cx.v.tmp.push(vals[id.to_u64()])
         }
     }

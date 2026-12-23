@@ -896,7 +896,7 @@ priv fn Cx.named_values(mut cx: Cx, names: [str], vals: [u64]) -> u64 fails { St
 priv fn Cx.tlc_get(mut cx: Cx, k: u64) -> u64 fails { Stop } {
     if k & 7 == T_STR {
         let n: str = cx.v.str_text(k).to_owned()
-        if n == "level" { return vint(cx.level.to_i64() + if cx.primed { 1 } else { 0 }) }
+        if n == "level" { return vint(if cx.over { 0 } else { cx.level.to_i64() + if cx.primed { 1 } else { 0 } }) }
         if n == "distinct" { return vint(cx.distinct.to_i64()) }
         if n == "generated" { return vint(cx.generated.to_i64()) }
         if n == "queue" { return vint(cx.queue.to_i64()) }

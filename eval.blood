@@ -1997,6 +1997,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             vbool(r == want)
         }
         .En => vbool(cx.enabled(x.a, fp)?)
+        .Cdot => vbool(cx.composed(x.a, x.b, fp)?)
         .FcnOp => {
             let s = cx.evals(x.b, fp)?
             let d = cx.v.explicit(s)?
@@ -2219,10 +2220,6 @@ priv fn Cx.call_rec_r(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 {
         cx.v.rec_flags = flags
         cx.v.rec_gen += 1
         cx.v.rec_max_link = 0
-        if cx.v.rec_gen == 0 {
-            cx.v.rec_gen = 1
-            for i in 0..cx.v.rec_cache.len() { cx.v.rec_cache[i].gen = 0 }
-        }
     }
     if cx.v.rec_reads_gen != cx.v.rec_gen {
         cx.v.rec_reads.clear()
@@ -2465,6 +2462,7 @@ priv fn Cx.memo_add(mut cx: Cx, h: u64, id: u32) {
 /// Calls a closure with values (or thunks) as arguments.
 pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
     if f & 7 != T_OP { return err("Expected an operator but got ${cx.show(f)}")? }
+    if cx.ops[f >> 35].nparams.to_u64() != args.len() { return err("The operator argument expects ${cx.ops[f >> 35].nparams} arguments, but is applied to ${args.len()}.")? }
     let op = cx.ops[f >> 35]
     let old = cx.sp
     let at = cx.frame(op.nslots, (f >> 3) & LINK_BITS)
@@ -2482,6 +2480,7 @@ pub fn Cx.apply_op(mut cx: Cx, f: u64, args: Vec<u64>) -> u64 fails { Stop } {
 @overflow(wrap)
 pub fn Cx.apply_op2(mut cx: Cx, f: u64, a0: u64, a1: u64) -> u64 fails { Stop } {
     if f & 7 != T_OP { return err("Expected an operator but got ${cx.show(f)}")? }
+    if cx.ops[f >> 35].nparams.to_u64() != 2 { return err("The operator argument expects ${cx.ops[f >> 35].nparams} arguments, but is applied to 2.")? }
     let pure = cx.is_pure_op_val(f)
     if pure && a0 & 7 < T_LAZY && a1 & 7 < T_LAZY && cx.v.in_scratch == 0 {
         if cx.v.fold_cache.len() == 0 {
@@ -2715,7 +2714,7 @@ priv fn Cx.filter(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
         let slot = fp + cx.xs[t + 1].to_u64()
         let base = cx.v.tmp.len()
         for j in 0..n {
-            let e = if is_r { lo + (j << 3) } else { cx.v.data[at + j] }
+            let e = if is_r { vint(int_of(lo) + j.to_i64()) } else { cx.v.data[at + j] }
             cx.forget_calls(fp)
             cx.st[slot] = e
             let b = cx.evalb_r(x.c, fp)

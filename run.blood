@@ -1480,6 +1480,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         let (lv1, rec1) = (cx.trees.lv.len(), r.k.rec.len())
         let how = cx.advance(mut r, a, i)?
         if how != 0 { return how }
+        r.p.gen += cx.ghosts
         // Cells may have added something that stays.
         if cx.trees.lv.len() == lv1 && r.k.rec.len() == rec1 {
             if !pure || !r.memo || r.direct[i] { cx.trees.lv.truncate(lv0) }
