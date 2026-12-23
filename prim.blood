@@ -861,15 +861,26 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             }
             cx.v.mk_fcn(base)
         }
+        .BitNot => {
+            let a = cx.int_arg(cx.xs[at], fp)?
+            if a == 0 { return vint(0) }
+            if a < -2_147_483_648 || a > 2_147_483_647 { return err("Overflow when computing Not")? }
+            let u = a.to_i32().to_u32()
+            let shift: u32 = u.leading_zeros()
+            let mask: u32 = if shift == 0 { 0xffff_ffff } else { 0xffff_ffff >> shift }
+            vint((~u & mask).to_i64())
+        }
         .BitAnd | .BitOr | .BitXor | .ShiftR => {
             let a = cx.int_arg(cx.xs[at], fp)?
             let b = cx.int_arg(cx.xs[at + 1], fp)?
+            if f == .ShiftR {
+                return vint((a.to_i32().to_u32() >> (b.to_i32().to_u32() & 31)).to_i32().to_i64())
+            }
             if a < 0 || b < 0 { return err("Bitwise operators need natural numbers")? }
             vint(match f {
                 .BitAnd => a & b
                 .BitOr => a | b
-                .BitXor => a ^ b
-                _ => if b > 31 { 0 } else { a >> b }
+                _ => a ^ b
             })
         }
         .DivReal => {

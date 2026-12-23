@@ -67,6 +67,7 @@ pub enum F {
     BitAnd
     BitOr
     BitXor
+    BitNot
     ShiftR
     DivReal
     Quantify
@@ -212,6 +213,7 @@ priv fn native_community(module: str, name: str) -> Option<(F, u32, u32)> {
             "&" => (.BitAnd, 2, 0)
             "|" => (.BitOr, 2, 0)
             "^^" => (.BitXor, 2, 0)
+            "Not" => (.BitNot, 1, 0)
             "shiftR" => (.ShiftR, 2, 0)
             _ => return .None
         }
