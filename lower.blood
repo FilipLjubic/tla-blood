@@ -1132,6 +1132,8 @@ pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
         }
         let text = cx.name(n)
         if n != from {
+            if text == "TRUE" { return .Some(Bind { k: B_CONST, a: cx.konst(TRUE), b: 0, c: 0 }) }
+            if text == "FALSE" { return .Some(Bind { k: B_CONST, a: cx.konst(FALSE), b: 0, c: 0 }) }
             if native(text) is .Some(t) { return .Some(Bind { k: B_NATIVE, a: cx.native_op(t), b: 0, c: 0 }) }
             if cx.symbol_op(n) is .Some(o) { return .Some(Bind { k: B_OP, a: o, b: 0, c: 0 }) }
             return .None
