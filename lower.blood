@@ -1423,6 +1423,7 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
                 return cx.done(.Prime, a, vb, 0, base, 2, FL_PRIME)
             }
             let k = cx.ir[a.to_u64()]
+            if k.fl & FL_PARAM != 0 { cx.prime_arg = true }
             if k.lvl == 0 && k.fl & (FL_PRIME | FL_REC | FL_PARAM | FL_IMPURE) == 0 { return a }
             // An operator that only names a variable counts as the variable.
             while k.op == .Call && k.c == 0 && cx.ops[k.a.to_u64()].state == 2 { k = cx.ir[cx.ops[k.a.to_u64()].body.to_u64()] }
@@ -2097,6 +2098,8 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
         cx.restore(saved)
         return
     }
+    let prime_arg = cx.prime_arg
+    cx.prime_arg = false
     let pos = cx.ready_stack.len().to_u32()
     cx.ready_stack.push(o)
     let prev_back = cx.ready_back
@@ -2169,7 +2172,9 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
     cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
     let is_inline_rec = op.def != NONE && cx.ast.defs[op.def.to_u64()].recursive && op.ctx != NONE && cx.insts[cx.ctxs[op.ctx.to_u64()].inst.to_u64()].inline
     cx.ops[o.to_u64()].memo = !is_inline_rec && !ext && b.lvl == 0 && op.nparams > 0 && low > own && b.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && (rec != 0 || cx.heavy(body))
-    cx.ops[o.to_u64()].state = 2
+    cx.ops[o.to_u64()].state = if cx.endless { 0 } else { 2 }
+    if cx.prime_arg { cx.prime_args.insert(o, true) }
+    cx.prime_arg = prime_arg
     cx.restore(saved)
 }
 
@@ -2270,7 +2275,17 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
             }
         }
     }
-    if (forced && !no_inline) || op.fl & FL_PRIME != 0 || (op.state == 2 && op.lvl >= 2) || (cx.en_ctxs.len() > 0 && op.state == 2 && op.lvl >= 1 && !no_inline) { return cx.expand(o, args)? }
+    if (forced && !no_inline) || (cx.en_ctxs.len() > 0 && op.state == 2 && op.lvl >= 1 && !no_inline) { return cx.expand(o, args)? }
+    let ahead = op.state == 2 && (op.fl & FL_PRIME != 0 || op.lvl >= 2)
+    if ahead {
+        if !no_inline || op.native != NONE { return cx.expand(o, args)? }
+        if !selfref && !cx.framed.contains(o) {
+            let r = cx.unroll(o, args)?
+            if r != NONE { return r }
+        }
+        cx.lower_again(o)?
+        op = cx.ops[o.to_u64()]
+    }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Memo { return op.body }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Const { return op.body }
     let list: Vec<u32> = []
@@ -2290,9 +2305,41 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     let base = cx.kids.len()
     for k in kids { cx.kids.push(k) }
     let at = cx.xlist(list)
-    let fl: u8 = if op.state == 1 { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD) | if op.memo { 0 } else { op.fl & FL_REC } }
+    let fl: u8 = if op.state == 1 { FL_REC | op.fl & FL_PRIME } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND | FL_RISKY | FL_FIELD) | if op.memo { 0 } else { op.fl & FL_REC } }
     cx.low0 = op.low
-    cx.done(.Call, o, at, args.len().to_u32(), base, op.lvl, fl)
+    let r = cx.done(.Call, o, at, args.len().to_u32(), base, op.lvl, fl)
+    if ahead && !selfref { cx.tell_call(op, args, r) }
+    r
+}
+
+/// Unrolls a call of a recursive operator about the next state; NONE when constants do not end that.
+priv fn Cx.unroll(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
+    if cx.unrolling != NONE { return cx.expand(o, args)? }
+    let saved = cx.save()
+    let (base, going, back, expanding) = (cx.kids.len(), cx.ready_stack.len(), cx.ready_back, cx.expanding)
+    cx.unrolling = expanding
+    let r = try cx.expand(o, args)
+    cx.unrolling = NONE
+    if !cx.endless { return r? }
+    cx.endless = false
+    cx.restore(saved)
+    cx.kids.truncate(base)
+    for i in going..cx.ready_stack.len() { cx.ops[cx.ready_stack[i].to_u64()].state = 0 }
+    cx.ready_stack.truncate(going)
+    cx.ready_back = back
+    cx.expanding = expanding
+    NONE
+}
+
+/// Lowers the body of the recursive operator `o` once more, now that its calls of itself are known to be
+/// about the next state.
+priv fn Cx.lower_again(mut cx: Cx, o: u32) fails { Stop } {
+    if cx.framed.contains(o) { return }
+    cx.framed.insert(o, true)
+    cx.ops[o.to_u64()].state = 0
+    cx.ready(o)?
+    if cx.prime_args.contains(o) { return stop(255, "Recursive action definitions are not supported")? }
+    if cx.endless { let _ = cx.framed.remove(o) }
 }
 
 /// Operator argument as a value the callee can call.
@@ -2413,7 +2460,10 @@ priv fn Cx.is_closed(cx: Cx, n: u32) -> bool {
 /// Replaces a call by the operator's body, so that primes inside see the arguments.
 priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     let op = cx.ops[o.to_u64()]
-    if cx.expanding > 200 { return stop(255, "Recursive action definitions are not supported")? }
+    if cx.unrolling != NONE && (cx.endless || cx.expanding > cx.unrolling + 200) {
+        cx.endless = true
+        return cx.konst(vbool(true))
+    }
     cx.expanding += 1
     let s = op.scope
     let lets: Vec<(u32, u32)> = []
@@ -2431,6 +2481,12 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     }
     cx.expanding -= 1
     let r = cx.close_lets(lets, body)
+    cx.tell_call(op, args, r)
+    r
+}
+
+/// Remembers for the trace that node `r` is the call of `op` with `args`.
+priv fn Cx.tell_call(mut cx: Cx, op: OpDef, args: Vec<Arg>, r: u32) {
     if cx.telling && op.lam == NONE && !cx.calls.contains(r) {
         let vals: Vec<u32> = []
         for a in args {
@@ -2443,7 +2499,6 @@ priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
         cx.calls.insert(r, cx.called.len().to_u32())
         cx.called.push(Called { def: op.def, args: move vals })
     }
-    r
 }
 
 priv fn Cx.bang_arity(mut cx: Cx, x: Node, s: u32) -> u32 {
