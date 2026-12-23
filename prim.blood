@@ -886,12 +886,10 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             }
             cx.v.mk_set(base)?
         }
-        .ReplaceAllSubSeqs => {
+        .ReplaceEverySubSeq => {
             let r = cx.seq(cx.xs[at], fp, "ReplaceAllSubSeqs")?
             let s = cx.seq(cx.xs[at + 1], fp, "ReplaceAllSubSeqs")?
             let t = cx.seq(cx.xs[at + 2], fp, "ReplaceAllSubSeqs")?
-            if cx.same(s, t)? { return r }
-            if cx.same(r, s)? { return t }
             if r & 7 == T_STR && s & 7 == T_STR && t & 7 == T_STR {
                 let text = replace_text(cx.v.str_text(r), cx.v.str_text(s), cx.v.str_text(t))
                 return vstr(cx.v.names.id(text))

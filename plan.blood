@@ -746,22 +746,36 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
     stop<()>(151, "TLC cannot handle this conjunct of the spec:")?
 }
 
-/// Whether the formula `n` that the configuration names is a constant and TRUE. Any other constant is refused.
-priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fails { Stop } {
-    if cx.ir[n.to_u64()].lvl != 0 || cx.cut || cx.ir[n.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return false }
+/// The value of the formula `n` when it is a constant that can be worked out before the search.
+priv fn Cx.preworked(mut cx: Cx, n: u32, fp: u64) -> Option<u64> {
+    if cx.ir[n.to_u64()].lvl != 0 || cx.cut || cx.ir[n.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return .None }
     let sp = cx.sp
     cx.impure = false
     let r = try cx.evalf(n, fp)
     cx.sp = sp
-    if cx.impure { return false }
+    if cx.impure { return .None }
     match move r {
-        .Ok(v) => {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Whether the formula `n` that the configuration names is a constant and TRUE. Any other constant is refused.
+priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fails { Stop } {
+    match cx.preworked(n, fp) {
+        .Some(v) => {
             if v == vbool(true) { return true }
             if v != vbool(false) { return stop(75, "TLC expected a boolean value, but did not find one. ${cx.show(v)}")? }
             stop(151, "The $what of ${cx.name(name)} is equal to ${cx.show(v)}")?
         }
-        .Err(_) => false
+        .None => false
     }
+}
+
+/// TLC refuses an INIT or NEXT that is TRUE or FALSE in every state.
+priv fn Cx.varies(mut cx: Cx, a: Act, what: str, name: u32) fails { Stop } {
+    let v = cx.preworked(a.node, a.fp) ?? 0
+    if v == vbool(true) || v == vbool(false) { return stop(151, "The $what ${cx.name(name)} cannot be a constant.")? }
 }
 
 /// Whether `n` is a definition without parameters that TLC replaces by its value before it looks at the formula.
@@ -833,9 +847,11 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     } else {
         if cx.cfg.init == NONE { return stop(151, "The configuration file did not specify the initial state predicate.")? }
         let (i, _) = cx.root(cx.cfg.init)?
+        cx.varies(i, "initial predicate", cx.cfg.init)?
         cx.plan.init.push(i)
         if cx.cfg.next != NONE {
             let (n, size) = cx.root(cx.cfg.next)?
+            cx.varies(n, "next state action", cx.cfg.next)?
             let out: Vec<Act> = []
             cx.plan.step = act_of(n.node, size, cx.copy_frame(n.fp, size))
             cx.split_or(n.node, n.fp, size, mut out)?

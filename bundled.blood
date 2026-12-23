@@ -2302,10 +2302,8 @@ ReplaceFirstSubSeq(r, s, t) ==
   IF s \in SubSeqs(t)
   THEN ReplaceSubSeqAt(IndexFirstSubSeq(s, t), r, s, t)
   ELSE t
-ReplaceAllSubSeqs(r, s, t) ==
-  CASE s = t -> r
-    [] r = s -> t
-    [] s # t /\ Len(s) = 0 ->
+LOCAL ReplaceEverySubSeq(r, s, t) ==
+  CASE s # t /\ Len(s) = 0 ->
         LET z == Interleave([i \in 1..Len(t) |-> r], [i \in 1..Len(t) |-> <<t[i]>>])
         IN FlattenSeq(FlattenSeq(z))
     [] s # t /\ Len(s) > 0 /\ s \in SubSeqs(t) ->
@@ -2320,6 +2318,10 @@ ReplaceAllSubSeqs(r, s, t) ==
                         SetToSortSeq(match(f), <), SetToSortSeq(match(g), <))
         IN FlattenSeq([i \in 1..Len(u) |-> IF s = u[i] THEN r ELSE u[i]])
     [] OTHER -> t
+ReplaceAllSubSeqs(r, s, t) ==
+  CASE s = t -> r
+    [] r = s -> t
+    [] OTHER -> ReplaceEverySubSeq(r, s, t)
 =============================================================================
 "##
 
