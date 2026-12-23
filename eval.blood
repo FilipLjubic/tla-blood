@@ -1891,7 +1891,9 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         .FcnSet => {
             let a = cx.evals(x.a, fp)?
             let b = cx.evals(x.b, fp)?
+            if b == cx.v.empty_set && cx.v.finite(a) { a = cx.v.explicit(a)? }
             if a == cx.v.empty_set { return cx.v.one(cx.v.empty_seq) }
+            if b == cx.v.empty_set { return b }
             cx.v.mk2(O_FCNSET, a, b)
         }
         .Prod => {

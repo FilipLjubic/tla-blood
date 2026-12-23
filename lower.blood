@@ -1043,6 +1043,7 @@ pub fn Cx.resolve(mut cx: Cx, ctx: u32, name: u32) -> Option<Bind> {
         // A native operator may be replaced by the configuration.
         let module = cx.name(cx.ast.modules[cx.ctxs[at.to_u64()].module.to_u64()].name)
         if native(text) is .None { return .None }
+        for c in cx.cfg.consts { if c.name == n && c.module != NONE && is_std_module(cx.v.names.text(c.module)) { module = cx.name(c.module) } }
         if cx.config_bind(n, module) is .Some(b) {
             if b.k != B_ALIAS { return .Some(b) }
             at = if b.b == NONE { at } else { cx.root_ctx }
@@ -1556,6 +1557,10 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
 
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
     let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault
+    if f == .TLCSet {
+        let k = cx.ir[nodes[0].to_u64()]
+        if k.op != .Const || cx.consts[k.a.to_u64()] & 7 == T_STR { cx.can_halt = true }
+    }
     let rand = f == .RandomElement || f == .JavaTime || f == .Print || f == .PrintT || f == .RandomSubset || f == .RandomSetOfSubsets
     if f == .Nat { return cx.konst(cx.v.mk(O_NAT, cx.v.tmp.len())) }
     if f == .Int { return cx.konst(cx.v.mk(O_INT, cx.v.tmp.len())) }

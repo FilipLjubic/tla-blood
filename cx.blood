@@ -252,6 +252,12 @@ pub struct Cx {
     /// Dictionary entries added so far.
     pub fresh: u64
     pub regs: Map<u64, u64>
+    /// The registers in the order they were first set.
+    pub reg_keys: Vec<u64>
+    /// Whether something may ask for an early end of the search, and whether it did.
+    pub can_halt: bool
+    pub halt: bool
+    pub initial: u64
     pub level: u64
     pub distinct: u64
     pub generated: u64
@@ -281,7 +287,7 @@ pub fn Cx.new() -> Cx {
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, epochs: 0, let_node: Map.new(), forking: Map.new(), w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
-        regs: Map.new(), level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", env: []
+        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", env: []
     }
 }
 

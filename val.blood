@@ -131,6 +131,9 @@ pub fn Vals.model(v: Vals, id: u32) -> u64 {
 
 priv fn mv_type(x: u64) -> u64 { x >> 35 }
 
+/// Whether two model values must not be compared: both have a type and it is not the same.
+priv fn clash(a: u64, b: u64) -> bool { mv_type(a) != mv_type(b) && mv_type(a) != 0 && mv_type(b) != 0 }
+
 pub fn name_of(x: u64) -> u32 { (x >> 3).to_u32() }
 
 pub fn Vals.new() -> Vals {
@@ -608,6 +611,7 @@ priv fn kind_word(v: Vals, x: u64) -> str {
 }
 
 priv fn Vals.mixed<T>(v: Vals, what: str, a: u64, b: u64) -> T fails { Stop } {
+    if a & 7 == T_MV && b & 7 == T_MV { return stop(75, "Attempted to compare the differently-typed model values ${v.show(a)} and ${v.show(b)}")? }
     let k = kind_word(v, a)
     stop(75, "Attempted to $what $k ${v.show(a)} with non-$k ${v.show(b)}")?
 }
@@ -657,7 +661,7 @@ priv fn cmp_raw_more(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     let tb = b & 7
     if ta == T_MV || tb == T_MV {
         if ta == tb {
-            if mv_type(a) != mv_type(b) { return CMP_ERR }
+            if clash(a, b) { return CMP_ERR }
             return if a < b { -1 } else { 1 }
         }
         if (ta == T_MV && mv_type(a) != 0) || (tb == T_MV && mv_type(b) != 0) { return CMP_ERR }
@@ -769,7 +773,7 @@ priv fn Vals.cmp_slow(v: Vals, a: u64, b: u64) -> i32 fails { Stop } {
     if ta == tb && ta < T_MV { return if a.to_i64() < b.to_i64() { -1 } else { 1 } }
     if ta == T_MV || tb == T_MV {
         if ta == tb {
-            if mv_type(a) != mv_type(b) { return v.mixed("compare", a, b)? }
+            if clash(a, b) { return v.mixed("compare", a, b)? }
             return if a < b { -1 } else { 1 }
         }
         if (ta == T_MV && mv_type(a) != 0) || (tb == T_MV && mv_type(b) != 0) { return v.mixed("compare", a, b)? }
@@ -918,7 +922,7 @@ priv fn eq_canon_raw_more(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     let ta = a & 7
     let tb = b & 7
     if ta == T_MV || tb == T_MV {
-        if ta == tb && mv_type(a) == mv_type(b) { return 0 }
+        if ta == tb && !clash(a, b) { return 0 }
         if (ta == T_MV && mv_type(a) != 0) || (tb == T_MV && mv_type(b) != 0) { return CMP_ERR }
         return 0
     }
@@ -958,7 +962,7 @@ priv fn Vals.eq_canon_slow(v: Vals, a: u64, b: u64) -> bool fails { Stop } {
     let tb = b & 7
     if ta == tb && ta < T_MV { return false }
     if ta == T_MV || tb == T_MV {
-        if ta == tb && mv_type(a) == mv_type(b) { return false }
+        if ta == tb && !clash(a, b) { return false }
         if (ta == T_MV && mv_type(a) != 0) || (tb == T_MV && mv_type(b) != 0) { return v.mixed("check equality of", a, b)? }
         return false
     }
@@ -1042,6 +1046,7 @@ pub fn Vals.explicit(mut v: Vals, x: u64) -> u64 fails { Stop } {
             p_range.push(is_r)
             total = if total > 0x7fff_ffff_ffff / ln { 0x7fff_ffff_ffff_ffff } else { total * ln }
         }
+        if total > 0x7fff_ffff { return stop(75, "Overflow when computing the number of elements in ${v.show(x)}")? }
         let words = m * 2
         let h_pre = mix(words * 64 + O_REC.to_u64(), 0x1234_5678_9abc_def1)
         let keys: Vec<u64> = Vec.with_capacity(m)
@@ -1091,6 +1096,7 @@ pub fn Vals.explicit(mut v: Vals, x: u64) -> u64 fails { Stop } {
         out = v.mk_sorted_set(base)
     } else {
         let n = v.card(x)?
+        if n > 0x7fff_ffff { return stop(75, "Overflow when computing the number of elements in ${v.show(x)}")? }
         for i in 0..n {
             let e = v.nth(x, i)?
             v.tmp.push(e)
@@ -1225,7 +1231,7 @@ pub fn Vals.member(mut v: Vals, e0: u64, s: u64) -> bool fails { Stop } {
     if k == O_CUP { return v.member(e0, v.data[o.at])? || v.member(e0, v.data[o.at + 1])? }
     if k == O_CAP { return v.member(e0, v.data[o.at])? && v.member(e0, v.data[o.at + 1])? }
     if k == O_DIFF { return v.member(e0, v.data[o.at])? && !v.member(e0, v.data[o.at + 1])? }
-    if e0 & 7 == T_MV && k >= O_SUBSET && mv_type(e0) == 0 { return false }
+    if e0 & 7 == T_MV && k > O_SUBSET && mv_type(e0) == 0 { return false }
     if k == O_NAT || k == O_INT || k == O_REAL {
         if e0 & 7 != T_INT { return stop(75, "Attempted to check if the non-integer value ${v.show(e0)} is a number")? }
         return k != O_NAT || e0.to_i64() >= 0

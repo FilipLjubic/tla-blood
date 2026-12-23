@@ -3129,9 +3129,47 @@ pub struct SafetyMon {
     pool: TPool
     trackers: Vec<SafetyTracker>
     cur_s: u64
+    /// Which of the properties are looked after here.
+    watched: Vec<bool>
+    /// Name of the property found violated. It counts once state `hit_at` has all its successors.
+    hit: u32
+    pub hit_at: u64
 }
 
-pub fn SafetyMon.new() -> SafetyMon { SafetyMon { active: false, pool: TPool.new(), trackers: [], cur_s: INFINITE } }
+pub fn SafetyMon.new() -> SafetyMon {
+    SafetyMon { active: false, pool: TPool.new(), trackers: [], cur_s: INFINITE, watched: [], hit: NONE, hit_at: INFINITE }
+}
+
+fn SafetyMon.found(mut sm: SafetyMon, name: u32, at: u64) {
+    if at >= sm.hit_at { return }
+    sm.hit = name
+    sm.hit_at = at
+}
+
+/// Whether the temporal formula `n` promises that something happens, as it is written.
+fn Cx.promises(cx: Cx, n: u32, neg: bool) -> bool {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Leads | .Wf | .Sf => true
+        .Event => !neg || cx.promises(x.a, neg)
+        .Always => neg || cx.promises(x.a, neg)
+        .Not => cx.promises(x.a, !neg)
+        .Imp => cx.promises(x.a, !neg) || cx.promises(x.b, neg)
+        .Iff => cx.promises(x.a, false) || cx.promises(x.a, true) || cx.promises(x.b, false) || cx.promises(x.b, true)
+        .And | .Or => {
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() { if cx.promises(cx.xs[i], neg) { return true } }
+            false
+        }
+        .If => cx.promises(x.b, neg) || cx.promises(x.c, neg)
+        .All | .Any | .Let => cx.promises(x.c, neg)
+        .Memo => cx.promises(x.a, neg)
+        .Call => {
+            let op = cx.ops[x.a.to_u64()]
+            op.lvl == 3 && op.fl & FL_REC == 0 && cx.promises(op.body, neg)
+        }
+        _ => false
+    }
+}
 
 fn is_safety_neg(p: TPool, root: u32) -> bool {
     let rn = p.nodes[root.to_u64()]
@@ -3153,15 +3191,30 @@ fn is_safety_neg(p: TPool, root: u32) -> bool {
 
 /// Builds safety monitors for any pure-safety temporal properties when there is no fairness.
 pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
-    if cx.plan.live.len() == 0 || cx.plan.fair.len() > 0 || cx.plan.fair_raw.len() > 0 { return }
+    if cx.plan.live.len() == 0 { return }
+    r.safety.watched = Vec.filled(cx.plan.live.len(), false)
+    if cx.plan.fair.len() == 0 && cx.plan.fair_raw.len() == 0 { cx.watch(mut r) }
+    // Formulas that cannot be checked are refused before the search.
+    let ir_len = cx.ir.len()
+    let pool = TPool.new()
+    let lets: Vec<u32> = []
+    let (fair, props) = cx.temporal(r.safety.watched, mut pool, mut lets)?
+    if props.len() > 0 { let _ = normalize_temporal(mut pool, fair, props)? }
+    cx.ir.truncate(ir_len)
+    cx.low.truncate(ir_len)
+}
+
+fn Cx.watch(mut cx: Cx, mut r: Run) {
     let pool = TPool.new()
     let lets: Vec<u32> = []
     let next_acts = cx.plan.next.clone()
     let live_copy = cx.plan.live.clone()
     let ir_len = cx.ir.len()
     let trackers: Vec<SafetyTracker> = []
+    let watched: Vec<bool> = Vec.filled(live_copy.len(), false)
     for i in 0..live_copy.len() {
         let pr = live_copy[i]
+        if cx.promises(pr.node, false) { continue }
         let lr = try cx.lower_temp(mut pool, pr.node, pr.fp, pr.size, mut lets, next_acts)
         let pt = match move lr {
             .Ok(id) => id
@@ -3180,13 +3233,17 @@ pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
         let tab = build_tableau(pool, simp)
         if tab.form_ids.len() == 0 { continue }
         trackers.push(SafetyTracker { name: cx.plan.live_names[i], tab, seen: Map.new(), parts: Map.new() })
+        watched[i] = true
     }
     if trackers.len() == 0 {
         cx.ir.truncate(ir_len)
         cx.low.truncate(ir_len)
         return
     }
-    r.safety = SafetyMon { active: true, pool, trackers, cur_s: INFINITE }
+    r.safety.active = true
+    r.safety.pool = move pool
+    r.safety.trackers = move trackers
+    r.safety.watched = move watched
 }
 
 fn Cx.safety_eval_atom(mut cx: Cx, r: Run, mut sm: SafetyMon, id: u32, s: u64) -> bool fails { Stop } {
@@ -3248,104 +3305,74 @@ fn Cx.safety_preds_ok(mut cx: Cx, r: Run, mut sm: SafetyMon, ti: u64, part: u32,
     true
 }
 
-fn safety_fail(cx: Cx, mut r: Run, name_id: u32) -> bool {
-    let name = cx.name(name_id)
+/// Reports the property found violated.
+pub fn Cx.safety_fail(cx: Cx, mut r: Run) -> bool {
     r.rep.status = "invariant"
-    r.rep.name = name
+    r.rep.name = cx.name(r.safety.hit)
     r.rep.msg = "Temporal property ${r.rep.name} was violated."
     r.rep.rc = 12
     false
 }
 
 /// Checks pure-safety temporal monitors on initial state `s`.
-pub fn Cx.safety_init(mut cx: Cx, mut r: Run, s: u64) -> bool fails { Stop } {
+pub fn Cx.safety_init(mut cx: Cx, mut r: Run, s: u64) fails { Stop } {
     let sm = std.mem.replace(mut r.safety, SafetyMon.new())
     sm.cur_s = INFINITE
     for ti in 0..sm.trackers.len() {
-        let init_parts = sm.trackers[ti].tab.init.clone()
-        for part in init_parts {
-            let key = (s << 32) | part.to_u64()
-            if sm.trackers[ti].seen.contains(key) { continue }
-            if cx.safety_preds_ok(r, mut sm, ti, part, s)? {
-                if sm.trackers[ti].tab.particles[part.to_u64()].next.len == 0 {
-                    let nid = sm.trackers[ti].name
-                    r.safety = move sm
-                    r.cur = INFINITE
-                    return safety_fail(cx, mut r, nid)
-                }
-                sm.trackers[ti].seen.insert(key, true)
-                let list = sm.trackers[ti].parts.get_cloned(s) ?? []
-                list.push(part)
-                sm.trackers[ti].parts.insert(s, list)
-            }
-        }
+        for part in sm.trackers[ti].tab.init.clone() { let _ = cx.safety_enter(r, mut sm, ti, part, s, s)? }
     }
     r.safety = move sm
     r.cur = INFINITE
+}
+
+/// Whether particle `q` of tracker `ti` is new at state `s`, holds there and has something to follow.
+fn Cx.safety_enter(mut cx: Cx, r: Run, mut sm: SafetyMon, ti: u64, q: u32, s: u64, at: u64) -> bool fails { Stop } {
+    let key = (s << 32) | q.to_u64()
+    if sm.trackers[ti].seen.contains(key) || !(cx.safety_preds_ok(r, mut sm, ti, q, s)?) { return false }
+    if sm.trackers[ti].tab.particles[q.to_u64()].next.len == 0 {
+        let name = sm.trackers[ti].name
+        sm.found(name, at)
+        return false
+    }
+    sm.trackers[ti].seen.insert(key, true)
+    let list = sm.trackers[ti].parts.get_cloned(s) ?? []
+    list.push(q)
+    sm.trackers[ti].parts.insert(s, list)
     true
 }
 
 /// Advances pure-safety temporal monitors across the `n` edges in `r.b`.
-pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) -> bool fails { Stop } {
+pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) fails { Stop } {
     let sm = std.mem.replace(mut r.safety, SafetyMon.new())
     sm.cur_s = INFINITE
     let work: Vec<(u64, u32)> = []
     for ti in 0..sm.trackers.len() {
-        work.clear()
         for i in 0..n {
             let par = r.b.par[i].to_u64()
+            if par > sm.hit_at { break }
             let to = r.b.ids[i].to_u64()
-            let plist = match sm.trackers[ti].parts.get_cloned(par) {
-                .Some(ps) => ps
-                .None => { continue }
-            }
-            for p in plist {
+            let at = if to > par { to } else { par }
+            for p in sm.trackers[ti].parts.get_cloned(par) ?? [] {
                 let sr = sm.trackers[ti].tab.particles[p.to_u64()].succ
                 for j in sr.start.to_u64()..(sr.start + sr.len).to_u64() {
                     let q = sm.trackers[ti].tab.succ_ids[j]
-                    let key = (to << 32) | q.to_u64()
-                    if sm.trackers[ti].seen.contains(key) { continue }
-                    if cx.safety_preds_ok(r, mut sm, ti, q, to)? {
-                        if sm.trackers[ti].tab.particles[q.to_u64()].next.len == 0 {
-                            let nid = sm.trackers[ti].name
-                            r.safety = move sm
-                            r.cur = INFINITE
-                            return safety_fail(cx, mut r, nid)
-                        }
-                        sm.trackers[ti].seen.insert(key, true)
-                        let tlist = sm.trackers[ti].parts.get_cloned(to) ?? []
-                        tlist.push(q)
-                        sm.trackers[ti].parts.insert(to, tlist)
-                        work.push((to, q))
-                    }
+                    if cx.safety_enter(r, mut sm, ti, q, to, at)? { work.push((to, q)) }
                 }
             }
-        }
-        while work.len() > 0 {
-            let (s, p) = work[work.len() - 1]
-            work.truncate(work.len() - 1)
-            if s >= r.first.len() { continue }
-            let e0 = r.first[s].to_u64()
-            let e1 = if s + 1 < r.first.len() { r.first[s + 1].to_u64() } else { r.to.len() }
-            let sr = sm.trackers[ti].tab.particles[p.to_u64()].succ
-            for e in e0..e1 {
-                let to = r.to[e].to_u64()
-                for j in sr.start.to_u64()..(sr.start + sr.len).to_u64() {
-                    let q = sm.trackers[ti].tab.succ_ids[j]
-                    let key = (to << 32) | q.to_u64()
-                    if sm.trackers[ti].seen.contains(key) { continue }
-                    if cx.safety_preds_ok(r, mut sm, ti, q, to)? {
-                        if sm.trackers[ti].tab.particles[q.to_u64()].next.len == 0 {
-                            let nid = sm.trackers[ti].name
-                            r.safety = move sm
-                            r.cur = INFINITE
-                            return safety_fail(cx, mut r, nid)
-                        }
-                        sm.trackers[ti].seen.insert(key, true)
-                        let tlist = sm.trackers[ti].parts.get_cloned(to) ?? []
-                        tlist.push(q)
-                        sm.trackers[ti].parts.insert(to, tlist)
-                        work.push((to, q))
+            // States that were followed before get what is new at them handed on along their known edges.
+            while work.len() > 0 {
+                let (s, p) = work[work.len() - 1]
+                work.truncate(work.len() - 1)
+                if s > par || s >= r.first.len() { continue }
+                let e0 = r.first[s].to_u64()
+                let e1 = if s + 1 < r.first.len() { r.first[s + 1].to_u64() } else { r.to.len() }
+                let sr = sm.trackers[ti].tab.particles[p.to_u64()].succ
+                for e in e0..e1 {
+                    let to2 = r.to[e].to_u64()
+                    let at2 = if to2 > par { to2 } else { par }
+                    for j in sr.start.to_u64()..(sr.start + sr.len).to_u64() {
+                        let q = sm.trackers[ti].tab.succ_ids[j]
+                        if cx.safety_enter(r, mut sm, ti, q, to2, at2)? { work.push((to2, q)) }
                     }
                 }
             }
@@ -3353,7 +3380,6 @@ pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) -> bool fails { Stop } {
     }
     r.safety = move sm
     r.cur = INFINITE
-    true
 }
 
 /// Purely propositional truth value of a temporal formula without folding `[]`/`<>` over bools:
@@ -3442,18 +3468,11 @@ pub fn Cx.check_tautology(mut cx: Cx) fails { Stop } {
     }
 }
 
-/// Checks all temporal properties in `cx.plan.live` over the completed search `r`.
-pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
-    if cx.plan.live.len() == 0 || r.s.n == 0 { return }
-    let has_view = cx.plan.view.node != NONE
-    let has_sym = cx.plan.symmetry != UNDEF
-    let sym = Sym.new()
-    if has_sym { cx.make_sym(mut sym)? }
+/// Fairness and the properties that are not `watched` as formulas in `pool`.
+fn Cx.temporal(mut cx: Cx, watched: [bool], mut pool: TPool, mut lets: Vec<u32>) -> (Vec<u32>, Vec<u32>) fails { Stop } {
     let next_acts = cx.plan.next.clone()
-    let pool = TPool.new()
     let fair_ids: Vec<u32> = []
     let prop_ids: Vec<u32> = []
-    let lets: Vec<u32> = []
     let fair_copy = cx.plan.fair.clone()
     for f in fair_copy {
         if cx.ir[f.vars.node.to_u64()].lvl > 1 { return stop(255, "Fairness subscript cannot be action-level or temporal")? }
@@ -3479,10 +3498,27 @@ pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
         fair_ids.push(id)
     }
     let live_copy = cx.plan.live.clone()
-    for pr in live_copy {
+    for i in 0..live_copy.len() {
+        if watched[i] { continue }
+        let pr = live_copy[i]
         let id = cx.lower_temp(mut pool, pr.node, pr.fp, pr.size, mut lets, next_acts)?
         prop_ids.push(id)
     }
+    (fair_ids, prop_ids)
+}
+
+/// Checks all temporal properties in `cx.plan.live` over the completed search `r`.
+pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
+    if cx.plan.live.len() == 0 || r.s.n == 0 { return }
+    let has_view = cx.plan.view.node != NONE
+    let has_sym = cx.plan.symmetry != UNDEF
+    let sym = Sym.new()
+    if has_sym { cx.make_sym(mut sym)? }
+    let next_acts = cx.plan.next.clone()
+    let pool = TPool.new()
+    let lets: Vec<u32> = []
+    let (fair_ids, prop_ids) = cx.temporal(r.safety.watched, mut pool, mut lets)?
+    if prop_ids.len() == 0 { return }
     cx.sp0 = cx.sp
     let norm = normalize_temporal(mut pool, fair_ids, prop_ids)?
     if norm.groups.len() == 0 { return }

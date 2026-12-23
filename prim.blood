@@ -51,6 +51,7 @@ priv fn Cx.bag_merge(mut cx: Cx, a: u64, b: u64, sign: i64) -> u64 fails { Stop 
     for i in 0..oa.n.to_u64() {
         let k = cx.v.key_at(oa, i)
         let n = int_of(cx.v.val_at(oa, i)) + sign * cx.copies(b, k)?
+        if n > 2_147_483_647 { return err("Overflow when computing a sum")? }
         if n > 0 {
             cx.v.tmp.push(k)
             vals.push(vint(n))
@@ -362,35 +363,21 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         .TLCGet => {
             cx.impure = true
             let k = cx.evalf(cx.xs[at], fp)?
-            if k & 7 == T_INT {
-                if cx.regs.get_cloned(k) is .Some(r) { return r }
-                return err("TLCGet(${cx.show(k)}) was undefined")?
-            }
-            if k & 7 != T_STR { return err("TLCGet needs a number or a string")? }
-            let n: str = cx.v.str_text(k).to_owned()
-            if n == "level" { return vint(cx.level.to_i64() + if cx.primed { 1 } else { 0 }) }
-            if n == "distinct" { return vint(cx.distinct.to_i64()) }
-            if n == "generated" { return vint(cx.generated.to_i64()) }
-            if n == "queue" { return vint(cx.queue.to_i64()) }
-            if n == "diameter" { return vint(cx.level.to_i64()) }
-            if n == "duration" { return vint(0) }
-            if n == "config" {
-                let pairs: Vec<(u32, u64)> = [
-                    (cx.v.names.id("mode"), vstr(cx.v.names.id("bfs"))), (cx.v.names.id("worker"), vint(1)), (cx.v.names.id("depth"), vint(-1)),
-                    (cx.v.names.id("deadlock"), vbool(!cx.cfg.deadlock)), (cx.v.names.id("seed"), vint(0))
-                ]
-                let base = cx.v.tmp.len()
-                for p in pairs { cx.v.tmp.push(vstr(p.0)) }
-                for p in pairs { cx.v.tmp.push(p.1) }
-                return cx.v.mk_fcn_unsorted(base)?
-            }
-            err("TLCGet(\"$n\") is not supported")?
+            cx.tlc_get(k)?
         }
         .TLCSet => {
             cx.impure = true
             let k = cx.evalf(cx.xs[at], fp)?
             let r = cx.evalc(cx.xs[at + 1], fp)?
-            if k & 7 == T_INT { cx.regs.insert(k, r) }
+            if k & 7 == T_STR {
+                let n = cx.v.str_text(k)
+                if n == "exit" {
+                    if r == TRUE { cx.halt = true }
+                    return TRUE
+                }
+                if !n.starts_with("s:") { return TRUE }
+            } else if k & 7 != T_INT { return err("The first argument of TLCSet should be a nonnegative integer or a string, but instead it is ${cx.show(k)}")? }
+            cx.set_register(k, r)
             TRUE
         }
         .TLCGetOrDefault => {
@@ -892,4 +879,60 @@ pub fn Cx.print(mut cx: Cx, line: str) {
     cx.impure = true
     cx.printed.push(line)
     cx.printed.push("\n")
+}
+
+pub fn Cx.set_register(mut cx: Cx, k: u64, v: u64) {
+    if !cx.regs.contains(k) { cx.reg_keys.push(k) }
+    cx.regs.insert(k, v)
+}
+
+priv fn Cx.named_values(mut cx: Cx, names: [str], vals: [u64]) -> u64 fails { Stop } {
+    let base = cx.v.tmp.len()
+    for n in names { cx.v.tmp.push(vstr(cx.v.names.id(n))) }
+    for v in vals { cx.v.tmp.push(v) }
+    cx.v.mk_fcn_unsorted(base)?
+}
+
+priv fn Cx.tlc_get(mut cx: Cx, k: u64) -> u64 fails { Stop } {
+    if k & 7 == T_STR {
+        let n: str = cx.v.str_text(k).to_owned()
+        if n == "level" { return vint(cx.level.to_i64() + if cx.primed { 1 } else { 0 }) }
+        if n == "distinct" { return vint(cx.distinct.to_i64()) }
+        if n == "generated" { return vint(cx.generated.to_i64()) }
+        if n == "queue" { return vint(cx.queue.to_i64()) }
+        if n == "diameter" { return vint(cx.level.to_i64()) }
+        if n == "duration" { return vint(0) }
+        if n == "stats" {
+            let vals: Vec<u64> = [
+                vint(cx.queue.to_i64()), vint(cx.distinct.to_i64()), vint(cx.initial.to_i64()), vint(cx.generated.to_i64()),
+                vint(cx.level.to_i64()), vint(0), vint(1), vint(0)
+            ]
+            return cx.named_values(["queue", "distinct", "initial", "generated", "diameter", "duration", "worker", "traces"], vals)?
+        }
+        if n == "config" {
+            let zero = vstr(cx.v.names.id("0"))
+            let vals: Vec<u64> = [vstr(cx.v.names.id("bfs")), vbool(cx.cfg.deadlock), vint(1), zero, zero, vstr(cx.v.names.id("ttlab"))]
+            return cx.named_values(["mode", "deadlock", "worker", "seed", "fingerprint", "install"], vals)?
+        }
+        if n == "all" || n == "all:named" {
+            let base = cx.v.tmp.len()
+            let kind = if n == "all" { T_INT } else { T_STR }
+            let keys: Vec<u64> = []
+            for x in cx.reg_keys { if x & 7 == kind { keys.push(x) } }
+            let vals: Vec<u64> = []
+            for x in keys {
+                let from = cx.v.tmp.len()
+                cx.v.tmp.push(cx.regs.get_cloned(x) ?? UNDEF)
+                vals.push(cx.v.mk(O_SEQ, from))
+            }
+            for x in keys { cx.v.tmp.push(x) }
+            for x in vals { cx.v.tmp.push(x) }
+            return cx.v.mk_fcn_unsorted(base)?
+        }
+        if n == "-Dtlc2.tool.impl.Tool.cdot" { return vstr(cx.v.names.id("true")) }
+        if n.starts_with("-D") { return k }
+        if !n.starts_with("s:") { return err("TLCGet(\"$n\") is not supported")? }
+    } else if k & 7 != T_INT { return err("The argument of TLCGet should be a nonnegative integer or a string, but instead it is ${cx.show(k)}")? }
+    if cx.regs.get_cloned(k) is .Some(r) { return r }
+    err("TLCGet(${cx.show(k)}) was undefined")?
 }

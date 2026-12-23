@@ -728,6 +728,7 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
 pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     if r.rep.rc != 0 { return }
     cx.level = r.rep.depth
+    if cx.plan.possible.len() > 0 { cx.publish_possible(r.possible_hits)? }
     let posts = cx.cfg.posts.clone()
     for p in posts {
         let (a, _) = cx.root(p)?
@@ -760,6 +761,15 @@ pub fn Cx.finish_checks(mut cx: Cx, mut r: Run) fails { Stop } {
             return
         }
     }
+}
+
+/// Lets the specification see how often each _POSSIBLE predicate held.
+pub fn Cx.publish_possible(mut cx: Cx, hits: [u64]) fails { Stop } {
+    let base = cx.v.tmp.len()
+    for n in cx.plan.possible_names { cx.v.tmp.push(vstr(n)) }
+    for h in hits { cx.v.tmp.push(vint(h.to_i64())) }
+    let rec = cx.v.mk_fcn_unsorted(base)?
+    cx.set_register(vstr(cx.v.names.id("s:_possible")), rec)
 }
 
 /// Checks the ASSUMEs of the root module.

@@ -193,7 +193,8 @@ priv fn Cx.layout(mut cx: Cx, mut r: Run) {
             r.k.vm[r.s.word[s].to_u64()] = r.k.vm[r.s.word[s].to_u64()] | field(r, s) << r.s.off[s]
         }
     }
-    r.b = Batch.new(1024, w)
+    // What asks for an early end may look at the counters after every step.
+    r.b = Batch.new(if cx.can_halt { 1 } else { 1024 }, w)
     r.p.summed = 0
     r.next = Vec.filled(w, 0)
     r.rm = Vec.filled(w, 0)
@@ -435,8 +436,8 @@ priv fn Cx.regroup(mut cx: Cx, mut r: Run) {
             continue
         }
         let slot = NONE
-        // A view makes the outcome depend on the order in which states are found.
-        if r.memo && cx.plan.view.node == NONE && !r.direct[i] {
+        // A view and an early end make the outcome depend on the order in which states are found.
+        if r.memo && cx.plan.view.node == NONE && !cx.can_halt && !r.direct[i] {
             if cx.trees.branch(r.roots[i]) is .Some(b) {
                 let s = b.0 / 3
                 if b.1 == ALL && b.0 % 3 == 0 && r.s.width[s.to_u64()] <= 10 { slot = s }
@@ -857,6 +858,14 @@ priv fn Cx.needs(mut cx: Cx, mut r: Run, p: u64, n: u64) -> u64 {
     r.need_of(list, marks)
 }
 
+/// The counters that the specification can ask for; `new` states are not in the queue yet.
+priv fn Cx.tally(mut cx: Cx, r: Run, new: u64) {
+    cx.generated = r.p.gen
+    cx.distinct = r.s.n
+    let gone = new + if r.rep.depth == 0 { 0 } else { r.p.id + 1 }
+    cx.queue = if r.s.n > gone { r.s.n - gone } else { 0 }
+}
+
 /// Whether the checks of group `c` hold for the state in `next`, whose codes are in `cs`. The failing
 /// one is left in `rep`.
 priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { Stop } {
@@ -865,6 +874,7 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     while r.judged.len() <= c { r.judged.push(0) }
     r.judged[c] += 1
     cx.level = r.rep.depth + if kind == INVARIANT || kind == CONSTRAINT { 1 } else { 0 }
+    cx.tally(r, if kind == INVARIANT && !r.outside { 1 } else { 0 })
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for i in r.members[c].clone() {
         let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
@@ -912,6 +922,16 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     r.s.take(mut r.b, n_batch)
     if r.record { note_edges(r.b, n_batch, mut r.first, mut r.to) }
     r.p.n = 0
+    if r.safety.active {
+        cx.safety_batch(mut r, n_batch)?
+        if r.safety.hit_at < r.p.id {
+            // What comes after the violation does not count any more.
+            let end = first
+            for i in 0..n_batch { if r.b.par[i].to_u64() <= r.safety.hit_at && r.b.ids[i].to_u64() >= end { end = r.b.ids[i].to_u64() + 1 } }
+            r.b.fresh.truncate(end - first)
+            r.p.o = 0
+        }
+    }
     let i: u64 = 0
     let j: u64 = 0
     while i < r.b.fresh.len() {
@@ -924,7 +944,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if !cx.judge(mut r, r.k.needs[(r.b.fresh[i] & 0xffff_ffff) + 2 + j].to_u64(), false)? { return false }
         j += 1
     }
-    if r.safety.active && !cx.safety_batch(mut r, n_batch)? { return false }
+    if r.safety.hit_at < r.p.id { return cx.safety_fail(mut r) }
     if r.p.o == 0 { return true }
     let from = r.b.need.len() - r.p.o
     let left: Vec<u64> = Vec.from_fn(r.p.o, { x => r.b.need[from + x] })
@@ -1168,10 +1188,11 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
     let o = r.k.rec[a + 2]
     let care = r.k.rec[a + 1] & CARE != 0
     let base = r.p.id * r.s.w
-    r.p.gen += r.k.rec[a]
+    r.p.gen += r.k.rec[a] - (m + o)
     r.p.any = r.p.any | r.k.rec[a]
     let q = a + FRONT
     for i in 0..m + o {
+        r.p.gen += 1
         let need = r.k.rec[q]
         let others = r.k.rec[q + 3]
         let turn: u64 = 0
@@ -1440,8 +1461,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let spot = r.spot()
     let i = r.k.go.of[spot].to_u64()
     cx.visit(mut r, r.p.id)
-    cx.generated = r.p.gen
-    cx.distinct = r.s.n
+    cx.tally(r, 0)
     let lv0 = cx.trees.lv.len()
     let rec0 = r.k.rec.len()
     let before = cx.trees.misses
@@ -1505,6 +1525,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.init = false
     cx.sp0 = cx.sp
     let total = if nv == 0 { 0 } else { cx.inits.len() / nv }
+    cx.initial = total
     if total == 0 { return r }
     cx.make_shapes()
     let codes: Vec<u32> = Vec.with_capacity(total * cx.ns)
@@ -1533,6 +1554,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     if r.has_possible {
         r.possible_hits = Vec.filled(cx.plan.possible.len(), 0)
         r.possible_roots = Vec.from_fn(cx.plan.possible.len(), { _ => cx.trees.root() })
+        cx.publish_possible(r.possible_hits)?
     }
     r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0 || r.has_possible
     r.record = cx.plan.live.len() > 0
@@ -1559,8 +1581,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     }
     r.rep.init_generated = total
     r.rep.init_distinct = r.s.n
-    r.p.gen = cx.generated
-    r.p.gen0 = cx.generated
+    r.p.gen0 = r.p.gen
     r.cur = INFINITE
     cx.sprout_checks(mut r)?
     r.fresh = cx.fresh
@@ -1595,7 +1616,8 @@ priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
 
 /// Takes the initial state whose codes are in `cs`. False: a violation was found.
 priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
-    cx.generated += 1
+    r.p.gen += 1
+    cx.generated = r.p.gen
     for i in 0..cx.plan.implied_init.len() {
         let a = cx.plan.implied_init[i]
         cx.fresh_eval()
@@ -1631,7 +1653,7 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
             return false
         }
     }
-    if r.safety.active && !cx.safety_init(mut r, r.s.n - 1)? { return false }
+    if r.safety.active { cx.safety_init(mut r, r.s.n - 1)? }
     true
 }
 
@@ -1659,6 +1681,8 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         }
         r.p.id = lo
         r.p.end = if mark > lo && mark < hi { mark } else { hi }
+        if cx.can_halt { r.p.end = lo + 1 }
+        if cx.halt { return true }
         loop {
             let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut r.orb) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b) } else {
                 gen_n(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b)
@@ -1686,6 +1710,11 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                 if r.stale { r.renew() }
                 if r.p.id == hi { break }
                 r.p.end = if mark > r.p.id && mark < hi { mark } else { hi }
+                if cx.can_halt { r.p.end = r.p.id + 1 }
+                if cx.halt {
+                    if r.s.n > hi { r.rep.depth += 1 }
+                    return true
+                }
                 continue
             }
             if code == GO_DEAD {
