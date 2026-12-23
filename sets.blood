@@ -53,11 +53,15 @@ pub fn Cx.is_bits(cx: Cx, x: u64) -> bool { x & 7 == T_LAZY && (lazy_kind(x) == 
 /// Number of element `x0` in universe `u`, added when new.
 pub fn Cx.elem(mut cx: Cx, u: u64, x0: u64) -> u32 fails { Stop } {
     let x = cx.canon(x0)?
+    let known = cx.unis[u].dict.find(x)
+    if known != NONE { return known }
     let n = cx.unis[u].dict.vals.len()
-    let c = cx.unis[u].dict.id(x)
-    if c.to_u64() < n { return c }
-    cx.fresh += 1
     if n >= WIDEST { return cx.reshape_at(cx.unis[u].shape)? }
+    if n >= cx.unis[u].chunks * CHUNK {
+        // More at once than there is room for: start over with enough of it.
+        cx.misfit = NONE
+        return stop(RESHAPE, "room")?
+    }
     let lo: u64 = 0
     let hi = cx.unis[u].order.len()
     while lo < hi {
@@ -69,12 +73,9 @@ pub fn Cx.elem(mut cx: Cx, u: u64, x0: u64) -> u32 fails { Stop } {
             .Err(_) => { return cx.reshape_at(cx.unis[u].shape)? }
         }
     }
+    cx.fresh += 1
+    let c = cx.unis[u].dict.id(x)
     let _ = try cx.unis[u].order.insert(lo, c)
-    if n >= cx.unis[u].chunks * CHUNK {
-        // More at once than there is room for: start over with enough of it.
-        cx.misfit = NONE
-        return stop(RESHAPE, "room")?
-    }
     c
 }
 
@@ -305,7 +306,10 @@ pub fn Cx.within(mut cx: Cx, a: u64, b: u64) -> bool fails { Stop } {
     let c = cx.outside(u, r)?
     for i in 0..cx.cands[c].list.len() {
         let e = cx.cands[c].list[i]
-        if cx.peek(p, e, part_of(a)) { return !cx.has_elem(p, e, part_of(a)) }
+        if cx.peek(p, e, part_of(a)) {
+            let _ = cx.has_elem(p, e, part_of(a))
+            if cx.cands[c].sure[i] || !cx.v.member(cx.elem_value(u, e), r)? { return false }
+        }
     }
     let mask = cx.cands[c].mask.clone()
     cx.read_known(p, part_of(a), mask)
@@ -545,24 +549,31 @@ priv fn Cx.sort_out(mut cx: Cx, c: u64, how: Vec<u8>) {
     cx.cands[c].seen = cx.unis[u].dict.vals.len()
 }
 
-/// Elements of universe `u` that are not in the set `b`.
+/// Elements of universe `u` that are not in the set `b`; not sure when asking is an error.
 priv fn Cx.outside(mut cx: Cx, u: u64, b: u64) -> u64 fails { Stop } {
     let c = cx.cands_at([1, b, u], u)
     let n = cx.unis[u].dict.vals.len()
     if cx.cands[c].seen == n { return c }
     let how: Vec<u8> = []
-    for i in cx.cands[c].seen..n { how.push(if cx.v.member(cx.unis[u].dict.vals[i], b)? { 0 } else { 2 }) }
+    for i in cx.cands[c].seen..n {
+        let r = try cx.v.member(cx.unis[u].dict.vals[i], b)
+        how.push(match move r {
+            .Ok(there) => if there { 0 } else { 2 }
+            .Err(_) => 1
+        })
+    }
     cx.sort_out(c, how)
     c
 }
 
 /// Elements that matter for binder number `i` of `x`, whose body should come out as `want`.
 priv fn Cx.matter(mut cx: Cx, x: Ir, i: u64, want: bool, u: u64, fp: u64) -> u64 fails { Stop } {
-    let f = cx.free_at.get_cloned(x.a) ?? NONE
+    let binder = x.a + 3 * i.to_u32()
+    let f = cx.free_at.get_cloned(binder) ?? NONE
     if f == NONE {
         let w = Walk { used: [], bound: [], ops: [], lost: false }
         cx.walk(x.c, 0, 0, mut w)
-        for j in 0..x.b.to_u64() { cx.walk_binder(x.a.to_u64() + 3 * j, 0, mut w) }
+        for j in i..x.b.to_u64() { cx.walk_binder(x.a.to_u64() + 3 * j, 0, mut w) }
         let out: Vec<(u32, u32)> = []
         for p in w.used {
             let bound = false
@@ -572,7 +583,7 @@ priv fn Cx.matter(mut cx: Cx, x: Ir, i: u64, want: bool, u: u64, fp: u64) -> u64
         }
         f = cx.frees.len().to_u32()
         cx.frees.push(move out)
-        cx.free_at.insert(x.a, f)
+        cx.free_at.insert(binder, f)
         cx.lost.push(w.lost)
     }
     let key: Vec<u64> = [if want { 2 } else { 3 }, x.a.to_u64() + 3 * i, u]
@@ -613,7 +624,11 @@ priv fn Cx.matter(mut cx: Cx, x: Ir, i: u64, want: bool, u: u64, fp: u64) -> u64
             how.push(1)
             continue
         }
-        cx.bind(x.a.to_u64() + 3 * i, cx.unis[u].dict.vals[e], fp)?
+        let fits = try cx.bind(x.a.to_u64() + 3 * i, cx.unis[u].dict.vals[e], fp)
+        if fits is .Err(_) {
+            how.push(1)
+            continue
+        }
         for j in i + 1..x.b.to_u64() {
             let t = x.a.to_u64() + 3 * j
             let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
@@ -808,6 +823,8 @@ pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     let c = cx.matter(x, 0, true, u, fp)?
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
+    // One that is unknown so far could come before the others.
+    cx.read_known(p, part_of(s), [])
     for j in 0..list.len() {
         if !cx.has_elem(p, list[j], part_of(s)) { continue }
         let e = cx.elem_value(u, list[j])
@@ -815,7 +832,6 @@ pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
         cx.bind(x.a.to_u64(), e, fp)?
         if cx.evalb(x.c, fp)? { return e }
     }
-    cx.read_known(p, part_of(s), [])
     UNDEF
 }
 

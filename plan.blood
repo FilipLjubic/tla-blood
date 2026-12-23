@@ -11,7 +11,7 @@ priv fn Cx.root(mut cx: Cx, name: u32) -> (Act, u32) fails { Stop } {
     (act_of(n, size, fp), size)
 }
 
-priv fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
+pub fn Cx.copy_frame(mut cx: Cx, fp: u64, size: u32) -> u64 {
     let f = cx.frame(size, cx.st[fp - 1])
     for i in 0..size.to_u64() {
         cx.st[f + i] = cx.st[fp + i]
@@ -272,6 +272,27 @@ pub fn Cx.waiting(cx: Cx, g: u64) -> bool {
     cx.grows[g].done < cx.unis[cx.places[p].uni.to_u64()].dict.vals.len()
 }
 
+/// The conjuncts of the state formula `n`, in reverse order, so that none of them counts as several ways
+/// to take a step.
+priv fn Cx.push_tests(mut cx: Cx, n: u32, size: u32, fp: u64, mut out: Vec<Part>) {
+    let x = cx.ir[n.to_u64()]
+    if x.op == .And {
+        let i = x.b.to_u64()
+        while i > 0 {
+            i -= 1
+            cx.push_tests(cx.xs[x.a.to_u64() + i], size, fp, mut out)
+        }
+        return
+    }
+    let node = n
+    for _ in 0..2 {
+        cx.ir.push(Ir { op: .Not, lvl: x.lvl, fl: x.fl, a: node, b: 0, c: 0 })
+        cx.low.push(0)
+        node = cx.ir.len().to_u32() - 1
+    }
+    out.push(Part { node, size, fp, item: NONE })
+}
+
 /// Adds the copies of template `g` for the elements that have none.
 pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
     let place = cx.grows[g].place
@@ -285,12 +306,18 @@ pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
     for e in first..n {
         let f = cx.copy_frame(fp, size)
         let v = cx.unis[u].dict.vals[e]
-        cx.bind(cx.ir[node.to_u64()].a.to_u64(), v, f)?
         let of = Act { node: NONE, size: 0, fp: 0, place, elem: e.to_u32(), from: 0, n: 0 }
         let what = body
-        if sift != NONE {
+        let fits = try cx.bind(cx.ir[node.to_u64()].a.to_u64(), v, f)
+        let bad = fits is .Err(_)
+        if !bad && sift != NONE {
+            let sifts = try cx.bind(cx.ir[sift.to_u64()].a.to_u64(), v, f)
+            bad = sifts is .Err(_)
+        }
+        // An error, but only while the element is there.
+        if bad { what = node }
+        if !bad && sift != NONE {
             let y = cx.ir[sift.to_u64()]
-            cx.bind(y.a.to_u64(), v, f)?
             let q = cx.apart(y.c, f)
             if q == 0 { continue }
             if q == 2 {
@@ -298,7 +325,7 @@ pub fn Cx.sprout(mut cx: Cx, g: u64, mut out: Vec<Act>) fails { Stop } {
                 if act {
                     let more = cx.grows[g].rest.clone()
                     more.push(Part { node: body, size, fp: f, item: NONE })
-                    more.push(Part { node: y.c, size, fp: f, item: NONE })
+                    cx.push_tests(y.c, size, f, mut more)
                     let pre = rebound(cx.grows[g].pre, fp, f)
                     cx.split_parts(pre, more, INFINITE, of, mut out)?
                     continue
@@ -413,6 +440,7 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
     }
     if x.lvl <= 1 {
         cx.plan.implied_init.push(act_of(n, size, fp))
+        cx.plan.implied_init_names.push(name)
         return
     }
     if x.op == .All && cx.fixed_binders(x, fp)? {
@@ -427,6 +455,7 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, name: u32) fails { 
         let a = cx.ir[x.a.to_u64()]
         if a.op == .SqAct {
             cx.plan.implied.push(act_of(x.a, size, fp))
+            cx.plan.implied_names.push(name)
             return
         }
         if a.lvl <= 1 {

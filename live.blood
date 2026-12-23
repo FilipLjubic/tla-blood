@@ -1304,7 +1304,7 @@ fn Cx.live_split_or(mut cx: Cx, n: u32, fp: u64, size: u32, mut out: Vec<Act>) f
         }
     }
     if x.op == .Let && cx.t_fixed_lets(x) {
-        let f = cx.copy_frame_live(fp, size)
+        let f = cx.copy_frame(fp, size)
         cx.bind_lets(x, f)
         return cx.live_split_or(x.c, f, size, mut out)?
     }
@@ -1419,7 +1419,7 @@ fn Cx.t_spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop }
         let more: Vec<u64> = []
         for f in out {
             for j in 0..n {
-                let g = cx.copy_frame_live(f, size)
+                let g = cx.copy_frame(f, size)
                 let e = cx.v.nth(s, j)?
                 cx.bind(t, e, g)?
                 more.push(g)
@@ -1428,12 +1428,6 @@ fn Cx.t_spread(mut cx: Cx, x: Ir, fp: u64, size: u32) -> Vec<u64> fails { Stop }
         out = move more
     }
     out
-}
-
-fn Cx.copy_frame_live(mut cx: Cx, fp: u64, size: u32) -> u64 {
-    let f = cx.frame(size, cx.st[fp - 1])
-    for i in 0..size.to_u64() { cx.st[f + i] = cx.st[fp + i] }
-    f
 }
 
 fn Cx.t_fixed_lets(cx: Cx, x: Ir) -> bool {
@@ -1610,7 +1604,7 @@ fn Cx.lower_temp(mut cx: Cx, mut p: TPool, n: u32, fp: u64, size: u32, mut lets:
             return cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_RAW, n, NONE, NONE, fp, size, lets, next_acts)
         }
         if cx.t_fixed_lets(x) {
-            let f = cx.copy_frame_live(fp, size)
+            let f = cx.copy_frame(fp, size)
             cx.bind_lets(x, f)
             return cx.lower_temp(mut p, x.c, f, size, mut lets, next_acts)?
         }

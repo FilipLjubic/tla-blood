@@ -479,6 +479,19 @@ pub fn Cx.code(mut cx: Cx, slot: u32, x: u64) -> u32 {
     c
 }
 
+/// Number of `x`, or NONE.
+@overflow(wrap)
+pub fn Dict.find(d: Dict, x: u64) -> u32 {
+    let mask = d.table.len() - 1
+    let i = (x * 0x9E37_79B9_7F4A_7C15 >> 29) & mask
+    loop {
+        let e = d.table[i]
+        if e == 0 { return NONE }
+        if d.vals[e.to_u64() - 1] == x { return e - 1 }
+        i = (i + 1) & mask
+    }
+}
+
 /// Number of `x`, added when new.
 @overflow(wrap)
 pub fn Dict.id(mut d: Dict, x: u64) -> u32 {

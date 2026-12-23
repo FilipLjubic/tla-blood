@@ -759,8 +759,10 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
                 r.rep.status = "invariant"
                 r.rep.rc = 12
             } else if kind == IMPLIED {
+                let name = cx.name(r.checks[i.to_u64()].name)
                 r.rep.status = "action_property"
-                r.rep.msg = "Action property is violated."
+                r.rep.msg = "Action property $name is violated."
+                r.rep.name = name
                 r.rep.rc = 13
             }
             return false
@@ -1246,18 +1248,20 @@ priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
         cx.split_and(a.node, a.fp, a.size, a, INVARIANT, cx.plan.inv_names[i], mut parts)?
         for x in parts { all.push((INVARIANT, cx.plan.inv_names[i], x)) }
     }
-    for a in cx.plan.implied { all.push((IMPLIED, NONE, a)) }
+    for i in 0..cx.plan.implied.len() { all.push((IMPLIED, cx.plan.implied_names[i], cx.plan.implied[i])) }
     for (kind, name, act) in all { cx.add_check(mut r, kind, name, act) }
 }
 
 /// Takes the initial state whose codes are in `cs`. False: a violation was found.
 priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     cx.generated += 1
-    for a in cx.plan.implied_init.clone() {
+    for i in 0..cx.plan.implied_init.len() {
+        let a = cx.plan.implied_init[i]
         cx.fresh_eval()
         if !(cx.evalb(a.node, a.fp)?) {
             r.rep.status = "property"
-            r.rep.msg = "A property is violated by an initial state"
+            r.rep.name = cx.name(cx.plan.implied_init_names[i])
+            r.rep.msg = "Property ${r.rep.name} is violated by an initial state."
             r.rep.rc = 13
             return false
         }

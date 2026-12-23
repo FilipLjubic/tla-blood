@@ -81,13 +81,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
                 .Err(e) => {
                     rep.rc = e.rc
                     rep.msg = e.msg.clone()
-                    rep.status = if e.rc == 75 || e.rc == 76 { "runtime_error" } else if e.rc == 10 { "assumption" } else if e.rc == 14 { "assert" } else { "error" }
+                    rep.status = if e.rc == 10 { "assumption" } else if e.rc == 14 { "assertion" } else if e.rc == 150 { "parse_error" } else if e.rc == 151 { "config_error" } else { "runtime_error" }
                 }
             }
         }
         .None => {
             rep.rc = 151
-            rep.status = "error"
+            rep.status = "config_error"
             rep.msg = "Cannot read ${a.cfg}"
         }
     }
