@@ -820,14 +820,38 @@ pub fn Cx.binds_key(mut cx: Cx, y: Ir, v: u64, g: u64) -> bool fails { Stop } {
     true
 }
 
+priv fn Cx.target_let(cx: Cx, n: u32, fp: u64, mut lets: Vec<(u32, u32)>) -> u32 {
+    let l = cx.ir[n.to_u64()]
+    if l.op == .Let {
+        for i in 0..l.b.to_u64() { lets.push((cx.xs[l.a.to_u64() + 2 * i], cx.xs[l.a.to_u64() + 2 * i + 1])) }
+        return cx.target_let(l.c, fp, mut lets)
+    }
+    if l.op == .Loc {
+        let k = lets.len()
+        while k > 0 {
+            k -= 1
+            if lets[k].0 == l.a { return cx.target_let(lets[k].1, fp, mut lets) }
+        }
+    }
+    cx.target(n, fp)
+}
+
 /// The variable that `n` stands for on the left of an assignment, or NONE.
 pub fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
     let l = cx.ir[n.to_u64()]
     if l.op == .VarP || cx.init && l.op == .Var { return l.a }
     if l.op == .Prime && l.b != 0 && cx.sink == SINK_ANY { return cx.vars.len().to_u32() + l.b - 1 }
+    if l.op == .Call && l.c == 0 && cx.ops[l.a.to_u64()].state == 2 && cx.ops[l.a.to_u64()].fl & FL_REC == 0 && cx.ops[l.a.to_u64()].scope == NONE {
+        return cx.target(cx.ops[l.a.to_u64()].body, fp)
+    }
+    if l.op == .Let {
+        let lets: Vec<(u32, u32)> = []
+        return cx.target_let(n, fp, mut lets)
+    }
     if l.op == .Loc {
         let v = cx.st[fp + l.a.to_u64()]
         if v & 7 == T_NONE && v != UNDEF { return cx.target((v >> 35).to_u32(), (v >> 3) & 0xffff_ffff) }
+        if l.b != 0 { return cx.target(l.b, fp) }
     }
     NONE
 }
