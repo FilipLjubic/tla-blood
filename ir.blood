@@ -172,6 +172,7 @@ pub struct Ctx {
     pub pos: u32
     /// Contexts whose exported names are visible here.
     pub exts: Vec<u32>
+    pub ext_local: Vec<bool>
     pub map: Map<u32, Bind>
     pub locals: Map<u32, bool>
 }

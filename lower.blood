@@ -400,7 +400,7 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
     if cx.insts[inst.to_u64()].mods.get_cloned(module) is .Some(c) { return c }
     let pos = if outer != NONE { cx.nested_pos(cx.ctxs[outer.to_u64()].module, module) } else { NONE }
     let id = cx.ctxs.len().to_u32()
-    cx.ctxs.push(Ctx { module, inst, outer, pos, map: Map.new(), exts: [], locals: Map.new() })
+    cx.ctxs.push(Ctx { module, inst, outer, pos, map: Map.new(), exts: [], ext_local: [], locals: Map.new() })
     cx.insts[inst.to_u64()].mods.insert(module, id)
     let mname = cx.name(cx.ast.modules[module.to_u64()].name)
     let own = cx.own_modules.get_cloned(module) ?? false
@@ -410,6 +410,7 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
         let (m, m_outer) = cx.find_module(module, id, outer, e)?
         let c = cx.ctx_of(inst, m, m_outer)?
         cx.ctxs[id.to_u64()].exts.push(c)
+        cx.ctxs[id.to_u64()].ext_local.push(false)
     }
     let root = cx.insts[inst.to_u64()].root
     let consts = cx.ast.modules[module.to_u64()].constants.clone()
@@ -448,7 +449,7 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
                 cx.ctxs[id.to_u64()].map.insert(dname, over ?? b)
                 if dlocal { cx.ctxs[id.to_u64()].locals.insert(dname, true) }
             }
-            .Inst { id: i, local: _ } => {
+            .Inst { id: i, local } => {
                 let with = cx.ast.insts[i.to_u64()].with.clone()
                 let mod = cx.ast.insts[i.to_u64()].module
                 if is_std_module(cx.v.names.text(mod)) { continue }
@@ -456,6 +457,7 @@ pub fn Cx.ctx_of(mut cx: Cx, inst: u32, module: u32, outer: u32) -> u32 fails { 
                 let inner = cx.new_inst(move with, id, NONE, false)
                 let c = cx.ctx_of(inner, m, m_outer)?
                 cx.ctxs[id.to_u64()].exts.push(c)
+                cx.ctxs[id.to_u64()].ext_local.push(local)
             }
             .Assume(body) => { if root { cx.assumes.push((id, body)) } }
             .Module(_) => {}
@@ -1060,7 +1062,10 @@ priv fn Cx.find_before(cx: Cx, ctx: u32, name: u32, outside: bool, before: u32) 
     if c.map.get_cloned(name) is .Some(b) {
         if (!outside || !c.locals.contains(name)) && (before == NONE || cx.defined_before(c.module, name, before)) { return .Some(b) }
     }
-    for e in c.exts { if cx.find_before(e, name, true, NONE) is .Some(b) { return .Some(b) } }
+    for i in 0..c.exts.len() {
+        if outside && c.ext_local[i] { continue }
+        if cx.find_before(c.exts[i], name, true, NONE) is .Some(b) { return .Some(b) }
+    }
     if c.outer != NONE && !outside { return cx.find_before(c.outer, name, false, c.pos) }
     .None
 }
