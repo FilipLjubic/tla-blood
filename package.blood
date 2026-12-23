@@ -2,5 +2,5 @@ Package {
     name: "ttlab"
     version: "0.1.0"
     entry: "ttlab.main"
-    ffi: Ffi { symbols: ["_exit", "pthread_self", "pthread_get_stacksize_np"] }
+    ffi: Ffi { symbols: ["_exit", "pthread_self", "pthread_get_stacksize_np", "setenv"] }
 }

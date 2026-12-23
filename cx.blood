@@ -353,6 +353,8 @@ pub struct Cx {
     pub printed: str
     /// Whether to tell how a violation came about, and what was told.
     pub telling: bool
+    /// Threads that the search may use.
+    pub workers: u64
     /// Whether it is being told, so that nothing is printed again.
     pub muted: bool
     /// The depth the search had reached.
@@ -388,7 +390,7 @@ pub fn Cx.new() -> Cx {
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, calls: Map.new(), called: [], titles: Map.new(), dicts: [], fam: [], chunk: [], home: [], unis: [], uni_at: Map.new(), places: [],
         cands: [], cand_at: Map.new(), frees: [], free_at: Map.new(), lost: [], blind: false, peeked: false, cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, epochs: 0, let_node: Map.new(), forking: Map.new(), several: [], forked: [], w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0, nested_values: false,
-        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", telling: false, muted: false, reached: 0, tale: "", env: [], files: [], writes: [], wanted: ""
+        regs: Map.new(), reg_keys: [], can_halt: false, halt: false, initial: 0, level: 0, distinct: 0, generated: 0, queue: 0, seed: 0x9E37_79B9_7F4A_7C15, printed: "", telling: false, workers: 1, muted: false, reached: 0, tale: "", env: [], files: [], writes: [], wanted: ""
     }
 }
 

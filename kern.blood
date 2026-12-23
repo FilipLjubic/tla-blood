@@ -1532,6 +1532,8 @@ pub struct Space {
     /// Exact: lines of states | TOP. When the states are recorded two words: hash, more hash above the state number + 1.
     /// Otherwise lines, see `LINE`; the lowest bit of the second half of a hash is set there.
     pub table: Vec<u64>
+    /// The table in parts, while several workers fill it.
+    pub lots: Vec<Lot>
     pub record: bool
     pub word: Vec<u32>
     pub off: Vec<u32>
@@ -1539,7 +1541,7 @@ pub struct Space {
 }
 
 pub fn Space.new() -> Space {
-    Space { w: 0, data: Vec.with_capacity(VAST), n: 0, parent: Vec.with_capacity(VAST), nap: false, rest: Vec.with_capacity(VAST), exact: false, table: Vec.with_capacity(VAST), record: false, word: [], off: [], width: [] }
+    Space { w: 0, data: Vec.with_capacity(VAST), n: 0, parent: Vec.with_capacity(VAST), nap: false, rest: Vec.with_capacity(VAST), exact: false, table: Vec.with_capacity(VAST), lots: [], record: false, word: [], off: [], width: [] }
 }
 
 @inline(always)
@@ -1679,8 +1681,8 @@ priv fn add_n(
 /// Moves the batch into the space; the checks its new states need are in `b.fresh`.
 pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
     b.fresh.clear()
-    while s.crowded(n) { s.grow() }
-    let more = if s.exact {
+    while s.lots.len() == 0 && s.crowded(n) { s.grow() }
+    let more = if s.lots.len() > 0 { s.take_lots(mut b, n) } else if s.exact {
         add1(mut s.table, b.v, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
     } else if !s.record {
         add_lines(mut s.table, s.w, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
@@ -1718,14 +1720,14 @@ priv fn Space.grow(mut s: Space) {
     for _ in 0..more { s.table.push(0) }
     let aside: Vec<u64> = []
     if s.exact {
-        widen1(mut s.table, old / SPAN, mut aside)
-        refill1(mut s.table, aside)
+        widen1(mut s.table, old / SPAN, mut aside, 0)
+        refill1(mut s.table, aside, 0)
     } else if s.record {
         widen_n(mut s.table, old / 2, mut aside)
         refill_n(mut s.table, aside)
     } else {
-        widen_lines(mut s.table, old / SPAN, mut aside)
-        for i in 0..aside.len() / 2 { enter(mut s.table, aside[2 * i], aside[2 * i + 1]) }
+        widen_lines(mut s.table, old / SPAN, mut aside, 0)
+        for i in 0..aside.len() / 2 { enter(mut s.table, aside[2 * i], aside[2 * i + 1], 0) }
     }
 }
 
@@ -1755,9 +1757,9 @@ priv fn filled(t: [u64]) -> u64 requires t.len == 8 { (t[0] >> 63) + (t[1] >> 63
 /// Puts a state that is not in the table in the line for its hash, or the next one with a place.
 @inline(always)
 @overflow(wrap)
-priv fn enter(mut table: [u64], lo: u64, hi: u64) requires table.len >= 8 {
+priv fn enter(mut table: [u64], lo: u64, hi: u64, by: u32) requires table.len >= 8 {
     let lines = table.len / SPAN
-    let l = start_of(place(lo, hi), lines)
+    let l = start_of(place(lo, hi) << by, lines)
     while table[SPAN * l + 7] >> 32 == LINE {
         l += 1
         if l == lines { l = 0 }
@@ -1774,10 +1776,10 @@ priv fn put_in(mut table: [u64], at: u64, lo: u64, hi: u64) {
     table[at + 7] += 1u64 << 32
 }
 
-/// `widen1` by lines.
+/// `widen1` by lines. The first `by` bits of the hashes are the same in all of a table.
 @inline(never)
 @overflow(wrap)
-priv fn widen_lines(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 8 * old <= table.len {
+priv fn widen_lines(mut table: [u64], old: u64, mut aside: Vec<u64>, by: u32) requires 8 * old <= table.len {
     let lines = table.len / SPAN
     let l = old
     while l > 0 {
@@ -1791,7 +1793,7 @@ priv fn widen_lines(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 8 
         for i in 0..n {
             let lo = if i == 0 { k0 } else if i == 1 { k1 } else if i == 2 { k2 } else if i == 3 { k3 } else { k4 }
             let hi = if i == 0 { u0 << 32 } else if i == 1 { u0 >> 32 << 32 } else if i == 2 { u1 << 32 } else if i == 3 { u1 >> 32 << 32 } else { u2 << 32 }
-            let to = start_of(place(lo, hi), lines)
+            let to = start_of(place(lo, hi) << by, lines)
             if to >= l { while to < lines && table[SPAN * to + 7] >> 32 == LINE { to += 1 } }
             if to < l || to >= lines {
                 aside.push(lo)
@@ -1861,7 +1863,7 @@ priv fn add_lines(
 /// the few that do not are put `aside`.
 @inline(never)
 @overflow(wrap)
-priv fn widen1(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 8 * old <= table.len {
+priv fn widen1(mut table: [u64], old: u64, mut aside: Vec<u64>, by: u32) requires 8 * old <= table.len {
     let lines = table.len / SPAN
     let l = old
     while l > 0 {
@@ -1875,7 +1877,7 @@ priv fn widen1(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 8 * old
         for i in 0..SPAN {
             let e = keys[i]
             if e == 0 { break }
-            let to = start_of(spread(e & ~TOP), lines)
+            let to = start_of(spread(e & ~TOP) << by, lines)
             if to >= l { while to < lines && table[SPAN * to + 7] != 0 { to += 1 } }
             if to < l || to >= lines { aside.push(e) } else { table[SPAN * to + filled(table[SPAN * to..SPAN * to + SPAN])] = e }
         }
@@ -1908,10 +1910,10 @@ priv fn widen_n(mut table: [u64], old: u64, mut aside: Vec<u64>) requires 2 * ol
 
 @inline(never)
 @overflow(wrap)
-priv fn refill1(mut table: [u64], from: [u64]) requires table.len >= 8 {
+priv fn refill1(mut table: [u64], from: [u64], by: u32) requires table.len >= 8 {
     let lines = table.len / SPAN
     for i in 0..from.len() {
-        let l = start_of(spread(from[i] & ~TOP), lines)
+        let l = start_of(spread(from[i] & ~TOP) << by, lines)
         while table[SPAN * l + 7] != 0 {
             l += 1
             if l == lines { l = 0 }
@@ -1938,6 +1940,10 @@ priv fn refill_n(mut table: [u64], from: [u64]) requires table.len > 1 {
 /// An empty table for about `n` states.
 pub fn Space.clear_table(mut s: Space, n: u64) {
     let size: u64 = if n < 256 { 1024 } else if n < ROOMY / 4 { 4 * n } else { 2 * n }
+    if s.lots.len() > 0 {
+        s.lots = []
+        s.table = Vec.with_capacity(VAST)
+    }
     s.table.clear()
     for _ in 0..if s.exact { size / SPAN * SPAN + SPAN } else if s.record { 2 * size } else { (size / LINE + 1) * SPAN } { s.table.push(0) }
 }
@@ -1946,14 +1952,12 @@ pub fn Space.clear_table(mut s: Space, n: u64) {
 /// first one whose cache has no answer: (state, number).
 @inline(never)
 @overflow(wrap)
-pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64) {
-    let w = k.w
-    let hot = k.ok.hot.view_of()
-    let cells = k.ok.cells.view_of()
-    let needs = k.needs.view_of()
+pub fn settle(ok: Spots, needs: [u32], w: u64, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64) {
+    let hot = ok.hot.view_of()
+    let cells = ok.cells.view_of()
     let j = j0
-    if k.ok.one {
-        let set_only = k.ok.set_only
+    if ok.one {
+        let set_only = ok.set_only
         for i in i0..fresh.len() {
             let at = fresh[i] & 0xffff_ffff
             let n = needs[at].to_u64()
@@ -1979,8 +1983,8 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
         }
         return (fresh.len(), 0)
     }
-    let vw: u64 = if k.ok.set_only { 0 } else { 1 }
-    if k.ok.two {
+    let vw: u64 = if ok.set_only { 0 } else { 1 }
+    if ok.two {
         for i in i0..fresh.len() {
             let at = fresh[i] & 0xffff_ffff
             let n = needs[at].to_u64()
@@ -2000,8 +2004,8 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
         }
         return (fresh.len(), 0)
     }
-    let pw = k.ok.pw.view_of()
-    let pm = k.ok.pm.view_of()
+    let pw = ok.pw.view_of()
+    let pm = ok.pm.view_of()
     for i in i0..fresh.len() {
         let at = fresh[i] & 0xffff_ffff
         let n = needs[at].to_u64()
@@ -2038,13 +2042,13 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
 }
 
 /// Enters every one-word state in an empty table.
-pub fn Space.refill_exact(mut s: Space) { refill1(mut s.table, s.data) }
+pub fn Space.refill_exact(mut s: Space) { refill1(mut s.table, s.data, 0) }
 
 /// Enters state `id` under its hash.
 @overflow(wrap)
 pub fn Space.link(mut s: Space, lo: u64, hi: u64, id: u64) {
     if !s.record {
-        enter(mut s.table, lo, hi | 1u64 << 32)
+        enter(mut s.table, lo, hi | 1u64 << 32, 0)
         return
     }
     let size = s.table.len() / 2

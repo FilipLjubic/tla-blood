@@ -89,7 +89,7 @@ priv fn read_args() -> Args needs { std.sys.Env, std.sys.Fs } {
     a
 }
 
-priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs } fails { Stop } {
+priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let cfg = read_cfg(text, mut cx.v)?
     for c in cfg.consts { if c.module != NONE { cx.cfg_qualified = true } }
     cx.cfg = move cfg
@@ -138,7 +138,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     }
 }
 
-priv fn Cx.report(mut cx: Cx, a: Args) -> Report needs { std.sys.Fs } {
+priv fn Cx.report(mut cx: Cx, a: Args) -> Report needs { std.sys.Fs, std.tasks.Tasks } {
     let rep = Report.new()
     match move read_file(a.cfg) {
         .Some(text) => {
@@ -167,6 +167,7 @@ priv fn Cx.report(mut cx: Cx, a: Args) -> Report needs { std.sys.Fs } {
 extern service Stack {
     fn thread() -> u64 = "pthread_self";
     fn size(thread: u64) -> u64 = "pthread_get_stacksize_np";
+    fn setenv(name: std.ffi.CStr, @ptr value: [u8], over: i32) -> i32 = "setenv";
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
@@ -183,11 +184,20 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
         std.sys.Stdio.eprintln("Error: ${a.wrong}\n\n$USAGE")
         std.os.exit(1)
     }
-    if a.workers != "1" && !a.json { std.sys.Stdio.eprintln("Note: the search runs on one core.") }
+    let workers = std.os.cpu_count()
+    if a.workers != "auto" {
+        let given: Option<u64> = try std.num.parse_u64(a.workers)
+        workers = if given is .Some(n) && n > 0 { n } else { 1 }
+    }
     let deepest: u32 = 512
     provide { Stack } {
         let fit = Stack.size(Stack.thread()) / 32768
         if fit > 512 { deepest = fit.to_u32() }
+        // The pool of threads takes its size from here when it is first used.
+        let count: Vec<u8> = []
+        count.push_u64(workers)
+        count.push(0)
+        let _ = Stack.setenv(c"BLOOD_THREADS", count, 1)
     }
     let cx = Cx.new()
     let rep = Report.new()
@@ -195,7 +205,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
         cx.deepest = deepest
         cx.env = std.sys.Env.vars()
         cx.telling = !a.json
-        rep = cx.report(a)
+        cx.workers = workers
+        rep = provide { std.tasks.PoolTasks } { cx.report(a) }
         if cx.wanted == "" { break }
         let again = Cx.new()
         for f in cx.files { again.files.push(f.clone()) }

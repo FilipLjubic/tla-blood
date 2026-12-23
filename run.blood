@@ -142,6 +142,7 @@ pub struct Run {
     pub safety: SafetyMon
     pub probe: LiveProbe
     pub rep: Report
+    pub crew: Crew
 }
 
 priv fn bits_for(n: u64) -> u32 {
@@ -160,7 +161,7 @@ priv fn Run.new(memo: bool) -> Run {
         gslot: [], gat: [], gi: [], checks: [], members: [], kinds: [], lists: Map.new(), known: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], path: [], places: [], outer: [], kw: [], sw: [], reads: [], asks: [], ids: [], seats: [], saved: [], sym: Sym.new(), view_root: 0,
         view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [],
-        has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), probe: LiveProbe.new(), rep: Report.new()
+        has_possible: false, possible_hits: [], possible_roots: [], safety: SafetyMon.new(), probe: LiveProbe.new(), rep: Report.new(), crew: Crew.new()
     }
     r.k.mask.reserve(VAST)
     r.k.rec.reserve(VAST)
@@ -258,7 +259,7 @@ priv fn Cx.fits(cx: Cx, r: Run) -> bool {
 priv fn field(r: Run, slot: u64) -> u64 { (1u64 << r.s.width[slot]) - 1 }
 
 /// Codes of state `id` into `cs`.
-priv fn Cx.visit(mut cx: Cx, mut r: Run, id: u64) {
+pub fn Cx.visit(mut cx: Cx, mut r: Run, id: u64) {
     if r.cur == id { return }
     let base = id * r.s.w
     for i in 0..cx.ns {
@@ -271,7 +272,7 @@ priv fn Cx.visit(mut cx: Cx, mut r: Run, id: u64) {
 }
 
 /// Codes of the state in `next` into `cs`.
-priv fn Cx.unpack(mut cx: Cx, mut r: Run) {
+pub fn Cx.unpack(mut cx: Cx, mut r: Run) {
     for i in 0..cx.ns { cx.cs[3 * i] = ((r.next[r.s.word[i].to_u64()] >> r.s.off[i]) & field(r, i)).to_u32() }
     r.cur = INFINITE
 }
@@ -325,6 +326,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     r.s.data.truncate(r.s.w * r.s.n)
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
+    r.crew.checks += 1
     r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
     for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
     // Paths that listed a set do not know of its new chunk, nor does what is known about steps.
@@ -662,7 +664,7 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
 
 /// Makes the list of instances to ask when group `p.g` has the code it has now, or for its bit `p.x` is at;
 /// answers like `fill`.
-priv fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
+pub fn Cx.open(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let g = r.p.g
     cx.visit(mut r, r.p.id)
     let bits = g >= r.k.nv
@@ -739,6 +741,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
         r.members[to].push(i)
         for s in 0..cx.ns { sums[to][s] = sums[to][s] | r.checks[i.to_u64()].reads[s] }
     }
+    r.crew.checks += 1
     r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
     r.k.needs = [0, 0]
     r.lists = Map.new()
@@ -793,7 +796,7 @@ priv fn Cx.breadth(cx: Cx, r: Run, i: u64) -> u32 {
 }
 
 /// Voids all compiled leaves.
-priv fn Run.renew(mut r: Run) {
+pub fn Run.renew(mut r: Run) {
     r.renewed += 1
     r.stale = false
     r.void()
@@ -985,7 +988,7 @@ priv fn Cx.tally(mut cx: Cx, r: Run, new: u64) {
 
 /// Whether the checks of group `c` hold for the state in `next`, whose codes are in `cs`. The failing
 /// one is left in `rep`.
-priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { Stop } {
+pub fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { Stop } {
     let keep = r.memo && !beside
     let kind = r.kinds[c]
     while r.judged.len() <= c { r.judged.push(0) }
@@ -1075,7 +1078,8 @@ priv fn note_edges(b: Batch, n: u64, mut first: Vec<u32>, mut to: Vec<u32>) {
 }
 
 /// Adds the batch to the reached states and checks the new ones. False: a violation was found.
-priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
+priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fails { Stop } {
+    if r.crew.open && !cx.commit(mut r, r.p.id)? { return false }
     let first = r.s.n
     let w = r.s.w
     let n_batch = r.p.n
@@ -1095,7 +1099,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let i: u64 = 0
     let j: u64 = 0
     while i < r.b.fresh.len() {
-        let at = settle(r.k, r.s.data[first * w..r.s.data.len()], r.b.fresh, i, j)
+        let at = settle(r.k.ok, r.k.needs, r.s.w, r.s.data[first * w..r.s.data.len()], r.b.fresh, i, j)
         i = at.0
         j = at.1
         if i >= r.b.fresh.len() { break }
@@ -1116,7 +1120,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     i = 0
     j = 0
     while i < left.len() {
-        let at = settle(r.k, r.b.v[from * w..r.b.v.len()], left, i, j)
+        let at = settle(r.k.ok, r.k.needs, r.s.w, r.b.v[from * w..r.b.v.len()], left, i, j)
         i = at.0
         j = at.1
         if i >= left.len() { break }
@@ -1377,7 +1381,7 @@ priv fn Cx.turn(mut cx: Cx, mut r: Run, p: u64, n: u64) fails { Stop } {
 }
 
 /// Takes the successors in compiled leaf `a` of instance `i`; answers like `fill`.
-priv fn Cx.advance(mut cx: Cx, mut r: Run, a: u64, i: u64) -> u8 fails { Stop } {
+pub fn Cx.advance(mut cx: Cx, mut r: Run, a: u64, i: u64) -> u8 needs { std.tasks.Tasks } fails { Stop } {
     let set = r.insts[i].cells
     if set == NONE { return if cx.edges(mut r, a, false)? { 0 } else { 2 } }
     if (r.k.rec[a + 1] & ~CARE) + r.k.rec[a + 2] == 0 {
@@ -1451,7 +1455,7 @@ priv fn Cx.fill_cell(mut cx: Cx, mut r: Run, c: u64) -> u64 fails { Stop } {
 
 /// Takes the successors in compiled leaf `a` one at a time, with what the cells write when there are
 /// `cells`. False: a violation was found.
-priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { Stop } {
+priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool needs { std.tasks.Tasks } fails { Stop } {
     let one = r.s.exact
     r.singly += 1
     let m = r.k.rec[a + 1] & ~CARE
@@ -1558,7 +1562,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
 }
 
 /// After a violation in the middle of a batch: one that a state in the batch has comes before it.
-priv fn Cx.sooner(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
+priv fn Cx.sooner(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fails { Stop } {
     let rep = r.rep.clone()
     let end = r.end
     let next = r.next.clone()
@@ -1620,7 +1624,7 @@ priv fn Cx.note_possible_step(mut cx: Cx, mut r: Run, place: u64) fails { Stop }
 }
 
 /// Whether what was learned about group `c` tells that it holds for the state in `next`.
-priv fn Cx.holds_packed(cx: Cx, mut r: Run, c: u64) -> bool {
+pub fn Cx.holds_packed(cx: Cx, mut r: Run, c: u64) -> bool {
     for i in r.members[c] { if r.checks[i.to_u64()].direct { return false } }
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for i in r.members[c] {
@@ -1873,7 +1877,7 @@ priv fn Cx.terms(mut cx: Cx, mut r: Run, slot: u64, c: u32) -> u64 fails { Stop 
 }
 
 /// Works out one missing answer for the current state. 0 go on, 1 the layout must change, 2 a violation.
-priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
+pub fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 needs { std.tasks.Tasks } fails { Stop } {
     let spot = r.spot()
     let i = r.k.go.of[spot].to_u64()
     cx.visit(mut r, r.p.id)
@@ -1962,15 +1966,18 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
         r.p.j += 1
         return 0
     }
-    let put_a = if r.k.rec[a + 1] == 0 && r.k.rec[a + 2] == 0 && r.k.rec[a] < (1u64 << 61) {
-        TOP | r.k.rec[a] | (if r.k.rec[a + 4] != 0 { 1u64 << 62 } else { 0 }) | (if r.k.rec[a + 3] != 0 { 1u64 << 61 } else { 0 })
-    } else { a }
-    r.k.go.put(spot, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w], r.reads, put_a)
+    r.k.go.put(spot, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w], r.reads, brief(r.k.rec, a))
     0
 }
 
+/// What a cache keeps for compiled leaf `a`: the leaf, or how much it counts when it has no successors.
+pub fn brief(rec: [u64], a: u64) -> u64 {
+    if rec[a + 1] != 0 || rec[a + 2] != 0 || rec[a] >= 1u64 << 61 { return a }
+    TOP | rec[a] | (if rec[a + 4] != 0 { 1u64 << 62 } else { 0 }) | (if rec[a + 3] != 0 { 1u64 << 61 } else { 0 })
+}
+
 /// The cache the search is at.
-priv fn Run.spot(r: Run) -> u64 {
+pub fn Run.spot(r: Run) -> u64 {
     let g = r.p.g
     let x = r.s.data[r.p.id * r.s.w + r.k.gword[g]]
     let l = r.k.disp[r.k.gbase[g] + if g < r.k.nv { (x >> r.k.gshift[g]) & r.k.gmask[g] } else { r.p.x.trailing_zeros() }].to_u64()
@@ -1980,7 +1987,7 @@ priv fn Run.spot(r: Run) -> u64 {
 // ---------------------------------------------------------------- the search
 
 /// Explores all states. Violations end up in the report.
-pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
+pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run needs { std.tasks.Tasks } fails { Stop } {
     let r = Run.new(memo)
     let nv = cx.vars.len()
     cx.init_safety(mut r)?
@@ -2142,6 +2149,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     }
     r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0 || r.has_possible
     r.record = cx.plan.live.len() > 0
+    if memo && !r.record && !r.has_possible && !cx.can_halt && !r.safety.active && !r.probe.active && !r.probe.all && (!r.keyed || r.symmetric) && !cx.impure_plan() { r.crew.workers = cx.workers }
     r.s.record = r.record
     cx.layout(mut r)
     r.s.clear_table(total)
@@ -2204,7 +2212,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
             let fi: u64 = 0
             let fj: u64 = 0
             while fi < r.b.fresh.len() {
-                let at = settle(r.k, r.s.data[first * w..r.s.data.len()], r.b.fresh, fi, fj)
+                let at = settle(r.k.ok, r.k.needs, r.s.w, r.s.data[first * w..r.s.data.len()], r.b.fresh, fi, fj)
                 fi = at.0
                 fj = at.1
                 if fi >= r.b.fresh.len() { break }
@@ -2294,6 +2302,12 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     r
 }
 
+/// Whether anything looks at how the search goes, or changes something outside of the states.
+priv fn Cx.impure_plan(cx: Cx) -> bool {
+    for all in [cx.plan.next.clone(), cx.plan.invs.clone(), cx.plan.constraints.clone(), cx.plan.act_constraints.clone(), cx.plan.implied.clone()] { for a in all { if cx.ir[a.node.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return true } } }
+    false
+}
+
 /// Where in the batch the state is that became the new state number `i` of it.
 priv fn Run.nth_new(r: Run, i: u64, w: u64) -> u64 {
     let at = r.s.n - 1
@@ -2377,10 +2391,11 @@ priv fn Cx.start(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 }
 
 /// Goes through the states level by level. False: stopped early, the reason is in the report.
-priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
+priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fails { Stop } {
     let lo: u64 = 0
     let hi = r.s.n
     r.orb = Vec.filled(4 * r.sym.count + 1, 0)
+    r.crew.clock = std.perf.now_ns()
     let mark: u64 = 1
     let since: u64 = 0
     let expanded: u64 = 0
@@ -2405,6 +2420,23 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
         if cx.can_halt { r.p.end = lo + 1 }
         if cx.halt { return true }
         loop {
+            if r.crew.workers > 1 {
+                if r.many() {
+                    let went = try cx.round(mut r)
+                    let how = cx.outcome(mut r, went)?
+                    if how == 2 { return false }
+                    if how == 1 {
+                        if !cx.flush(mut r)? { return false }
+                        cx.refit(mut r)?
+                    }
+                    if r.stale { r.renew() }
+                    continue
+                }
+                if r.crew.calm > 0 && r.p.n == 0 {
+                    if r.p.end - r.p.id > r.crew.calm { r.p.end = r.p.id + r.crew.calm }
+                    r.crew.calm = 0
+                }
+            }
             let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut r.orb) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b) } else {
                 gen_n(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b)
             }
@@ -2498,7 +2530,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
 }
 
 /// The result of taking edges, after settling what was found before an error.
-priv fn Cx.outcome(mut cx: Cx, mut r: Run, move x: Result<u8, Stop>) -> u8 fails { Stop } {
+priv fn Cx.outcome(mut cx: Cx, mut r: Run, move x: Result<u8, Stop>) -> u8 needs { std.tasks.Tasks } fails { Stop } {
     match move x {
         .Ok(how) => how
         .Err(e) => {
@@ -2524,7 +2556,7 @@ priv fn Cx.stopped(mut cx: Cx, mut r: Run) {
 /// Counters for tuning.
 pub fn Cx.stats(cx: Cx, r: Run) -> str {
     let out: str = "slots ${cx.ns} words ${r.s.w} visits ${cx.trees.visits} misses ${cx.trees.misses} tree words ${cx.trees.t.len()} leaves ${cx.trees.lv.len()} objects ${cx.v.objs.len()}"
-    out.push(" caches ${r.k.go.of.len()} (${r.k.go.cells.len()} cells) renewed ${r.renewed} singly ${r.singly} groups ${r.gslot.len()} of ${r.insts.len()} cells ${r.cells.len()}; checks")
+    out.push(" caches ${r.k.go.of.len()} (${r.k.go.cells.len()} cells) renewed ${r.renewed} singly ${r.singly} rounds ${r.crew.rounds} hard ${r.crew.hard} us alone ${r.crew.spent[0] / 1000} split ${r.crew.spent[1] / 1000} expand ${r.crew.spent[2] / 1000} hard ${r.crew.spent[3] / 1000} fill ${r.crew.spent[4] / 1000} gather ${r.crew.spent[5] / 1000} commit ${r.crew.spent[6] / 1000} keep ${r.crew.spent[7] / 1000} groups ${r.gslot.len()} of ${r.insts.len()} cells ${r.cells.len()}; checks")
     for c in 0..r.members.len() {
         let bits: u32 = 0
         for s in 0..cx.ns {
