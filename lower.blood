@@ -2170,6 +2170,7 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
             body: 0, low: NONE, state: 2, lvl: 0, fl: 0, dom: NONE, memo: false
         })
         let saved = cx.save()
+        cx.flevel += 1
         cx.nslots = 0
         cx.depth = arity
         let s = a.scope
@@ -2183,10 +2184,13 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
             bargs.push(Arg { node: pnode, ctx: a.ctx, scope: s })
         }
         let body = cx.lower_bang(a.node, bargs, s)?
+        let own = cx.depth_of(a.scope)
+        let low = cx.low[body.to_u64()]
         cx.ops[o.to_u64()].body = body
         cx.ops[o.to_u64()].nslots = cx.nslots
         cx.ops[o.to_u64()].lvl = cx.ir[body.to_u64()].lvl
         cx.ops[o.to_u64()].fl = cx.ir[body.to_u64()].fl & (FL_IMPURE | FL_PRIME | FL_RAND)
+        cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
         cx.restore(saved)
     } else if x.k == .Name {
         let e = cx.lookup(a.scope, x.a)
