@@ -1150,6 +1150,7 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
         }
         .Bang => cx.lower_bang(n, [], s)?
         .Prime => {
+            if cx.in_prime { return stop(150, "Level error in applying operator ' at ${cx.at(n)}")? }
             let old = cx.in_prime
             cx.in_prime = true
             let a = cx.lower(x.a, s)?
