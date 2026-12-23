@@ -518,6 +518,7 @@ pub fn Cx.origin(cx: Cx, i: u64) -> u64 {
 /// Whether definition `n` is a function over a constant set, whose entries can be worked out one by one.
 pub fn Cx.entrywise(cx: Cx, n: u32) -> bool {
     let x = cx.ir[n.to_u64()]
+    if x.op == .FcnOp { return true }
     if x.lvl == 0 || x.fl & (FL_IMPURE | FL_RAND) != 0 { return false }
     if x.op == .Call { return x.c == 0 && !cx.ops[x.a.to_u64()].memo && cx.ops[x.a.to_u64()].fl & FL_REC == 0 && cx.entrywise(cx.ops[x.a.to_u64()].body) }
     if x.op != .Fcn { return false }
@@ -554,6 +555,10 @@ priv fn Cx.entry(mut cx: Cx, i: u64, n: u32, fp: u64, key0: u64) -> u64 fails { 
 /// `n`[`key`], without building the rest of `n` where its definition allows.
 pub fn Cx.part(mut cx: Cx, n: u32, fp: u64, key: u64) -> u64 fails { Stop } {
     let x = cx.ir[n.to_u64()]
+    if x.op == .FcnOp {
+        let f = closure_val(x.a, cx.frame_up(x.c, fp))
+        return cx.apply_op(f, [key])?
+    }
     if x.lvl > 0 || x.op == .Loc {
         match x.op {
             .Call => {

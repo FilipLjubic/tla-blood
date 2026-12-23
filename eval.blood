@@ -5,7 +5,7 @@ namespace ttlab
 priv const LINK_BITS: u64 = 0xffff_ffff
 
 pub fn thunk(node: u32, fp: u64) -> u64 { (((node.to_u64() << 32) | fp) << 3) | T_NONE }
-priv fn closure_val(op: u32, link: u64) -> u64 { (((op.to_u64() << 32) | link) << 3) | T_OP }
+pub fn closure_val(op: u32, link: u64) -> u64 { (((op.to_u64() << 32) | link) << 3) | T_OP }
 
 /// Lazy values: a shape of the current state (0), of the next state (1), or a patch (2).
 pub fn lazy(kind: u64, i: u32) -> u64 { (((i.to_u64() << 2) | kind) << 3) | T_LAZY }
@@ -2064,7 +2064,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
 }
 
 /// The frame `up - 1` links out of `fp`, or 0.
-priv fn Cx.frame_up(cx: Cx, up: u32, fp: u64) -> u64 {
+pub fn Cx.frame_up(cx: Cx, up: u32, fp: u64) -> u64 {
     if up == 0 { return 0 }
     let f = fp
     for _ in 1..up { f = cx.st[f - 1] }
@@ -2144,8 +2144,9 @@ priv fn Cx.divisible(cx: Cx, n: u32, fp: u64) -> bool {
         let v = cx.st[fp + x.a.to_u64()]
         if v & 7 != T_NONE || v == UNDEF { return false }
         let w = cx.st[cx.origin(fp + x.a.to_u64())]
-        return w & 7 == T_NONE && w != UNDEF && (cx.leads((w >> 35).to_u32(), (w >> 3) & LINK_BITS) || cx.entrywise((w >> 35).to_u32()))
+        return w & 7 == T_NONE && w != UNDEF && (cx.ir[w >> 35].op == .FcnOp || cx.leads((w >> 35).to_u32(), (w >> 3) & LINK_BITS) || cx.entrywise((w >> 35).to_u32()))
     }
+    if x.op == .FcnOp { return true }
     if x.lvl == 0 || x.op == .Var || x.op == .VarP { return false }
     x.op == .Call || x.op == .Fcn || x.op == .Tuple || x.op == .Rec || x.op == .If || x.op == .Let
 }
