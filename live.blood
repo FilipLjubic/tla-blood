@@ -3430,6 +3430,8 @@ pub fn Cx.probe_state(mut cx: Cx, mut r: Run, s: u64) fails { Stop } {
         let ok = match move res {
             .Ok(b) => b
             .Err(e) => {
+                let kind = lp.pool.atoms[idx].kind
+                let is_en = kind == L_ATOM_ENABLED || cx.ir[lp.pool.atoms[idx].act.node.to_u64()].op == .En
                 cx.sink = saved_sink
                 cx.given = saved_given
                 cx.primed = saved_primed
@@ -3437,7 +3439,8 @@ pub fn Cx.probe_state(mut cx: Cx, mut r: Run, s: u64) fails { Stop } {
                 cx.left = saved_left
                 cx.level = saved_level
                 r.probe = move lp
-                fail e
+                let rc = if e.rc == 75 && is_en && e.msg.contains("is undefined") { 151 } else { e.rc }
+                fail Stop { rc, msg: e.msg.clone() }
             }
         }
         let bit = if ok { L_BIT_TRUE } else { L_BIT_FALSE }
