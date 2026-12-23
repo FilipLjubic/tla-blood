@@ -76,7 +76,77 @@ priv fn Cx.fold(mut cx: Cx, op: u64, base: u64, xs: Vec<u64>) -> u64 fails { Sto
     let i = xs.len()
     while i > 0 {
         i -= 1
-        acc = cx.apply_op(op, [xs[i], acc])?
+        acc = cx.apply_op2(op, xs[i], acc)?
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn Cx.fold_fcn_fast(mut cx: Cx, op: u64, base: u64, g: u64) -> u64 fails { Stop } {
+    let o = cx.v.obj(g)
+    let n = o.n.to_u64()
+    if n == 0 { return base }
+    let val_at = if o.kind == O_SEQ { o.at } else { o.at + n }
+    let pure = cx.is_pure_op_val(op) && base & 7 < T_LAZY && g & 7 < T_LAZY && cx.v.in_scratch == 0
+    if pure {
+        if cx.v.fold_cache.len() == 0 {
+            cx.v.fold_cache = Vec.filled(16384, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+        }
+        let tag = ((op >> 35) << 3) | 1 | 0x8000_0000_0000_0000
+        let h = mix(mix(tag, base), g) & 16383
+        let e = cx.v.fold_cache[h]
+        if e.tag == tag && e.k0 == base && e.k1 == g && e.k2 == 0 && e.k3 == 0 { return e.val }
+        let imp0 = cx.impure
+        let acc = base
+        let i = n
+        while i > 0 {
+            i -= 1
+            acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)?
+        }
+        if acc & 7 < T_LAZY && cx.impure == imp0 {
+            cx.v.fold_cache[h] = Memo4 { tag, k0: base, k1: g, k2: 0, k3: 0, val: acc }
+        }
+        return acc
+    }
+    let acc = base
+    let i = n
+    while i > 0 {
+        i -= 1
+        acc = cx.apply_op2(op, cx.v.data[val_at + i], acc)?
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn Cx.fold_set_fast(mut cx: Cx, op: u64, base: u64, s: u64) -> u64 fails { Stop } {
+    let n = cx.v.set_len(s)
+    if n == 0 { return base }
+    let pure = cx.is_pure_op_val(op) && base & 7 < T_LAZY && s & 7 < T_LAZY && cx.v.in_scratch == 0
+    if pure {
+        if cx.v.fold_cache.len() == 0 {
+            cx.v.fold_cache = Vec.filled(16384, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+        }
+        let tag = ((op >> 35) << 3) | 2 | 0x8000_0000_0000_0000
+        let h = mix(mix(tag, base), s) & 16383
+        let e = cx.v.fold_cache[h]
+        if e.tag == tag && e.k0 == base && e.k1 == s && e.k2 == 0 && e.k3 == 0 { return e.val }
+        let imp0 = cx.impure
+        let acc = base
+        let i = n
+        while i > 0 {
+            i -= 1
+            acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)?
+        }
+        if acc & 7 < T_LAZY && cx.impure == imp0 {
+            cx.v.fold_cache[h] = Memo4 { tag, k0: base, k1: s, k2: 0, k3: 0, val: acc }
+        }
+        return acc
+    }
+    let acc = base
+    let i = n
+    while i > 0 {
+        i -= 1
+        acc = cx.apply_op2(op, cx.v.set_at(s, i), acc)?
     }
     acc
 }
@@ -524,16 +594,28 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         .FoldSet | .FoldFunction | .FoldSeq | .FoldFunctionOnSet => {
             let op = cx.eval(cx.xs[at], fp)?
             let base = cx.evalf(cx.xs[at + 1], fp)?
-            let xs: Vec<u64> = []
             if f == .FoldSet {
-                let s = cx.evalf(cx.xs[at + 2], fp)?
-                xs = cx.elements(s)?
-            } else {
-                let g = cx.eval(cx.xs[at + 2], fp)?
-                let d = cx.domain(g)?
-                if f == .FoldFunctionOnSet { d = cx.set_arg(cx.xs[at + 3], fp)? }
-                for i in 0..cx.v.set_len(d) { xs.push(cx.index(g, cx.v.set_at(d, i))?) }
+                let s0 = cx.evalf(cx.xs[at + 2], fp)?
+                let s = cx.v.explicit(s0)?
+                return cx.fold_set_fast(op, base, s)?
             }
+            let g0 = cx.eval(cx.xs[at + 2], fp)?
+            if f == .FoldFunctionOnSet {
+                let d = cx.set_arg(cx.xs[at + 3], fp)?
+                let n = cx.v.set_len(d)
+                if n == 0 { return base }
+                let xs: Vec<u64> = Vec.with_capacity(n)
+                for i in 0..n { xs.push(cx.index(g0, cx.v.set_at(d, i))?) }
+                return cx.fold(op, base, xs)?
+            }
+            let g = cx.force(g0)?
+            if is_fcn_kind(cx.v.kind(g)) {
+                return cx.fold_fcn_fast(op, base, g)?
+            }
+            let d = cx.domain(g)?
+            let n = cx.v.set_len(d)
+            let xs: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { xs.push(cx.index(g, cx.v.set_at(d, i))?) }
             cx.fold(op, base, xs)?
         }
         .MapThenFoldSet => {
@@ -558,7 +640,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let op = cx.eval(cx.xs[at], fp)?
             let acc = cx.evalf(cx.xs[at + 1], fp)?
             let s = cx.seq(cx.xs[at + 2], fp, "FoldLeft")?
-            for i in 0..cx.seq_len(s) { acc = cx.apply_op(op, [acc, cx.seq_at(s, i)])? }
+            for i in 0..cx.seq_len(s) { acc = cx.apply_op2(op, acc, cx.seq_at(s, i))? }
             acc
         }
         .FoldRight => {
@@ -568,7 +650,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let i = cx.seq_len(s)
             while i > 0 {
                 i -= 1
-                acc = cx.apply_op(op, [cx.seq_at(s, i), acc])?
+                acc = cx.apply_op2(op, cx.seq_at(s, i), acc)?
             }
             acc
         }
@@ -580,7 +662,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             let xs: Vec<u64> = []
             for i in 0..o.n.to_u64() {
                 let h = base
-                for _ in 0..int_of(cx.v.val_at(o, i)) { h = cx.apply_op(op, [h, cx.v.key_at(o, i)])? }
+                for _ in 0..int_of(cx.v.val_at(o, i)) { h = cx.apply_op2(op, h, cx.v.key_at(o, i))? }
                 xs.push(h)
             }
             cx.fold(op, base, xs)?
