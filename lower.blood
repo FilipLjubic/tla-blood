@@ -659,6 +659,16 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
         }
         .If => {
             let c = cx.lower(x.a, s)?
+            if cx.expanding > 0 && cx.ir[c.to_u64()].lvl == 0 && cx.ir[c.to_u64()].fl & (FL_IMPURE | FL_RAND) == 0 && cx.is_closed(c) {
+                let sp = cx.sp
+                let cv = try cx.evalb(c, 0)
+                cx.sp = sp
+                match move cv {
+                    .Ok(true) => return cx.lower(x.b, s)?
+                    .Ok(false) => return cx.lower(x.c, s)?
+                    .Err(_) => {}
+                }
+            }
             let a = cx.lower(x.b, s)?
             let b = cx.lower(x.c, s)?
             let base = cx.kids.len()
@@ -1359,10 +1369,36 @@ priv fn Cx.closure(mut cx: Cx, a: Arg) -> u32 fails { Stop } {
     r
 }
 
+/// Whether `n` can be evaluated with no enclosing frame (no Loc/Up/Var/Prime).
+priv fn Cx.is_closed(cx: Cx, n: u32) -> bool {
+    if n == NONE { return true }
+    let x = cx.ir[n.to_u64()]
+    if x.lvl != 0 || x.fl & (FL_IMPURE | FL_RAND | FL_PRIME) != 0 { return false }
+    match x.op {
+        .Const | .Memo => true
+        .Loc | .Up | .Var | .VarP | .Prime | .Lam | .CallArg | .FcnOp => false
+        .Not | .Neg | .Union | .Domain => cx.is_closed(x.a)
+        .Imp | .Iff | .Eq | .Ne | .In | .NotIn | .SubEq | .App | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Range | .Cup | .Cap | .Diff | .Subset | .FcnCall => {
+            cx.is_closed(x.a) && cx.is_closed(x.b)
+        }
+        .If => cx.is_closed(x.a) && cx.is_closed(x.b) && cx.is_closed(x.c)
+        .Field => cx.is_closed(x.a)
+        .And | .Or | .Tuple | .SetOf | .Prod => {
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() { if !cx.is_closed(cx.xs[i]) { return false } }
+            true
+        }
+        .B => {
+            for i in x.b.to_u64()..(x.b + x.c).to_u64() { if !cx.is_closed(cx.xs[i]) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
 /// Replaces a call by the operator's body, so that primes inside see the arguments.
 priv fn Cx.expand(mut cx: Cx, o: u32, args: Vec<Arg>) -> u32 fails { Stop } {
     let op = cx.ops[o.to_u64()]
-    if cx.expanding > 200 { return stop(150, "Recursive action definitions are not supported")? }
+    if cx.expanding > 200 { return stop(255, "Recursive action definitions are not supported")? }
     cx.expanding += 1
     let s = op.scope
     let lets: Vec<(u32, u32)> = []

@@ -1354,6 +1354,7 @@ fn Cx.wrap_lets_clean(mut cx: Cx, node: u32, lets: [u32]) -> u32 {
         let prev = cur
         cur = cx.ir.len().to_u32()
         cx.ir.push(Ir { op: .Let, lvl, fl, a: ln.a, b: ln.b, c: prev })
+        cx.low.push(NONE)
     }
     cur
 }
@@ -1366,6 +1367,7 @@ fn Cx.make_atom(mut cx: Cx, mut p: TPool, kind: u8, act_kind: u8, node: u32, var
     if kind == L_ATOM_ENABLED {
         en_node = cx.ir.len().to_u32()
         cx.ir.push(Ir { op: .En, lvl: 1, fl: FL_PRIME, a: wn, b: 0, c: 0 })
+        cx.low.push(NONE)
     }
     let var_slots: Vec<u32> = []
     let all_vars = false
@@ -1475,6 +1477,7 @@ fn Cx.lower_temp(mut cx: Cx, mut p: TPool, n: u32, fp: u64, size: u32, mut lets:
         if cx.ir[x.b.to_u64()].lvl > 2 { return stop(255, "WF action cannot contain temporal operators")? }
         let an = cx.ir.len().to_u32()
         cx.ir.push(Ir { op: .AnAct, lvl: 2, fl: FL_PRIME, a: x.b, b: x.a, c: 0 })
+        cx.low.push(NONE)
         let en = cx.make_atom(mut p, L_ATOM_ENABLED, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
         let ang = cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
         let d = p.disj2(p.neg(en), ang)
@@ -1485,6 +1488,7 @@ fn Cx.lower_temp(mut cx: Cx, mut p: TPool, n: u32, fp: u64, size: u32, mut lets:
         if cx.ir[x.b.to_u64()].lvl > 2 { return stop(255, "SF action cannot contain temporal operators")? }
         let an = cx.ir.len().to_u32()
         cx.ir.push(Ir { op: .AnAct, lvl: 2, fl: FL_PRIME, a: x.b, b: x.a, c: 0 })
+        cx.low.push(NONE)
         let en = cx.make_atom(mut p, L_ATOM_ENABLED, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
         let ang = cx.make_atom(mut p, L_ATOM_ACTION, L_ACT_AN, an, x.a, x.b, fp, size, lets, next_acts)
         let off = p.event(p.always(p.neg(en)))
@@ -1830,11 +1834,13 @@ fn Cx.live_raw_allowed(mut cx: Cx, mut rt: LiveRt) -> bool fails { Stop } {
     for c in rt.constraints {
         let pn = cx.ir.len().to_u32()
         cx.ir.push(Ir { op: .Prime, lvl: 2, fl: FL_PRIME, a: c.node, b: 0, c: 0 })
+        cx.low.push(NONE)
         cx.given = false
         cx.primed = false
         cx.init = false
         let ok = cx.evalb(pn, c.fp)?
         cx.ir.truncate(pn.to_u64())
+        cx.low.truncate(pn.to_u64())
         if !ok { return false }
     }
     for ac in rt.act_constraints {
@@ -3161,6 +3167,7 @@ pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
             .Ok(id) => id
             .Err(_) => {
                 cx.ir.truncate(ir_len)
+                cx.low.truncate(ir_len)
                 return
             }
         }
@@ -3176,6 +3183,7 @@ pub fn Cx.init_safety(mut cx: Cx, mut r: Run) fails { Stop } {
     }
     if trackers.len() == 0 {
         cx.ir.truncate(ir_len)
+        cx.low.truncate(ir_len)
         return
     }
     r.safety = SafetyMon { active: true, pool, trackers, cur_s: INFINITE }
@@ -3316,9 +3324,9 @@ pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) -> bool fails { Stop } {
         while work.len() > 0 {
             let (s, p) = work[work.len() - 1]
             work.truncate(work.len() - 1)
-            if s + 1 >= r.first.len() { continue }
+            if s >= r.first.len() { continue }
             let e0 = r.first[s].to_u64()
-            let e1 = r.first[s + 1].to_u64()
+            let e1 = if s + 1 < r.first.len() { r.first[s + 1].to_u64() } else { r.to.len() }
             let sr = sm.trackers[ti].tab.particles[p.to_u64()].succ
             for e in e0..e1 {
                 let to = r.to[e].to_u64()
@@ -3348,9 +3356,62 @@ pub fn Cx.safety_batch(mut cx: Cx, mut r: Run, n: u64) -> bool fails { Stop } {
     true
 }
 
+/// Purely propositional truth value of a temporal formula without folding `[]`/`<>` over bools:
+/// 0 = false, 1 = true, 2 = unknown. Matches ttla's `prop_bool_val` (keeps `<>TRUE => <>[]TRUE` ok).
+fn Cx.prop_tri(cx: Cx, n: u32) -> u8 {
+    let x = cx.ir[n.to_u64()]
+    match x.op {
+        .Const => {
+            let v = cx.consts[x.a.to_u64()]
+            if v == TRUE { 1 } else if v == FALSE { 0 } else { 2 }
+        }
+        .Not => {
+            let a = cx.prop_tri(x.a)
+            if a == 0 { 1 } else if a == 1 { 0 } else { 2 }
+        }
+        .And => {
+            let unknown = false
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() {
+                let k = cx.prop_tri(cx.xs[i])
+                if k == 0 { return 0 }
+                if k == 2 { unknown = true }
+            }
+            if unknown { 2 } else { 1 }
+        }
+        .Or => {
+            let unknown = false
+            for i in x.a.to_u64()..(x.a + x.b).to_u64() {
+                let k = cx.prop_tri(cx.xs[i])
+                if k == 1 { return 1 }
+                if k == 2 { unknown = true }
+            }
+            if unknown { 2 } else { 0 }
+        }
+        .Imp => {
+            let a = cx.prop_tri(x.a)
+            let b = cx.prop_tri(x.b)
+            if a == 0 || b == 1 { 1 } else if a == 1 && b == 0 { 0 } else { 2 }
+        }
+        .Iff => {
+            let a = cx.prop_tri(x.a)
+            let b = cx.prop_tri(x.b)
+            if a == 2 || b == 2 { 2 } else if a == b { 1 } else { 0 }
+        }
+        _ => 2
+    }
+}
+
 /// Rejects properties whose negation simplifies to FALSE before searching.
 pub fn Cx.check_tautology(mut cx: Cx) fails { Stop } {
     if cx.plan.live.len() == 0 { return }
+    let direct = true
+    for pr in cx.plan.live {
+        if cx.prop_tri(pr.node) != 1 {
+            direct = false
+            break
+        }
+    }
+    if !direct { return }
     let ir_len = cx.ir.len()
     let pool = TPool.new()
     let prop_ids: Vec<u32> = []
@@ -3363,11 +3424,13 @@ pub fn Cx.check_tautology(mut cx: Cx) fails { Stop } {
             .Ok(id) => prop_ids.push(id)
             .Err(_) => {
                 cx.ir.truncate(ir_len)
+                cx.low.truncate(ir_len)
                 return
             }
         }
     }
     cx.ir.truncate(ir_len)
+    cx.low.truncate(ir_len)
     let nr = try normalize_temporal(mut pool, [], prop_ids)
     match move nr {
         .Ok(norm) => {
@@ -3397,6 +3460,7 @@ pub fn Cx.check_live(mut cx: Cx, mut r: Run) fails { Stop } {
         if cx.ir[f.act.node.to_u64()].lvl > 2 { return stop(255, "Fairness action cannot contain temporal operators")? }
         let an = cx.ir.len().to_u32()
         cx.ir.push(Ir { op: .AnAct, lvl: 2, fl: FL_PRIME, a: f.act.node, b: f.vars.node, c: 0 })
+        cx.low.push(NONE)
         let en = cx.make_atom(mut pool, L_ATOM_ENABLED, L_ACT_AN, an, f.vars.node, f.act.node, f.act.fp, f.act.size, lets, next_acts)
         let ang = cx.make_atom(mut pool, L_ATOM_ACTION, L_ACT_AN, an, f.vars.node, f.act.node, f.act.fp, f.act.size, lets, next_acts)
         let id = if f.strong {
