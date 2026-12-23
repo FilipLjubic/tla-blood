@@ -2,7 +2,7 @@
 
 A TLA+ model checker. It is the checking core of [ttla](https://github.com/voiys/tiger-tla) 0.16.0, rewritten in [Blood](https://github.com/anomalyco/blood).
 
-Across 171 models from ttla's speed tests, it gives the same results in about a third of the CPU time: 10.6 s instead of 30.2 s. On the four of them where ttla counts states differently from TLC, ttlab matches TLC.
+Across 171 models from ttla's speed tests, it gives the same results in about a third of the CPU time: 10.8 s instead of 30.6 s. On the four of them where ttla counts states differently from TLC, ttlab matches TLC.
 
 ## Build and run
 
@@ -15,7 +15,7 @@ You need Blood 0.0.19 and Python 3. It has only been built and tested on macOS w
 ./ttlab -json Spec.tla              # one line of JSON
 ```
 
-`build.sh` also gives the program a 1 GB stack, which deeply recursive specs need. A plain `blood build` works too, but gives up on them sooner.
+`build.sh` turns on full optimization and gives the program a 1 GB stack, which deeply recursive specs need. A plain `blood build` works too, but is slower and gives up on such specs sooner.
 
 The options and exit codes are ttla's. The JSON line has the same fields, without `outdegree`, `error_code` and `hints`.
 
@@ -59,15 +59,17 @@ CPU time on one core of an Apple M5 Pro, ttla and ttlab taking turns, best of th
 
 | | Models | ttla | ttlab | Faster, total time | Faster, average model |
 |---|---:|---:|---:|---:|---:|
-| All models | 171 | 30.2 s | 10.6 s | 2.8x | 2.8x |
-| Models that take ttla 20 ms or more | 72 | 29.6 s | 10.3 s | 2.9x | 3.8x |
-| All models, built with a profile | 171 | 29.9 s | 9.7 s | 3.1x | 3.0x |
+| All models | 171 | 30.6 s | 10.8 s | 2.8x | 2.8x |
+| Models that take ttla 20 ms or more | 73 | 30.0 s | 10.5 s | 2.9x | 3.7x |
+| All models, built with a profile | 171 | 30.3 s | 10.0 s | 3.0x | 3.0x |
 
 - The other models are small and mostly measure startup time.
-- Nine short models are slower than in ttla. The worst are Barriers (119 ms instead of 35), MCVoting (28 instead of 12) and GameOfLife (22 instead of 13).
-- Memory is about the same: 436 MB for the largest model, 410 in ttla.
-- ttla can use all cores and ttlab cannot. With 18 cores ttla finishes the larger models sooner: MCBoulanger takes it 0.2 s, ttlab needs 1.1 s.
-- The profile was recorded on 159 of the 171 models, so expect a little less from it on other specs.
+- Nine short models are slower than in ttla. The worst are Barriers (127 ms instead of 36), MCVoting (29 instead of 13) and GameOfLife (22 instead of 13).
+- Memory: the largest model takes 436 MB (410 in ttla). Medium-sized models can take much more than in ttla: FastPaxos 206 MB instead of 18, MCNanoMedium 290 instead of 68.
+- ttla can use all cores and ttlab cannot. With 18 cores ttla finishes the larger models sooner: MCBoulanger takes ttla 0.2 s and ttlab 1.1 s.
+- The profile was recorded on 159 of the 171 models, which make up nearly all of the time. Expect less from it on other specs.
+- 21 of the models stop at a violation. Both programs report the same violation at the same depth, though state counts at that point can differ.
+- One model from ttla's speed tests is left out. EWD998ChanTrace reads a recorded trace that ttla's repository does not include. With the recording from tlaplus/examples ttla takes 17 s and ttlab 0.01 s, with the same 659 states.
 
 ## How it works
 
@@ -93,13 +95,16 @@ Where ttla and TLC disagree, ttlab follows TLC. These cases still differ from TL
 
 - Functions over infinite sets can be applied, but not stored in a record, compared or kept in a state.
 - An error in a part of a formula that did not decide the result can go unreported.
-- A run that stops at an error can report other state counts, or another violating state of the same depth.
+- A run that stops at an error can report different state counts, or a different violating state at the same depth.
 - An error inside a temporal formula ends with 75, as in ttla. TLC ends with 255.
 - A safety property that needs more than one state can be missed when a VIEW is set. ttla misses it too.
-- `CHOOSE` over strings can pick another element when a name in the spec has the same text as one of the strings.
+- `CHOOSE` over strings can pick a different element when a name in the spec has the same text as one of the strings.
+- A set of consecutive integers is printed as `{1, 2, 3}`, even where the spec says `1..3`.
 - In a counterexample, long values are printed on one line. A counterexample to a temporal property can be longer than TLC's.
 - `IOExec` and the other operators that start programs are missing.
 - Recursion stops at about 32,000 nested calls. TLC stops much earlier, ttla later.
+- An expression with a prime inside another prime is refused even where TLC ignores it because it is never used.
+- `ChiSquare` and the few other operators that exist only in TLC's Java code are missing.
 
 ## License
 
