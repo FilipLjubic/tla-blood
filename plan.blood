@@ -282,6 +282,15 @@ priv fn Cx.given_all(cx: Cx, parts: Vec<Part>) -> bool {
     true
 }
 
+/// Whether `parts` lead to at most one successor.
+priv fn Cx.one_way(cx: Cx, parts: Vec<Part>) -> bool {
+    for p in parts {
+        let x = cx.ir[p.node.to_u64()]
+        if p.item == NONE && x.lvl > 1 && x.op != .Eq && x.op != .Unch { return false }
+    }
+    true
+}
+
 /// The action `pre` /\ `todo`, where `todo` is in reverse order, split into `out`. `of` tells which
 /// element, if any, it is for.
 priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, of: Act, mut out: Vec<Act>) fails { Stop } {
@@ -332,7 +341,9 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
             done.push(p)
             continue
         }
-        if x.op == .Or && x.lvl > 1 && out.len() + x.b.to_u64() <= most {
+        // With a view it matters which successor comes first.
+        let loose = cx.plan.view.node == NONE || cx.one_way(done)
+        if x.op == .Or && x.lvl > 1 && loose && out.len() + x.b.to_u64() <= most {
             for i in 0..x.b.to_u64() {
                 let more = left.clone()
                 more.push(Part { node: cx.xs[x.a.to_u64() + i], size: p.size, fp: p.fp, item: NONE })
@@ -352,7 +363,7 @@ priv fn Cx.split_parts(mut cx: Cx, pre: Vec<Part>, todo: Vec<Part>, most: u64, o
             continue
         }
         // With a view the instances cannot be grouped, so that many small ones are not worth it.
-        if x.op == .Any && x.lvl > 1 && (cx.plan.view.node == NONE || x.b == 1) {
+        if x.op == .Any && x.lvl > 1 && loose && (cx.plan.view.node == NONE || x.b == 1) {
             if cx.fixed_binder(x, p.fp)? {
                 let frames = cx.spread_first(x, p.fp, p.size)?
                 if out.len() + frames.len() <= most {
@@ -796,6 +807,15 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails {
     cx.plan.live_names.push(name)
 }
 
+/// Whether doing `a` again comes to the same.
+priv fn Cx.steady(cx: Cx, a: Act) -> bool {
+    if a.node == NONE { return true }
+    let fl = cx.ir[a.node.to_u64()].fl
+    if fl & (FL_IMPURE | FL_RAND) != 0 { return false }
+    if fl & FL_REC != 0 { for x in cx.ir { if x.fl & (FL_IMPURE | FL_RAND) != 0 { return false } } }
+    true
+}
+
 /// Fills `cx.plan` from the configuration.
 pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
     if cx.cfg.spec != NONE {
@@ -835,6 +855,10 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let (a, _) = cx.root(i)?
         if !cx.granted(a.node, a.fp, "action constraint", i)? { cx.plan.act_constraints.push(a) }
     }
+    cx.plan.steady = cx.steady(cx.plan.step)
+    for a in cx.plan.constraints { if !cx.steady(a) { cx.plan.steady = false } }
+    for a in cx.plan.act_constraints { if !cx.steady(a) { cx.plan.steady = false } }
+    for a in cx.plan.implied { if !cx.steady(a) { cx.plan.steady = false } }
     if cx.cfg.view != NONE {
         cx.plan.view = cx.root(cx.cfg.view)?.0
         let vars: Vec<u32> = []

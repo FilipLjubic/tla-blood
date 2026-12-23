@@ -201,7 +201,14 @@ priv fn Cx.bound(mut cx: Cx) -> bool {
     plain
 }
 
-priv fn compound(op: I) -> bool { op == .And || op == .Or || op == .Any || op == .All || op == .If || op == .Imp || op == .Case || op == .Let || op == .Call || op == .Memo || op == .Const || op == .App }
+priv fn compound(op: I) -> bool { op == .And || op == .Or || op == .Any || op == .All || op == .If || op == .Imp || op == .Case || op == .Let || op == .Call || op == .Memo || op == .Const || op == .App || op == .CallArg }
+
+/// More ways than can be gone through; counts stop here.
+const COUNTLESS: u64 = 1 << 40
+
+priv fn capped(n: u64) -> u64 { if n > COUNTLESS { COUNTLESS } else { n } }
+
+priv fn times(a: u64, b: u64) -> u64 { if b != 0 && a > COUNTLESS / b { COUNTLESS } else { a * b } }
 
 /// Whether the ways to make the state formula `n` true may have to be counted, remembered.
 priv fn Cx.many(mut cx: Cx, n: u32) -> bool {
@@ -222,7 +229,7 @@ priv fn Cx.ways(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
             for i in x.a.to_u64()..(x.a + x.b).to_u64() {
                 let w = cx.ways(cx.xs[i], fp)?
                 if w == 0 || w == INFINITE { return w }
-                all *= w
+                all = times(all, w)
             }
             all
         }
@@ -231,7 +238,7 @@ priv fn Cx.ways(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
             for i in x.a.to_u64()..(x.a + x.b).to_u64() {
                 let w = cx.ways(cx.xs[i], fp)?
                 if w == INFINITE { return w }
-                all += w
+                all = capped(all + w)
             }
             all
         }
@@ -269,6 +276,13 @@ priv fn Cx.ways(mut cx: Cx, n: u32, fp: u64) -> u64 fails { Stop } {
             cx.sp = old
             w
         }
+        .CallArg => {
+            let old = cx.sp
+            let (body, f) = cx.enter_arg(x, fp)?
+            let w = cx.ways(body, f)?
+            cx.sp = old
+            w
+        }
         .Memo | .Const => {
             let inner = if x.op == .Const { x.b } else if x.c == 0 { x.a } else { 0 }
             if inner == 0 || !cx.forks(inner, mut []) { return if cx.evalb(n, fp)? { 1 } else { 0 } }
@@ -303,7 +317,7 @@ priv fn Cx.ways_any(mut cx: Cx, x: Ir, fp: u64, i: u64) -> u64 fails { Stop } {
             cx.bind(t, e, fp)?
             let w = if last { cx.ways(x.c, fp)? } else { cx.ways_any(x, fp, i + 1)? }
             if w == INFINITE { return w }
-            all += w
+            all = capped(all + w)
         }
         return all
     }
@@ -313,7 +327,7 @@ priv fn Cx.ways_any(mut cx: Cx, x: Ir, fp: u64, i: u64) -> u64 fails { Stop } {
         cx.bind(t, e, fp)?
         let w = if last { cx.ways(x.c, fp)? } else { cx.ways_any(x, fp, i + 1)? }
         if w == INFINITE { return w }
-        all += w
+        all = capped(all + w)
     }
     all
 }
@@ -344,7 +358,7 @@ priv fn Cx.ways_all(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
             all = w
             break
         }
-        all *= w
+        all = times(all, w)
     }
     cx.v.tmp.truncate(base)
     all
@@ -353,16 +367,16 @@ priv fn Cx.ways_all(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
 /// Makes `n` true in every possible way and runs continuation `k` for each; true means stop.
 pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
     let x = cx.ir[n.to_u64()]
-    if x.lvl <= 1 && cx.sink == SINK_NEXT && !cx.init && !cx.can_halt && x.fl & (FL_IMPURE | FL_RAND) == 0 && compound(x.op) {
+    if x.lvl <= 1 && cx.sink == SINK_NEXT && !cx.init && !cx.can_halt && !cx.veiled && cx.plan.steady && compound(x.op) {
         if !cx.many(n) { return cx.guard(n, fp, k)? }
         let w = cx.ways(n, fp)?
         if w == 0 { return false }
         if w != INFINITE {
             // The rest comes out the same each time.
-            let times = cx.times
-            cx.times = times * w
+            let old = cx.times
+            cx.times = times(old, w)
             let r = cx.run_cont(k)?
-            cx.times = times
+            cx.times = old
             return r
         }
     }
@@ -432,11 +446,27 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             if op.memo && !(cx.init && (x.lvl > 0 || x.fl & FL_PARAM != 0)) && (cx.sink == SINK_ANY || !cx.op_forks(x.a)) || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
             let old = cx.sp
             let plain = cx.tests.plain
+            let veiled = cx.veiled
             if x.c > 0 || op.scope != NONE { cx.tests.plain = false }
+            // An argument can be about the next state without the body showing it.
+            if x.lvl > op.lvl { cx.veiled = true }
             let f = cx.enter(x, op, fp)?
             let r = cx.act(op.body, f, k)?
             cx.sp = old
             cx.tests.plain = plain
+            cx.veiled = veiled
+            r
+        }
+        .CallArg => {
+            let old = cx.sp
+            let plain = cx.bound()
+            let veiled = cx.veiled
+            let (body, f) = cx.enter_arg(x, fp)?
+            if x.lvl > cx.ir[body.to_u64()].lvl { cx.veiled = true }
+            let r = cx.act(body, f, k)?
+            cx.sp = old
+            cx.tests.plain = plain
+            cx.veiled = veiled
             r
         }
         .Eq => {
@@ -508,7 +538,7 @@ pub fn Cx.forks(cx: Cx, n: u32, mut seen: Vec<u32>) -> bool { cx.forks_in(n, fal
 priv fn Cx.forks_in(cx: Cx, n: u32, entries: bool, mut seen: Vec<u32>) -> bool {
     let x = cx.ir[n.to_u64()]
     match x.op {
-        .Or | .Any => true
+        .Or | .Any | .CallArg => true
         .Loc => x.b == 0 || cx.forks_in(x.b, entries, mut seen)
         .Up => x.c == 0 || cx.forks_in(x.c, entries, mut seen)
         .And => {
@@ -615,7 +645,7 @@ priv fn Cx.act_cdot(mut cx: Cx, a: u32, b: u32, fp: u64, k: u32) -> bool fails {
     let mids = cx.midway(a, fp)?
     let len = cx.conts.len()
     if nv == 0 { return false }
-    if cx.sink == SINK_NEXT { cx.ghosts += cx.times * (mids.len() / nv) }
+    if cx.sink == SINK_NEXT { cx.ghosts += times(cx.times, mids.len() / nv) }
     for m in 0..mids.len() / nv {
         let old = cx.step_in(mids[m * nv..(m + 1) * nv])?
         cx.mids.push(old)

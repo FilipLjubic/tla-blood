@@ -1913,7 +1913,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
     let base = cx.kids.len()
     for k in kids { cx.kids.push(k) }
     let at = cx.xlist(list)
-    let fl: u8 = if op.state == 1 || (!op.memo && op.fl & FL_REC != 0) { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) }
+    let fl: u8 = if op.state == 1 { FL_REC } else { op.fl & (FL_IMPURE | FL_PRIME | FL_RAND) | if op.memo { 0 } else { op.fl & FL_REC } }
     cx.low0 = op.low
     cx.done(.Call, o, at, args.len().to_u32(), base, op.lvl, fl)
 }

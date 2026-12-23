@@ -1800,18 +1800,9 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             r
         }
         .CallArg => {
-            let f = cx.eval(x.a, fp)?
-            if f & 7 != T_OP { return err("Expected an operator but got ${cx.show(f)}")? }
-            let op = cx.ops[f >> 35]
             let old = cx.sp
-            let at = cx.frame(op.nslots, (f >> 3) & LINK_BITS)
-            for i in 0..x.c.to_u64() {
-                let a = cx.arg(cx.xs[x.b.to_u64() + i], fp) catch { e => { cx.sp = old; fail e } }
-                cx.st[at + i] = a
-                cx.born[at + i] = cx.tick
-            }
-            cx.tick += 1
-            let r = cx.evalf_r(op.body, at)
+            let (body, at) = cx.enter_arg(x, fp) catch { e => { cx.sp = old; fail e } }
+            let r = cx.evalf_r(body, at)
             cx.sp = old
             if r != UNDEF { r } else { fail cx.v.take_err() }
         }
@@ -2411,6 +2402,21 @@ pub fn Cx.enter(mut cx: Cx, x: Ir, op: OpDef, fp: u64) -> u64 fails { Stop } {
     }
     cx.tick += 1
     f
+}
+
+/// The body and the frame to evaluate the call `x` of an operator that was passed along.
+pub fn Cx.enter_arg(mut cx: Cx, x: Ir, fp: u64) -> (u32, u64) fails { Stop } {
+    let f = cx.eval(x.a, fp)?
+    if f & 7 != T_OP { return err("Expected an operator but got ${cx.show(f)}")? }
+    let op = cx.ops[f >> 35]
+    let at = cx.frame(op.nslots, (f >> 3) & LINK_BITS)
+    for i in 0..x.c.to_u64() {
+        let a = cx.arg(cx.xs[x.b.to_u64() + i], fp)?
+        cx.st[at + i] = a
+        cx.born[at + i] = cx.tick
+    }
+    cx.tick += 1
+    (op.body, at)
 }
 
 /// Calls of constant operators that loop: the result is kept per argument values.

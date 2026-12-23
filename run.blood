@@ -37,6 +37,10 @@ struct Check {
     wide: bool
     /// Depends on too much to be answered together with others.
     solo: bool
+    /// Misses its decision tree nearly every time: evaluate directly without growing the tree.
+    direct: bool
+    evals: u64
+    misses: u64
 }
 
 /// One run of the search.
@@ -382,7 +386,7 @@ priv fn Cx.add_check(mut cx: Cx, mut r: Run, kind: u8, name: u32, act: Act) {
         let slot = cx.places[cx.shapes[act.place.to_u64()].slot.to_u64()].slots[act.elem.to_u64() / CHUNK].to_u64()
         reads[slot] = 1u32 << (act.elem % 31)
     }
-    r.checks.push(Check { act, root: cx.trees.root(), kind, name, reads: move reads, grown: 0, wide: false, solo: false })
+    r.checks.push(Check { act, root: cx.trees.root(), kind, name, reads: move reads, grown: 0, wide: false, solo: false, direct: false, evals: 0, misses: 0 })
 }
 
 /// Copies of actions for elements that have appeared. Whether there were any.
@@ -599,8 +603,9 @@ priv fn Run.group(mut r: Run, slot: u32, bits: bool) -> u64 {
 priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
     let changed = false
     let n = r.insts.len()
-    let gone: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
     for i in 0..n {
+        order.push(i)
         let evals = r.evals[i]
         let busy = evals * 4 > since && since >= 200
         r.evals[i] = 0
@@ -611,34 +616,25 @@ priv fn Cx.adapt(mut cx: Cx, mut r: Run, since: u64) -> bool fails { Stop } {
             let more = cx.split_deep(r.insts[i], 512)?
             cx.sp0 = cx.sp
             if more.len() < 2 && more[0].cells == NONE { continue }
-            gone[i] = true
             changed = true
-            for a in more { cx.add_inst(mut r, a, true) }
+            order.truncate(order.len() - 1)
+            for a in more {
+                order.push(r.insts.len())
+                cx.add_inst(mut r, a, true)
+            }
         } else if evals * 10 > since * 7 && since >= 10000 {
             r.direct[i] = true
             changed = true
         }
     }
     if !changed { return false }
-    let to: u64 = 0
-    for i in 0..r.insts.len() {
-        if i < n && gone[i] { continue }
-        r.insts[to] = r.insts[i]
-        r.roots[to] = r.roots[i]
-        r.evals[to] = 0
-        r.split[to] = r.split[i]
-        r.direct[to] = r.direct[i]
-        r.looks[to] = r.looks[i].clone()
-        r.puts[to] = r.puts[i].clone()
-        to += 1
-    }
-    r.insts.truncate(to)
-    r.roots.truncate(to)
-    r.evals.truncate(to)
-    r.split.truncate(to)
-    r.direct.truncate(to)
-    r.looks.truncate(to)
-    r.puts.truncate(to)
+    r.insts = Vec.from_fn(order.len(), { i => r.insts[order[i]] })
+    r.roots = Vec.from_fn(order.len(), { i => r.roots[order[i]] })
+    r.evals = Vec.filled(order.len(), 0)
+    r.split = Vec.from_fn(order.len(), { i => r.split[order[i]] })
+    r.direct = Vec.from_fn(order.len(), { i => r.direct[order[i]] })
+    r.looks = Vec.from_fn(order.len(), { i => r.looks[order[i]].clone() })
+    r.puts = Vec.from_fn(order.len(), { i => r.puts[order[i]].clone() })
     true
 }
 
@@ -684,6 +680,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
     let size: Vec<u32> = Vec.from_fn(r.checks.len(), { i => cx.breadth(r, i) })
     if r.learned { order.sort_by({ a, b => if size[a.to_u64()] > size[b.to_u64()] { .Less } else if size[a.to_u64()] < size[b.to_u64()] { .Greater } else { .Equal } }) }
     let sums: Vec<Vec<u32>> = []
+    let gsize: Vec<u32> = []
     // Groups by the element they are for.
     let near: Map<u64, Vec<u32>> = Map.new()
     for i in order {
@@ -696,6 +693,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
             for c0 in some {
                 let c = c0.to_u64()
                 if to != INFINITE || r.kinds[c] != kind || r.checks[r.members[c][0].to_u64()].solo { continue }
+                if gsize[c] > 20 && size[i.to_u64()] != gsize[c] { continue }
                 let inside = true
                 for s in 0..cx.ns { if r.checks[i.to_u64()].reads[s] & ~sums[c][s] != 0 { inside = false } }
                 if inside { to = c }
@@ -705,6 +703,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
             r.members.push([])
             r.kinds.push(kind)
             sums.push(Vec.filled(cx.ns, 0))
+            gsize.push(size[i.to_u64()])
             to = r.members.len() - 1
             some.push(to.to_u32())
             near.insert(who, some)
@@ -861,6 +860,10 @@ priv fn Cx.verdict(mut cx: Cx, mut r: Run, c: u64, p: u64, n: u64, beside: bool)
             }
             if !touched { continue }
         }
+        if beside && r.checks[i.to_u64()].direct {
+            res = 1
+            continue
+        }
         let good = try cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, true)
         match move good {
             .Err(_) => { res = 1 }
@@ -954,8 +957,18 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for x in 0..r.members[c].len() {
         let i = r.members[c][x]
-        let got = try cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo)
+        let use_memo = r.memo && !r.checks[i.to_u64()].direct
+        let before = cx.trees.misses
+        let got = try cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, use_memo)
         if got is .Ok(true) {
+            if use_memo {
+                r.checks[i.to_u64()].evals += 1
+                if cx.trees.misses > before { r.checks[i.to_u64()].misses += 1 }
+                let thresh = if beside { 3u64 } else { 9u64 }
+                if r.checks[i.to_u64()].evals >= 1024 && r.checks[i.to_u64()].misses * 10 >= r.checks[i.to_u64()].evals * thresh {
+                    r.checks[i.to_u64()].direct = true
+                }
+            }
             if !beside { cx.note(mut r, i.to_u64()) }
             if cx.impure { keep = false }
         } else { return cx.at_fault(mut r, i.to_u64(), beside, move got)? }
@@ -1322,14 +1335,25 @@ priv fn Cx.advance(mut cx: Cx, mut r: Run, a: u64, i: u64) -> u8 fails { Stop } 
         r.p.gen += r.k.rec[a]
         return 0
     }
+    let from = (r.cfrom.get_cloned(set) ?? 0).to_u64()
+    let ncells = cx.sets[set.to_u64()].cells.len()
+    if r.s.exact && r.k.part.one && !r.pair && !r.has_possible && !r.keyed && !r.k.nap && !r.record && !cx.can_halt {
+        let single = r.insts.len() == 1 && r.k.gshift.len() == 1 && r.k.go.hot[4 * r.spot()] == 0
+        loop {
+            let res = advance_cells1(r.k, r.s.data, from, ncells, a, single, mut r.p, mut r.b)
+            if res == INFINITE { break }
+            if res == INFINITE - 1 { return if single { 3 } else { 0 } }
+            let e = cx.fill_cell(mut r, res)?
+            if e == 0 { return 1 }
+        }
+    }
     let w = r.s.w
     let base = r.p.id * w
     for x in 0..w {
         r.ckeep[x] = INFINITE
         r.cput[x] = 0
     }
-    let from = r.cfrom.get_cloned(set) ?? 0
-    for c in from.to_u64()..from.to_u64() + cx.sets[set.to_u64()].cells.len() {
+    for c in from..from + ncells {
         let e = r.k.part.find(c, r.s.data[base..base + w])
         if e == 0 {
             e = cx.fill_cell(mut r, c)?
@@ -1439,6 +1463,7 @@ priv fn Cx.edges(mut cx: Cx, mut r: Run, a: u64, cells: bool) -> bool fails { St
             let n = r.b.need.len() - r.p.o
             for j in 0..r.s.w { r.b.v[n * r.s.w + j] = r.next[j] }
             r.b.need[n] = need
+            r.b.par[n] = r.p.id.to_u32()
             continue
         }
         let ok = need & OUT == 0
@@ -1548,8 +1573,12 @@ priv fn Cx.note_possible_step(mut cx: Cx, mut r: Run, place: u64) fails { Stop }
 
 /// Whether what was learned about group `c` tells that it holds for the state in `next`.
 priv fn Cx.holds_packed(cx: Cx, mut r: Run, c: u64) -> bool {
+    for i in r.members[c] { if r.checks[i.to_u64()].direct { return false } }
     for i in 0..r.rm.len() { r.rm[i] = 0 }
-    for i in r.members[c] { if cx.trees.walk_packed(r.checks[i.to_u64()].root, r.seats, r.next, mut r.rm) != LEAF | 1 { return false } }
+    for i in r.members[c] {
+        if cx.trees.walk_packed(r.checks[i.to_u64()].root, r.seats, r.next, mut r.rm) != LEAF | 1 { return false }
+        r.checks[i.to_u64()].evals += 1
+    }
     while r.judged.len() <= c { r.judged.push(0) }
     r.judged[c] += 1
     r.k.ok.put(c, r.next, r.rm, 1)
@@ -1558,6 +1587,7 @@ priv fn Cx.holds_packed(cx: Cx, mut r: Run, c: u64) -> bool {
 
 /// `holds_packed` for the step from the current state to `next`, written at `lv[place..]`; kept in cache `step`.
 priv fn Cx.holds_step(cx: Cx, mut r: Run, c: u64, place: u64, step: u64) -> bool {
+    for i in r.members[c] { if r.checks[i.to_u64()].direct { return false } }
     let base = r.p.id * r.s.w
     for i in 0..r.s.w {
         r.rm[i] = 0
@@ -1568,7 +1598,10 @@ priv fn Cx.holds_step(cx: Cx, mut r: Run, c: u64, place: u64, step: u64) -> bool
         let w = r.s.word[s].to_u64()
         r.kw[w] = r.kw[w] & ~(((~cx.trees.lv[place + 2 + 3 * j]).to_u64() & field(r, s)) << r.s.off[s])
     }
-    for i in r.members[c] { if cx.trees.walk_step(r.checks[i.to_u64()].root, r.seats, r.s.data[base..base + r.s.w], r.next, r.kw, mut r.rm) != LEAF | 1 { return false } }
+    for i in r.members[c] {
+        if cx.trees.walk_step(r.checks[i.to_u64()].root, r.seats, r.s.data[base..base + r.s.w], r.next, r.kw, mut r.rm) != LEAF | 1 { return false }
+        r.checks[i.to_u64()].evals += 1
+    }
     if step != INFINITE { r.k.step.put(step, r.s.data[base..base + r.s.w], r.rm, 1) }
     true
 }
@@ -1577,8 +1610,11 @@ priv fn Cx.holds_step(cx: Cx, mut r: Run, c: u64, place: u64, step: u64) -> bool
 priv fn Cx.passes(mut cx: Cx, mut r: Run, c: u64, place: u64, step: u64) -> bool fails { Stop } {
     let beside = r.kinds[c] == ACT_CONSTRAINT || r.kinds[c] == IMPLIED
     if r.memo {
-        if !beside { if r.k.ok.find(c, r.next) != 0 || cx.holds_packed(mut r, c) { return true } } else if place != INFINITE {
-            if step != INFINITE && r.k.step.find(step, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w]) != 0 { return true }
+        if !beside { if r.k.ok.find(c, r.next) != 0 || cx.holds_packed(mut r, c) { return true } } else if place != INFINITE && !r.checks[r.members[c][0].to_u64()].direct {
+            if step != INFINITE && r.k.step.find(step, r.s.data[r.p.id * r.s.w..(r.p.id + 1) * r.s.w]) != 0 {
+                for i in r.members[c] { r.checks[i.to_u64()].evals += 1 }
+                return true
+            }
             if cx.holds_step(mut r, c, place, step) { return true }
         }
     }
@@ -1744,6 +1780,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     if once {
         let (lv1, rec1) = (cx.trees.lv.len(), r.k.rec.len())
         let how = cx.advance(mut r, a, i)?
+        if how == 3 { return 0 }
         if how != 0 { return how }
         r.p.gen += cx.ghosts
         // Cells may have added something that stays.
@@ -1780,25 +1817,107 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.left = nv
     cx.inits.clear()
     cx.conts.clear()
-    if memo { cx.tests.open(nv) }
-    let k = NONE
-    let i = cx.plan.init.len()
-    while i > 1 {
-        i -= 1
-        k = cx.cont(cx.plan.init[i].node, cx.plan.init[i].fp, k)
+    let total: u64 = 0
+    let codes: Vec<u32> = []
+    let fast_init = false
+    if nv == 1 && cx.plan.init.len() == 1 && !cx.whole.contains(mix(1, 99)) {
+        let in_node = cx.plan.init[0].node
+        let in_fp = cx.plan.init[0].fp
+        let old_sp = cx.sp
+        while cx.ir[in_node.to_u64()].op == .Call && cx.ir[in_node.to_u64()].c == 0 {
+            let op = cx.ops[cx.ir[in_node.to_u64()].a.to_u64()]
+            if op.memo || op.fl & FL_REC != 0 { break }
+            in_fp = cx.enter(cx.ir[in_node.to_u64()], op, in_fp)?
+            in_node = op.body
+        }
+        let ix = cx.ir[in_node.to_u64()]
+        if ix.op == .In && cx.ir[ix.a.to_u64()].op == .Var && cx.ir[ix.a.to_u64()].a == 0 && ix.fl & (FL_IMPURE | FL_RAND) == 0 {
+            let s0 = cx.evals(ix.b, in_fp)?
+            if cx.v.kind(s0) == O_FCNSET {
+                let card = cx.v.card(s0)?
+                if card > 0 {
+                    let o = cx.v.obj(s0)
+                    let dset = cx.v.explicit(cx.v.data[o.at])?
+                    let rset = cx.v.explicit(cx.v.data[o.at + 1])?
+                    let dn = cx.v.set_len(dset)
+                    let rm = cx.v.set_len(rset)
+                    let plain_r = dn > 0 && rm > 0
+                    for j in 0..rm {
+                        let e = cx.v.set_at(rset, j)
+                        if e & 7 >= T_OBJ { plain_r = false }
+                    }
+                    if plain_r {
+                        let f0 = cx.v.nth(s0, 0)?
+                        cx.inits.push(f0)
+                        cx.make_shapes()
+                        let sh0 = cx.shapes[0]
+                        if !sh0.leaf && !sh0.set && sh0.n.to_u64() == dn {
+                            let ok_sh = true
+                            for j in 0..dn {
+                                let cs = cx.shapes[(sh0.first + j.to_u32()).to_u64()]
+                                if !cs.leaf || cs.set || cs.slot.to_u64() != j || cx.fam[j] != cx.fam[0] { ok_sh = false }
+                            }
+                            if ok_sh {
+                                let rcodes: Vec<u32> = Vec.with_capacity(rm)
+                                for j in 0..rm { rcodes.push(cx.code(0, cx.v.set_at(rset, j))) }
+                                codes = Vec.filled(card * dn, 0)
+                                if rm == 2 && rcodes[0] == 0 && rcodes[1] == 1 {
+                                    for i in 0..card {
+                                        let base = i * dn
+                                        let rest = i
+                                        let k = dn
+                                        while k > 0 {
+                                            k -= 1
+                                            codes[base + k] = (rest & 1).to_u32()
+                                            rest = rest >> 1
+                                        }
+                                    }
+                                } else {
+                                    for i in 0..card {
+                                        let base = i * dn
+                                        let rest = i
+                                        let k = dn
+                                        while k > 0 {
+                                            k -= 1
+                                            codes[base + k] = rcodes[rest % rm]
+                                            rest = rest / rm
+                                        }
+                                    }
+                                }
+                                total = card
+                                fast_init = true
+                            }
+                        }
+                        if !fast_init { cx.inits.clear() }
+                    }
+                }
+            }
+        }
+        cx.sp = old_sp
     }
-    if cx.plan.init.len() > 0 && nv > 0 { let _ = cx.act(cx.plan.init[0].node, cx.plan.init[0].fp, k)? }
-    cx.tests = Tests.new()
+    if !fast_init {
+        if memo { cx.tests.open(nv) }
+        let k = NONE
+        let i = cx.plan.init.len()
+        while i > 1 {
+            i -= 1
+            k = cx.cont(cx.plan.init[i].node, cx.plan.init[i].fp, k)
+        }
+        if cx.plan.init.len() > 0 && nv > 0 { let _ = cx.act(cx.plan.init[0].node, cx.plan.init[0].fp, k)? }
+        cx.tests = Tests.new()
+        total = if nv == 0 { 0 } else { cx.inits.len() / nv }
+    }
     cx.init = false
     cx.sp0 = cx.sp
-    let total = if nv == 0 { 0 } else { cx.inits.len() / nv }
     cx.initial = total
     if total == 0 { return r }
-    cx.make_shapes()
-    let codes: Vec<u32> = Vec.with_capacity(total * cx.ns)
-    for i in 0..total {
-        cx.encode(i * nv)?
-        for j in 0..cx.ns { codes.push(cx.cs[3 * j]) }
+    if !fast_init {
+        cx.make_shapes()
+        codes = Vec.with_capacity(total * cx.ns)
+        for i in 0..total {
+            cx.encode(i * nv)?
+            for j in 0..cx.ns { codes.push(cx.cs[3 * j]) }
+        }
     }
     if cx.short() {
         cx.misfit = NONE
@@ -1844,22 +1963,108 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.sp0 = cx.sp
     cx.recluster(mut r, INFINITE)
     cx.level = 1
-    for i in 0..total {
-        for j in 0..cx.ns { cx.cs[3 * j] = codes[i * cx.ns + j] }
-        let went = try cx.start(mut r)
-        let fine = match move went {
-            .Ok(x) => x
-            .Err(e) => {
-                if e.rc != RESHAPE { cx.stopped(mut r) }
-                fail e
+    if total > 16 && !r.keyed && !r.has_possible && !r.safety.active && cx.plan.constraints.len() == 0 && cx.plan.implied_init.len() == 0 && !cx.can_halt {
+        let invs: Vec<u32> = []
+        for c in 0..r.members.len() { if r.kinds[c] == INVARIANT { invs.push(c.to_u32()) } }
+        let init_need = r.need_of(invs, 0)
+        let w = r.s.w
+        let off: u64 = 0
+        while off < total {
+            let chunk = r.b.need.len()
+            if off + chunk > total { chunk = total - off }
+            if w == 1 {
+                for k in 0..chunk {
+                    let v: u64 = 0
+                    let cbase = (off + k) * cx.ns
+                    for s in 0..cx.ns { v = v | codes[cbase + s].to_u64() << r.s.off[s] }
+                    r.b.v[k] = v
+                    if !r.s.exact {
+                        r.next[0] = v
+                        let (lo, hi) = r.hash_next()
+                        r.b.lo[k] = lo
+                        r.b.hi[k] = hi
+                    }
+                    r.b.need[k] = init_need
+                    r.b.par[k] = NONE
+                }
+            } else {
+                for k in 0..chunk {
+                    for j in 0..w { r.next[j] = 0 }
+                    let cbase = (off + k) * cx.ns
+                    for s in 0..cx.ns {
+                        let wd = r.s.word[s].to_u64()
+                        r.next[wd] = r.next[wd] | codes[cbase + s].to_u64() << r.s.off[s]
+                    }
+                    for j in 0..w { r.b.v[k * w + j] = r.next[j] }
+                    let (lo, hi) = r.hash_next()
+                    r.b.lo[k] = lo
+                    r.b.hi[k] = hi
+                    r.b.need[k] = init_need
+                    r.b.par[k] = NONE
+                }
             }
+            let before = r.p.gen
+            let first = r.s.n
+            r.s.take(mut r.b, chunk)
+            let fi: u64 = 0
+            let fj: u64 = 0
+            while fi < r.b.fresh.len() {
+                let at = settle(r.k, r.s.data[first * w..r.s.data.len()], r.b.fresh, fi, fj)
+                fi = at.0
+                fj = at.1
+                if fi >= r.b.fresh.len() { break }
+                for x in 0..w { r.next[x] = r.s.data[(first + fi) * w + x] }
+                let c = r.k.needs[(r.b.fresh[fi] & 0xffff_ffff) + 2 + fj].to_u64()
+                fj += 1
+                if r.memo && cx.holds_packed(mut r, c) { continue }
+                cx.visit(mut r, first + fi)
+                r.under = INFINITE
+                // As if the states after this one had not been taken yet.
+                let all = r.s.n
+                r.s.n = first + fi + 1
+                r.p.gen = before + r.nth_new(fi, w) + 1
+                cx.generated = r.p.gen
+                let went = try cx.judge(mut r, c, false)
+                let fine = match move went {
+                    .Ok(x) => x
+                    .Err(e) => {
+                        if e.rc != RESHAPE { cx.stopped(mut r) }
+                        fail e
+                    }
+                }
+                if !fine {
+                    r.rep.msg = "Invariant ${r.rep.name} is violated by the initial state"
+                    cx.distinct = r.s.n
+                    cx.stopped(mut r)
+                    cx.queue = r.s.n
+                    r.rep.init_generated = cx.generated
+                    r.rep.init_distinct = r.s.n
+                    return r
+                }
+                r.s.n = all
+            }
+            r.p.gen = before + chunk
+            cx.generated = r.p.gen
+            off += chunk
         }
-        if !fine {
-            cx.stopped(mut r)
-            cx.queue = r.s.n
-            r.rep.init_generated = cx.generated
-            r.rep.init_distinct = r.s.n
-            return r
+    } else {
+        for i in 0..total {
+            for j in 0..cx.ns { cx.cs[3 * j] = codes[i * cx.ns + j] }
+            let went = try cx.start(mut r)
+            let fine = match move went {
+                .Ok(x) => x
+                .Err(e) => {
+                    if e.rc != RESHAPE { cx.stopped(mut r) }
+                    fail e
+                }
+            }
+            if !fine {
+                cx.stopped(mut r)
+                cx.queue = r.s.n
+                r.rep.init_generated = cx.generated
+                r.rep.init_distinct = r.s.n
+                return r
+            }
         }
     }
     r.rep.init_generated = total
@@ -1889,6 +2094,18 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     if done { cx.queue = 0 }
     if r.record { while r.first.len() <= r.s.n { r.first.push(r.to.len().to_u32()) } }
     r
+}
+
+/// Where in the batch the state is that became the new state number `i` of it.
+priv fn Run.nth_new(r: Run, i: u64, w: u64) -> u64 {
+    let at = r.s.n - 1
+    let b = i
+    loop {
+        let same = true
+        for x in 0..w { if r.b.v[b * w + x] != r.s.data[at * w + x] { same = false } }
+        if same { return b }
+        b += 1
+    }
 }
 
 /// Splits everything that has to be checked into conjuncts.
@@ -2031,6 +2248,8 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
                     if how == 1 {
                         if !cx.flush(mut r)? { return false }
                         cx.refit(mut r)?
+                    } else if how == 3 {
+                        if r.p.n + r.p.o >= r.b.need.len() && !cx.flush(mut r)? { return false }
                     } else { r.p.j += 1 }
                 } else if !cx.flush(mut r)? { return false }
                 if r.stale { r.renew() }

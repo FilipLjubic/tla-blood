@@ -317,6 +317,86 @@ pub fn Batch.new(cap: u64, w: u64) -> Batch {
     }
 }
 
+/// Expands one-word states that compute a single successor via `part` cells.
+/// Returns a missing cell index, `std.u64.MAX` to fall back, or `std.u64.MAX - 1` when progress completed.
+@inline(never)
+@overflow(wrap)
+pub fn advance_cells1(
+    k: Kern, data: [u64], from: u64, ncells: u64, a: u64, single: bool,
+    mut p: Pos, mut b: Batch,
+) -> u64 {
+    let rec = k.rec.view_of()
+    let m = rec[a + 1] & ~CARE
+    let o = rec[a + 2]
+    if m != 1 || o != 0 { return std.u64.MAX }
+    let raw_need = rec[a + FRONT]
+    if raw_need & 0xe000_0000_0000_0000 != 0 { return std.u64.MAX }
+    let need = raw_need & 0xffff_ffff
+    let keep0 = rec[a + FRONT + 1]
+    let put0 = rec[a + FRONT + 2]
+    let step_gen = rec[a]
+    let hot = k.part.hot.view_of()
+    let cells = k.part.cells.view_of()
+    let bv = b.v.view_of_mut()
+    let bn = b.need.view_of_mut()
+    let bp = b.par.view_of_mut()
+    let cap = bn.len() - p.o
+    let n = p.n
+    let gen = p.gen
+    let any = p.any
+    let id = p.id
+    let end = p.end
+    let miss = std.u64.MAX - 1
+    while id < end && n < cap {
+        let s = data[id]
+        let keep = keep0
+        let put = put0
+        let failed = std.u64.MAX
+        for c in from..from + ncells {
+            let sp = 4 * c
+            let key = (s & hot[sp]) | TOP
+            let at = hot[sp + 1] + 2 * (spread(key) >> hot[sp + 2])
+            if cells[at] != key {
+                failed = c
+                break
+            }
+            let e = cells[at + 1]
+            let nw = rec[e]
+            if nw == 1 {
+                keep = keep & rec[e + 2]
+                put = put | rec[e + 3]
+            } else {
+                let q = e
+                for _ in 0..nw {
+                    keep = keep & rec[q + 2]
+                    put = put | rec[q + 3]
+                    q += 3
+                }
+            }
+        }
+        if failed != std.u64.MAX {
+            miss = failed
+            break
+        }
+        bv[n] = (s & keep) | put
+        bn[n] = need
+        bp[n] = id.to_u32()
+        n += 1
+        gen += step_gen
+        any = any | step_gen
+        if !single { break }
+        any = 0
+        id += 1
+        p.gen0 = gen
+        p.x = 0
+    }
+    p.n = n
+    p.gen = gen
+    p.any = any
+    p.id = id
+    miss
+}
+
 /// Expands one-word states until something needs attention.
 @inline(never)
 pub fn gen1(k: Kern, data: [u64], dead: bool, mut p: Pos, mut b: Batch) -> u32 {
