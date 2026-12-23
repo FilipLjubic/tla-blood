@@ -748,29 +748,34 @@ priv fn place(lo: u64, hi: u64) -> u64 { (lo ^ (hi >> 32)) * K1 }
 /// Adds the first `n` states of the batch that are new.
 @inline(never)
 @overflow(wrap)
-priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, nap: bool) -> u64 {
-    let mask = table.len() - 1
-    let sum: u64 = 0
+priv fn add1(
+    mut table: [u64], mask: u64, shift: u64,
+    bv: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64],
+    n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool,
+) -> u64 requires table.len > 0 && mask < table.len && n <= bv.len && n <= bat.len && n <= bneed.len && n <= bpar.len {
     for i in 0..n {
-        let h = spread(b.v[i]) >> shift
-        b.at[i] = h
-        sum = sum ^ table[h]
+        let v = bv[i]
+        let h = (spread(v) >> shift) & mask
+        let e = table[h]
+        bat[i] = if e == (v | TOP) { std.u64.MAX } else { h }
     }
     let more: u64 = 0
     for i in 0..n {
-        let key = b.v[i] | TOP
-        let h = b.at[i]
+        let h = bat[i]
+        if h == std.u64.MAX { continue }
+        let v = bv[i]
+        let key = v | TOP
         loop {
             let e = table[h]
             if e == key { break }
             if e == 0 {
                 table[h] = key
-                data.push(b.v[i])
-                parent.push(b.par[i])
-                b.fresh.push(b.need[i])
+                data.push(v)
+                parent.push(bpar[i])
+                fresh.push(bneed[i])
                 if nap {
-                    rest.push(b.rest[2 * i])
-                    rest.push(b.rest[2 * i + 1])
+                    rest.push(brest[2 * i])
+                    rest.push(brest[2 * i + 1])
                 }
                 more += 1
                 break
@@ -778,48 +783,56 @@ priv fn add1(mut table: [u64], shift: u64, mut b: Batch, n: u64, mut data: Vec<u
             h = (h + 1) & mask
         }
     }
-    if sum == 1 { more } else { more | 0 }
+    more
 }
 
 @inline(never)
 @overflow(wrap)
-priv fn add_n(mut table: [u64], shift: u64, w: u64, mut b: Batch, n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, nap: bool, old: u64) -> u64 {
-    let mask = table.len() / 2 - 1
-    let sum: u64 = 0
+priv fn add_n(
+    mut table: [u64], mask: u64, shift: u64, w: u64,
+    bv: [u64], blo: [u64], bhi: [u64], bneed: [u64], bpar: [u32], brest: [u64], mut bat: [u64], mut bids: [u32],
+    n: u64, mut data: Vec<u64>, mut parent: Vec<u32>, mut rest: Vec<u64>, mut fresh: Vec<u64>, nap: bool, old: u64,
+) -> u64 requires table.len > 1 && 2 * mask + 1 < table.len && n <= blo.len && n <= bhi.len && n <= bat.len && n <= bids.len && n <= bneed.len && n <= bpar.len {
     for i in 0..n {
-        let h = place(b.lo[i], b.hi[i]) >> shift
-        b.at[i] = h
-        sum = sum ^ table[2 * h]
+        let lo = blo[i]
+        let hi_raw = bhi[i]
+        let h = (place(lo, hi_raw) >> shift) & mask
+        let k = table[2 * h]
+        let e = table[2 * h + 1]
+        let hit = e != 0 && k == lo && (e ^ hi_raw) >> 32 == 0
+        bids[i] = (e & 0xffff_ffff).to_u32() - 1
+        bat[i] = if hit { std.u64.MAX } else { h }
     }
     let have = old
     for i in 0..n {
-        let lo = b.lo[i]
-        let hi = b.hi[i] & 0xffff_ffff_0000_0000
-        let h = b.at[i]
+        let h = bat[i]
+        if h == std.u64.MAX { continue }
+        let lo = blo[i]
+        let hi = bhi[i] & 0xffff_ffff_0000_0000
         loop {
             let e = table[2 * h + 1]
             if e == 0 {
                 have += 1
                 table[2 * h] = lo
                 table[2 * h + 1] = hi | have
-                for j in 0..w { data.push(b.v[i * w + j]) }
-                parent.push(b.par[i])
-                b.fresh.push(b.need[i])
+                for j in 0..w { data.push(bv[i * w + j]) }
+                parent.push(bpar[i])
+                fresh.push(bneed[i])
                 if nap {
-                    rest.push(b.rest[2 * i])
-                    rest.push(b.rest[2 * i + 1])
+                    rest.push(brest[2 * i])
+                    rest.push(brest[2 * i + 1])
                 }
-                b.ids[i] = have.to_u32() - 1
+                bids[i] = have.to_u32() - 1
                 break
             }
             if table[2 * h] == lo && (e ^ hi) >> 32 == 0 {
-                b.ids[i] = (e & 0xffff_ffff).to_u32() - 1
+                bids[i] = (e & 0xffff_ffff).to_u32() - 1
                 break
             }
             h = (h + 1) & mask
         }
     }
-    if sum == 1 { have - old } else { have - old | 0 }
+    have - old
 }
 
 /// Moves the batch into the space; the checks its new states need are in `b.fresh`.
@@ -827,8 +840,12 @@ pub fn Space.take(mut s: Space, mut b: Batch, n: u64) {
     b.fresh.clear()
     let unit: u64 = if s.exact { 1 } else { 2 }
     while (s.n + n) * 2 * unit > s.table.len() { s.grow() }
-    let more = if s.exact { add1(mut s.table, s.shift, mut b, n, mut s.data, mut s.parent, mut s.rest, s.nap) } else {
-        add_n(mut s.table, s.shift, s.w, mut b, n, mut s.data, mut s.parent, mut s.rest, s.nap, s.n)
+    let more = if s.exact {
+        let mask = s.table.len() - 1
+        add1(mut s.table, mask, s.shift, b.v, b.need, b.par, b.rest, mut b.at, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap)
+    } else {
+        let mask = s.table.len() / 2 - 1
+        add_n(mut s.table, mask, s.shift, s.w, b.v, b.lo, b.hi, b.need, b.par, b.rest, mut b.at, mut b.ids, n, mut s.data, mut s.parent, mut s.rest, mut b.fresh, s.nap, s.n)
     }
     s.n += more
 }
@@ -840,20 +857,21 @@ priv fn Space.grow(mut s: Space) {
     s.table = Vec.filled(old.len() * 4, 0)
     s.shift -= 2
     if s.exact {
-        refill1(mut s.table, s.shift, old, false)
+        let mask = s.table.len() - 1
+        refill1(mut s.table, mask, s.shift, old, false)
         return
     }
-    refill_n(mut s.table, s.shift, old)
+    let mask = s.table.len() / 2 - 1
+    refill_n(mut s.table, mask, s.shift, old)
 }
 
 @inline(never)
 @overflow(wrap)
-priv fn refill1(mut table: [u64], shift: u64, old: [u64], all: bool) {
-    let mask = table.len() - 1
+priv fn refill1(mut table: [u64], mask: u64, shift: u64, old: [u64], all: bool) requires table.len > 0 && mask < table.len {
     for i in 0..old.len() {
         let e = old[i]
         if e == 0 && !all { continue }
-        let h = spread(e & ~TOP) >> shift
+        let h = (spread(e & ~TOP) >> shift) & mask
         while table[h] != 0 { h = (h + 1) & mask }
         table[h] = e | TOP
     }
@@ -861,14 +879,14 @@ priv fn refill1(mut table: [u64], shift: u64, old: [u64], all: bool) {
 
 @inline(never)
 @overflow(wrap)
-priv fn refill_n(mut table: [u64], shift: u64, old: [u64]) {
-    let mask = table.len() / 2 - 1
+priv fn refill_n(mut table: [u64], mask: u64, shift: u64, old: [u64]) requires table.len > 1 && 2 * mask + 1 < table.len {
     for i in 0..old.len() / 2 {
         let e = old[2 * i + 1]
         if e == 0 { continue }
-        let h = place(old[2 * i], e) >> shift
+        let k = old[2 * i]
+        let h = (place(k, e) >> shift) & mask
         while table[2 * h + 1] != 0 { h = (h + 1) & mask }
-        table[2 * h] = old[2 * i]
+        table[2 * h] = k
         table[2 * h + 1] = e
     }
 }
@@ -911,7 +929,10 @@ pub fn settle(k: Kern, data: [u64], fresh: [u64], i0: u64, j0: u64) -> (u64, u64
 }
 
 /// Enters every one-word state in an empty table.
-pub fn Space.refill_exact(mut s: Space) { refill1(mut s.table, s.shift, s.data, true) }
+pub fn Space.refill_exact(mut s: Space) {
+    let mask = s.table.len() - 1
+    refill1(mut s.table, mask, s.shift, s.data, true)
+}
 
 /// Enters state `id` under its hash.
 @overflow(wrap)
