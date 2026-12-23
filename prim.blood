@@ -392,6 +392,19 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             if cx.regs.get_cloned(k) is .Some(r) { return r }
             cx.evalc(cx.xs[at + 1], fp)?
         }
+        .TLCGetAndSet => {
+            cx.impure = true
+            let k = cx.evalf(cx.xs[at], fp)?
+            let op = cx.evalf(cx.xs[at + 1], fp)?
+            let val = cx.evalf(cx.xs[at + 2], fp)?
+            let old = match cx.regs.get_cloned(k) {
+                .Some(r) => r
+                .None => cx.evalc(cx.xs[at + 3], fp)?
+            }
+            let next_v = cx.apply_op2(op, old, val)?
+            cx.set_register(k, next_v)
+            old
+        }
         .TLCModelValue => {
             let s = cx.evalf(cx.xs[at], fp)?
             if s & 7 != T_STR { return err("The argument of TLCModelValue should be a string, but instead it is ${cx.show(s)}")? }

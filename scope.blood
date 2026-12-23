@@ -27,7 +27,7 @@ priv fn home(name: str) -> u32 {
         "IsFiniteSet" | "Cardinality" => 16
         "Print" | "PrintT" | "Assert" | "JavaTime" | "TLCGet" | "TLCSet" | "Permutations" | "SortSeq" | "RandomElement" | "Any" | "ToString" | "TLCEval" | ":>" | "@@" => 32
         "EmptyBag" | "IsABag" | "BagToSet" | "SetToBag" | "BagIn" | "(+)" | "(-)" | "BagUnion" | "\\sqsubseteq" | "SubBag" | "BagOfAll" | "BagCardinality" | "CopiesIn" => 64
-        "AssertError" | "TLCGetOrDefault" | "TLCModelValue" | "TLCFP" | "TLCCache" | "TLCNoOp" | "TLCDefer" => 128
+        "AssertError" | "TLCGetOrDefault" | "TLCGetAndSet" | "TLCModelValue" | "TLCFP" | "TLCCache" | "TLCNoOp" | "TLCDefer" => 128
         "RandomSubset" | "RandomSetOfSubsets" => 256
         _ => 0
     }

@@ -930,6 +930,26 @@ pub fn Cx.publish_possible(mut cx: Cx, hits: [u64]) fails { Stop } {
 
 /// Checks the ASSUMEs of the root module.
 pub fn Cx.check_assumes(mut cx: Cx) fails { Stop } {
+    let rm = cx.ctxs[cx.root_ctx.to_u64()].module
+    let units = cx.ast.modules[rm.to_u64()].units.clone()
+    for u in units {
+        if u is .Def(d) {
+            let (dname, dbody, dinst, dnp) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].params.len())
+            if dinst == NONE && dnp == 0 && dbody != NONE && cx.ast.nodes[dbody.to_u64()].k == .Call && cx.v.names.text(cx.ast.nodes[dbody.to_u64()].a) == "TLCGetOrDefault" {
+                cx.cur = cx.root_ctx
+                cx.nslots = 0
+                cx.flevel = 1
+                cx.depth = 0
+                cx.in_prime = false
+                let n = cx.lower(dbody, NONE)?
+                let old = cx.sp
+                let fp = cx.frame(cx.nslots, 0)
+                let val = cx.evalc(n, fp)?
+                cx.sp = old
+                cx.ctxs[cx.root_ctx.to_u64()].map.insert(dname, Bind { k: B_CONST, a: cx.konst(val), b: 0, c: 0 })
+            }
+        }
+    }
     for i in 0..cx.assumes.len() {
         let (ctx, body) = cx.assumes[i]
         cx.cur = ctx

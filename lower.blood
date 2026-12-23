@@ -93,6 +93,7 @@ pub enum F {
     TLCFP
     AssertError
     TLCGetOrDefault
+    TLCGetAndSet
     TLCCache
     TLCNoOp
     TLCDefer
@@ -153,6 +154,7 @@ pub fn native(name: str) -> Option<(F, u32, u32)> {
         "TLCFP" => (.TLCFP, 1, 0)
         "AssertError" => (.AssertError, 2, 0)
         "TLCGetOrDefault" => (.TLCGetOrDefault, 2, 0)
+        "TLCGetAndSet" => (.TLCGetAndSet, 4, 2)
         "TLCCache" => (.TLCCache, 2, 0)
         "TLCNoOp" => (.TLCNoOp, 1, 0)
         "TLCDefer" => (.TLCDefer, 1, 0)
@@ -1638,7 +1640,7 @@ priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) ->
 }
 
 priv fn Cx.native_node(mut cx: Cx, f: F, nodes: Vec<u32>) -> u32 {
-    let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault
+    let impure = f == .TLCGet || f == .TLCSet || f == .TLCGetOrDefault || f == .TLCGetAndSet
     if f == .TLCSet {
         let k = cx.ir[nodes[0].to_u64()]
         if k.op != .Const || cx.consts[k.a.to_u64()] & 7 == T_STR { cx.can_halt = true }
