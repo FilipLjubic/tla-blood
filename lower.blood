@@ -1394,6 +1394,17 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             cx.in_prime = true
             let a = cx.lower(x.a, s)?
             cx.in_prime = old
+            let vb = if cx.vvars_n > 0 {
+                match cx.vvar_of.get_cloned(a) {
+                    .Some(vid) => vid + 1
+                    .None => 0u32
+                }
+            } else { 0u32 }
+            if vb != 0 {
+                let base = cx.kids.len()
+                cx.kids.push(a)
+                return cx.done(.Prime, a, vb, 0, base, 2, FL_PRIME)
+            }
             let k = cx.ir[a.to_u64()]
             if k.lvl == 0 && k.fl & (FL_PRIME | FL_REC | FL_PARAM | FL_IMPURE) == 0 { return a }
             // An operator that only names a variable counts as the variable.
@@ -1401,13 +1412,7 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             if k.op == .Var { return cx.node(.VarP, k.a, 0, 0, 2, FL_PRIME, NONE) }
             let base = cx.kids.len()
             cx.kids.push(a)
-            let vb = if cx.vvars_n > 0 {
-                match cx.vvar_of.get_cloned(a) {
-                    .Some(vid) => vid + 1
-                    .None => 0u32
-                }
-            } else { 0u32 }
-            cx.done(.Prime, a, vb, 0, base, 2, FL_PRIME)
+            cx.done(.Prime, a, 0, 0, base, 2, FL_PRIME)
         }
         .Index => cx.lower_index(x, s)?
         .Field => {
@@ -1505,8 +1510,10 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             cx.done(if x.k == .SqAct { .SqAct } else { .AnAct }, a, v, 0, base, 2, FL_PRIME)
         }
         .Wf | .Sf => {
+            let saved_en = cx.enter_en_scope()
             let v = cx.lower_both(x.a, s)?
             let a = cx.lower(x.b, s)?
+            cx.en_ctxs = move saved_en
             let base = cx.kids.len()
             cx.kids.push(a)
             cx.kids.push(v)
@@ -1724,6 +1731,62 @@ priv fn Cx.lower_both(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
     r
 }
 
+priv fn Cx.enter_en_scope(mut cx: Cx) -> Vec<u32> {
+    let saved = cx.en_ctxs.clone()
+    let next: Vec<u32> = []
+    let c = cx.cur
+    while c != NONE && !cx.insts[cx.ctxs[c.to_u64()].inst.to_u64()].root {
+        next.push(c)
+        c = cx.ctxs[c.to_u64()].outer
+    }
+    cx.en_ctxs = move next
+    saved
+}
+
+priv fn Cx.in_en_ctxs(cx: Cx, ctx: u32) -> bool {
+    let inst = cx.ctxs[ctx.to_u64()].inst
+    for c in cx.en_ctxs {
+        if cx.ctxs[c.to_u64()].inst == inst { return true }
+    }
+    false
+}
+
+priv fn Cx.declares_var(cx: Cx, ctx: u32, name: u32) -> bool {
+    let m = cx.ctxs[ctx.to_u64()].module
+    for vn in cx.ast.modules[m.to_u64()].variables {
+        if vn == name { return true }
+    }
+    for e in cx.ctxs[ctx.to_u64()].exts {
+        if cx.ctxs[e.to_u64()].inst == cx.ctxs[ctx.to_u64()].inst && cx.declares_var(e, name) { return true }
+    }
+    false
+}
+
+priv fn Cx.declares_own_def_or_const(cx: Cx, ctx: u32, name: u32) -> bool {
+    let m = cx.ast.modules[cx.ctxs[ctx.to_u64()].module.to_u64()]
+    for c in m.constants { if c.name == name { return true } }
+    for u in m.units {
+        if u is .Def(d) {
+            if cx.ast.defs[d.to_u64()].name == name { return true }
+        }
+    }
+    for e in cx.ctxs[ctx.to_u64()].exts {
+        if cx.ctxs[e.to_u64()].inst == cx.ctxs[ctx.to_u64()].inst && cx.declares_own_def_or_const(e, name) { return true }
+    }
+    false
+}
+
+priv fn Cx.en_vvar_owner(cx: Cx, ctx: u32, name: u32) -> u32 {
+    if cx.en_ctxs.len() == 0 { return NONE }
+    let c = ctx
+    while c != NONE && !cx.insts[cx.ctxs[c.to_u64()].inst.to_u64()].root {
+        if cx.in_en_ctxs(c) && cx.declares_var(c, name) { return c }
+        if cx.declares_own_def_or_const(c, name) { return NONE }
+        c = cx.ctxs[c.to_u64()].outer
+    }
+    NONE
+}
+
 /// Name `name` applied to `args`; `s` is the scope the name is read in.
 priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> u32 fails { Stop } {
     let e = cx.lookup(s, name)
@@ -1735,10 +1798,20 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
             if cx.in_prime && sc.lvl > 0 { return cx.lower_at(sc.b, sc.c, sc.d)? }
             return cx.local(e)
         }
-        if k == S_SUB { return cx.detach(cx.lower_at(sc.a, sc.b, sc.d)?) }
+        if k == S_SUB {
+            let saved_en = std.mem.replace(mut cx.en_ctxs, [])
+            let r = try cx.lower_at(sc.a, sc.b, sc.d)
+            cx.en_ctxs = move saved_en
+            return cx.detach(r?)
+        }
         if k == S_NODE { return sc.a }
         if k == S_OP { return cx.call_op(sc.a, args, n)? }
-        if k == S_OPSUB { return cx.detach(cx.apply_syntax(sc.a, sc.b, sc.d, args, n)?) }
+        if k == S_OPSUB {
+            let saved_en = std.mem.replace(mut cx.en_ctxs, [])
+            let r = try cx.apply_syntax(sc.a, sc.b, sc.d, args, n)
+            cx.en_ctxs = move saved_en
+            return cx.detach(r?)
+        }
         if k == S_FN {
             let f = cx.local(e)
             let kids: Vec<u32> = [f]
@@ -1761,28 +1834,25 @@ priv fn Cx.apply_name(mut cx: Cx, name: u32, args: Vec<Arg>, s: u32, n: u32) -> 
     let nodes: Vec<u32> = []
     if native(text) is .Some(t) { return cx.apply_native(t, args, n)? }
     let old = cx.in_prime
+    let saved_en = if text == "ENABLED" { cx.enter_en_scope() } else { [] }
     if text == "ENABLED" { cx.in_prime = false }
     if text == "UNCHANGED" { cx.in_prime = true }
     for a in args { nodes.push(cx.lower_at(a.node, a.ctx, a.scope)?) }
     cx.in_prime = old
+    if text == "ENABLED" { cx.en_ctxs = move saved_en }
     cx.symbol(text, nodes, n)?
 }
 
 priv fn Cx.apply_bind(mut cx: Cx, b: Bind, name: u32, args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
-    if b.k == B_CONST { return b.a }
+    let owner = if args.len() == 0 && b.k != B_FREE { cx.en_vvar_owner(cx.cur, name) } else { NONE }
+    if b.k == B_CONST {
+        if owner == NONE { return b.a }
+        let k = cx.ir[b.a.to_u64()]
+        return cx.stand_in(owner, name, cx.node(k.op, k.a, k.b, k.c, k.lvl, k.fl, cx.low[b.a.to_u64()]))
+    }
     if b.k == B_VAR { return cx.node(.Var, b.a, 0, 0, 1, 0, NONE) }
     if b.k == B_FREE { return stop(151, "The constant ${cx.name(name)} is not given a value in the configuration")? }
     if b.k != B_OP && b.k != B_NATIVE && b.k != B_SUB { return cx.unsupported(n, "Using instance ${cx.name(name)} as a value")? }
-    let cur_ctx = cx.cur
-    let is_vvar = false
-    if args.len() == 0 && !cx.insts[cx.ctxs[cur_ctx.to_u64()].inst.to_u64()].root {
-        for vn in cx.ast.modules[cx.ctxs[cur_ctx.to_u64()].module.to_u64()].variables {
-            if vn == name {
-                is_vvar = true
-                break
-            }
-        }
-    }
     let res = if b.k == B_OP {
         cx.call_op(b.a, args, n)?
     } else if b.k == B_NATIVE {
@@ -1794,20 +1864,18 @@ priv fn Cx.apply_bind(mut cx: Cx, b: Bind, name: u32, args: Vec<Arg>, n: u32) ->
     } else {
         cx.detach(cx.apply_syntax(b.a, b.b, b.c, args, n)?)
     }
-    if is_vvar && cx.ir[res.to_u64()].op != .Var && cx.ir[res.to_u64()].lvl > 0 {
-        let vk = (cur_ctx.to_u64() << 32) | name.to_u64()
-        let vid = match cx.vvar_ids.get_cloned(vk) {
-            .Some(id) => id
-            .None => {
-                let id = cx.vvars_n.to_u32()
-                cx.vvars_n += 1
-                cx.vvar_ids.insert(vk, id)
-                id
-            }
-        }
-        cx.vvar_of.insert(res, vid)
+    if owner == NONE { res } else { cx.stand_in(owner, name, res) }
+}
+
+/// Notes that `node` stands for variable `name` of the instance with context `owner`.
+priv fn Cx.stand_in(mut cx: Cx, owner: u32, name: u32, node: u32) -> u32 {
+    let key = (owner.to_u64() << 32) | name.to_u64()
+    if !cx.vvar_ids.contains(key) {
+        cx.vvar_ids.insert(key, cx.vvars_n.to_u32())
+        cx.vvars_n += 1
     }
-    res
+    cx.vvar_of.insert(node, cx.vvar_ids.get_cloned(key) ?? 0)
+    node
 }
 
 priv fn Cx.apply_native(mut cx: Cx, t: (F, u32, u32), args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
@@ -2173,7 +2241,7 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
             }
         }
     }
-    if (forced && !no_inline) || op.fl & FL_PRIME != 0 || (op.state == 2 && op.lvl >= 2) { return cx.expand(o, args)? }
+    if (forced && !no_inline) || op.fl & FL_PRIME != 0 || (op.state == 2 && op.lvl >= 2) || (cx.en_ctxs.len() > 0 && op.state == 2 && op.lvl >= 1 && !no_inline) { return cx.expand(o, args)? }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Memo { return op.body }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Const { return op.body }
     let list: Vec<u32> = []
