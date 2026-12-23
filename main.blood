@@ -70,6 +70,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     let a = read_args()
     if a.cfg == "" { a.cfg = "${a.spec[0..a.spec.len() - 4]}.cfg" }
     let cx = Cx.new()
+    cx.env = std.sys.Env.vars()
     let rep = Report.new()
     match move read_file(a.cfg) {
         .Some(text) => {

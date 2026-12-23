@@ -1,0 +1,396 @@
+/// Native operators for the `Graphs` and `UndirectedGraphs` community modules.
+namespace ttlab
+
+priv struct Graph {
+    nodes: u64
+    n: u64
+    exact: bool
+    node_map: Map<u64, u32>
+    head: Vec<u32>
+    from: Vec<u32>
+    to: Vec<u32>
+    next: Vec<u32>
+    edge_count: u64
+}
+
+priv fn Graph.add_arc(mut g: Graph, u: u32, v: u32) {
+    let idx = g.to.len().to_u32()
+    g.from.push(u)
+    g.to.push(v)
+    g.next.push(g.head[u.to_u64()])
+    g.head[u.to_u64()] = idx
+}
+
+priv fn Graph.find_node(g: Graph, v: Vals, x: u64) -> u64 {
+    if g.n <= 24 {
+        for i in 0..g.n {
+            if v.set_at(g.nodes, i) == x { return i }
+        }
+        return INFINITE
+    }
+    if g.node_map.get_cloned(x) is .Some(i) { i.to_u64() } else { INFINITE }
+}
+
+priv fn Cx.rec_field(cx: Cx, g: u64, name: str) -> Option<u64> {
+    if cx.v.kind(g) != O_REC { return .None }
+    let o = cx.v.obj(g)
+    let n = o.n.to_u64()
+    for i in 0..n {
+        if cx.v.str_text(cx.v.data[o.at + i]) == name {
+            return .Some(cx.v.data[o.at + n + i])
+        }
+    }
+    .None
+}
+
+/// Validates `[node |-> N, edge |-> E]` and builds its adjacency list.
+/// For directed graphs, edges are 2-tuples `<<u, v>>`.
+/// For undirected graphs, edges are 1- or 2-element sets `{u}` or `{u, v}`.
+/// `exact` is true iff the record has only `node` and `edge` and every edge is valid.
+priv fn Cx.load_graph(mut cx: Cx, gv: u64, directed: bool, op: str) -> Graph fails { Stop } {
+    let kind = if directed { "graph" } else { "undirected graph" }
+    let node_opt = cx.rec_field(gv, "node")
+    let edge_opt = cx.rec_field(gv, "edge")
+    let node_set: u64 = match node_opt {
+        .Some(x) => x
+        .None => return err("The argument of $op should be a $kind record with a node and an edge field, but instead it is ${cx.show(gv)}")?
+    }
+    let edge_set: u64 = match edge_opt {
+        .Some(x) => x
+        .None => return err("The argument of $op should be a $kind record with a node and an edge field, but instead it is ${cx.show(gv)}")?
+    }
+    if !is_set_kind(cx.v.kind(node_set)) || !is_set_kind(cx.v.kind(edge_set)) {
+        return err("The argument of $op should be a $kind record with a node and an edge field, but instead it is ${cx.show(gv)}")?
+    }
+    let exact = cx.v.obj(gv).n == 2
+    let nodes = cx.v.explicit(node_set)?
+    let n = cx.v.set_len(nodes)
+    let node_map: Map<u64, u32> = Map.new()
+    if n > 24 {
+        for i in 0..n { node_map.insert(cx.v.set_at(nodes, i), i.to_u32()) }
+    }
+    let g = Graph {
+        nodes,
+        n,
+        exact,
+        node_map: move node_map,
+        head: Vec.filled(n, NONE),
+        from: [],
+        to: [],
+        next: [],
+        edge_count: 0
+    }
+    let edges = cx.v.explicit(edge_set)?
+    let m_edges = cx.v.set_len(edges)
+    for i in 0..m_edges {
+        let e = cx.v.set_at(edges, i)
+        let a: u64 = 0
+        let b: u64 = 0
+        if directed {
+            if cx.v.kind(e) != O_SEQ || cx.v.obj(e).n != 2 {
+                g.exact = false
+                continue
+            }
+            let eo = cx.v.obj(e)
+            a = cx.v.data[eo.at]
+            b = cx.v.data[eo.at + 1]
+        } else {
+            if !is_set_kind(cx.v.kind(e)) || !cx.v.finite(e) {
+                g.exact = false
+                continue
+            }
+            let c = cx.v.explicit(e)?
+            let sz = cx.v.set_len(c)
+            if sz == 0 || sz > 2 {
+                g.exact = false
+                continue
+            }
+            a = cx.v.set_at(c, 0)
+            b = cx.v.set_at(c, sz - 1)
+        }
+        let u = g.find_node(cx.v, a)
+        let w = g.find_node(cx.v, b)
+        if u == INFINITE || w == INFINITE {
+            g.exact = false
+            continue
+        }
+        g.edge_count += 1
+        g.add_arc(u.to_u32(), w.to_u32())
+        if !directed && u != w { g.add_arc(w.to_u32(), u.to_u32()) }
+    }
+    g
+}
+
+priv fn build_rev(g: Graph) -> (Vec<u32>, Vec<u32>) {
+    let rhead: Vec<u32> = Vec.filled(g.n, NONE)
+    let rnext: Vec<u32> = Vec.filled(g.to.len(), NONE)
+    for i in 0..g.to.len() {
+        let v = g.to[i].to_u64()
+        rnext[i] = rhead[v]
+        rhead[v] = i.to_u32()
+    }
+    (rhead, rnext)
+}
+
+priv fn bfs_seen(g: Graph, start: u64, mut seen: Vec<bool>) -> u64 {
+    for i in 0..g.n { seen[i] = false }
+    let q: Vec<u32> = Vec.with_capacity(g.n)
+    seen[start] = true
+    q.push(start.to_u32())
+    let qi: u64 = 0
+    while qi < q.len() {
+        let u = q[qi].to_u64()
+        qi += 1
+        let e = g.head[u]
+        while e != NONE {
+            let v = g.to[e.to_u64()].to_u64()
+            if !seen[v] {
+                seen[v] = true
+                q.push(v.to_u32())
+            }
+            e = g.next[e.to_u64()]
+        }
+    }
+    q.len()
+}
+
+priv fn bfs_rev_count(g: Graph, rhead: [u32], rnext: [u32], start: u64) -> u64 {
+    let seen: Vec<bool> = Vec.filled(g.n, false)
+    let q: Vec<u32> = Vec.with_capacity(g.n)
+    seen[start] = true
+    q.push(start.to_u32())
+    let qi: u64 = 0
+    while qi < q.len() {
+        let u = q[qi].to_u64()
+        qi += 1
+        let e = rhead[u]
+        while e != NONE {
+            let p = g.from[e.to_u64()].to_u64()
+            if !seen[p] {
+                seen[p] = true
+                q.push(p.to_u32())
+            }
+            e = rnext[e.to_u64()]
+        }
+    }
+    q.len()
+}
+
+/// `AreConnectedIn(m, n, G)` for both `Graphs` and `UndirectedGraphs`.
+pub fn Cx.graph_are_connected_in(mut cx: Cx, m0: u64, n0: u64, gv: u64, directed: bool) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, directed, "AreConnectedIn")?
+    let m = cx.v.canon(m0)?
+    let n = cx.v.canon(n0)?
+    let u = g.find_node(cx.v, m)
+    if u == INFINITE { return FALSE }
+    let w = g.find_node(cx.v, n)
+    if w == INFINITE { return FALSE }
+    if u == w { return TRUE }
+    let seen: Vec<bool> = Vec.filled(g.n, false)
+    let q: Vec<u32> = Vec.with_capacity(g.n)
+    seen[u] = true
+    q.push(u.to_u32())
+    let qi: u64 = 0
+    while qi < q.len() {
+        let cur = q[qi].to_u64()
+        qi += 1
+        let e = g.head[cur]
+        while e != NONE {
+            let nxt = g.to[e.to_u64()].to_u64()
+            if nxt == w { return TRUE }
+            if !seen[nxt] {
+                seen[nxt] = true
+                q.push(nxt.to_u32())
+            }
+            e = g.next[e.to_u64()]
+        }
+    }
+    FALSE
+}
+
+/// `IsStronglyConnected(G)`:
+/// - In `Graphs`: empty graph is TRUE (`\A m, n \in {} : ...`).
+/// - In `UndirectedGraphs`: empty graph is FALSE (`ConnectedComponents(G) = {G.node}` is `{} = {{}}`).
+pub fn Cx.graph_is_strongly_connected(mut cx: Cx, gv: u64, directed: bool) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, directed, "IsStronglyConnected")?
+    if g.n == 0 { return vbool(directed) }
+    if g.n == 1 { return TRUE }
+    let seen: Vec<bool> = Vec.filled(g.n, false)
+    if bfs_seen(g, 0, mut seen) != g.n { return FALSE }
+    if !directed { return TRUE }
+    let (rhead, rnext) = build_rev(g)
+    vbool(bfs_rev_count(g, rhead, rnext, 0) == g.n)
+}
+
+/// `ConnectionsIn(G)` in `Graphs`: `[p \in G.node \X G.node |-> AreConnectedIn(p[1], p[2], G)]`.
+pub fn Cx.graph_connections_in(mut cx: Cx, gv: u64) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, true, "ConnectionsIn")?
+    if g.n == 0 { return cx.v.empty_seq }
+    let keys: Vec<u64> = Vec.with_capacity(g.n * g.n)
+    let vals: Vec<u64> = Vec.with_capacity(g.n * g.n)
+    let seen: Vec<bool> = Vec.filled(g.n, false)
+    for i in 0..g.n {
+        let _ = bfs_seen(g, i, mut seen)
+        let ni = cx.v.set_at(g.nodes, i)
+        for j in 0..g.n {
+            let nj = cx.v.set_at(g.nodes, j)
+            keys.push(cx.v.mk2(O_SEQ, ni, nj))
+            vals.push(vbool(seen[j]))
+        }
+    }
+    let base = cx.v.tmp.len()
+    for k in keys { cx.v.tmp.push(k) }
+    for x in vals { cx.v.tmp.push(x) }
+    cx.v.mk_fcn(base)
+}
+
+/// `IsTreeWithRoot(G, r)` in `Graphs`: edges point toward root `r`.
+pub fn Cx.graph_is_tree_with_root(mut cx: Cx, gv: u64, r0: u64) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, true, "IsTreeWithRoot")?
+    if !g.exact || g.n == 0 { return FALSE }
+    let r = cx.v.canon(r0)?
+    let root = g.find_node(cx.v, r)
+    if root == INFINITE { return FALSE }
+    if g.edge_count != g.n - 1 { return FALSE }
+    let out_deg: Vec<u32> = Vec.filled(g.n, 0)
+    let rhead: Vec<u32> = Vec.filled(g.n, NONE)
+    let rnext: Vec<u32> = Vec.filled(g.to.len(), NONE)
+    for i in 0..g.to.len() {
+        let u = g.from[i]
+        let v = g.to[i]
+        if u.to_u64() == root { return FALSE }
+        if out_deg[u.to_u64()] != 0 { return FALSE }
+        out_deg[u.to_u64()] = 1
+        rnext[i] = rhead[v.to_u64()]
+        rhead[v.to_u64()] = i.to_u32()
+    }
+    vbool(bfs_rev_count(g, rhead, rnext, root) == g.n)
+}
+
+priv fn has_cycle_graph(g: Graph) -> bool {
+    if g.n == 0 || g.to.len() == 0 { return false }
+    let in_deg: Vec<u32> = Vec.filled(g.n, 0)
+    for i in 0..g.to.len() {
+        if g.from[i] == g.to[i] { return true }
+        in_deg[g.to[i].to_u64()] += 1
+    }
+    let q: Vec<u32> = Vec.with_capacity(g.n)
+    for i in 0..g.n {
+        if in_deg[i] == 0 { q.push(i.to_u32()) }
+    }
+    let qi: u64 = 0
+    while qi < q.len() {
+        let u = q[qi].to_u64()
+        qi += 1
+        let e = g.head[u]
+        while e != NONE {
+            let v = g.to[e.to_u64()].to_u64()
+            in_deg[v] -= 1
+            if in_deg[v] == 0 { q.push(v.to_u32()) }
+            e = g.next[e.to_u64()]
+        }
+    }
+    q.len() != g.n
+}
+
+/// `HasCycle(G)` in `Graphs`.
+pub fn Cx.graph_has_cycle(mut cx: Cx, gv: u64) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, true, "HasCycle")?
+    vbool(has_cycle_graph(g))
+}
+
+/// `IsDag(G)` in `Graphs`.
+pub fn Cx.graph_is_dag(mut cx: Cx, gv: u64) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, true, "IsDag")?
+    vbool(g.exact && !has_cycle_graph(g))
+}
+
+/// `SimplePath(G)` for both `Graphs` and `UndirectedGraphs`.
+pub fn Cx.graph_simple_path(mut cx: Cx, gv: u64, directed: bool) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, directed, "SimplePath")?
+    if g.n == 0 { return cx.v.empty_set }
+    let paths: Vec<u64> = []
+    let path: Vec<u32> = Vec.with_capacity(g.n)
+    let cursor: Vec<u32> = Vec.with_capacity(g.n)
+    let on_path: Vec<bool> = Vec.filled(g.n, false)
+    for start in 0..g.n {
+        path.push(start.to_u32())
+        cursor.push(g.head[start])
+        on_path[start] = true
+        let base0 = cx.v.tmp.len()
+        cx.v.tmp.push(cx.v.set_at(g.nodes, start))
+        paths.push(cx.v.mk(O_SEQ, base0))
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let e = cursor[top]
+            let pushed = false
+            while e != NONE {
+                cursor[top] = g.next[e.to_u64()]
+                let nxt = g.to[e.to_u64()].to_u64()
+                if !on_path[nxt] {
+                    on_path[nxt] = true
+                    path.push(nxt.to_u32())
+                    cursor.push(g.head[nxt])
+                    let base = cx.v.tmp.len()
+                    for idx in path { cx.v.tmp.push(cx.v.set_at(g.nodes, idx.to_u64())) }
+                    paths.push(cx.v.mk(O_SEQ, base))
+                    pushed = true
+                    break
+                }
+                e = cursor[top]
+            }
+            if !pushed {
+                let done = path[top].to_u64()
+                on_path[done] = false
+                path.truncate(top)
+                cursor.truncate(top)
+            }
+        }
+    }
+    let base = cx.v.tmp.len()
+    for p in paths { cx.v.tmp.push(p) }
+    cx.v.mk_set(base)?
+}
+
+priv fn find_root(mut parent: [u32], x0: u32) -> u32 {
+    let x = x0
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        parent[x.to_u64()] = parent[p.to_u64()]
+        x = parent[x.to_u64()]
+    }
+    x
+}
+
+/// `ConnectedComponents(G)` in `UndirectedGraphs`.
+pub fn Cx.ugraph_connected_components(mut cx: Cx, gv: u64) -> u64 fails { Stop } {
+    let g = cx.load_graph(gv, false, "ConnectedComponents")?
+    if g.n == 0 { return cx.v.empty_set }
+    let parent: Vec<u32> = Vec.from_fn(g.n, { i => i.to_u32() })
+    for i in 0..g.to.len() {
+        let a = find_root(mut parent, g.from[i])
+        let b = find_root(mut parent, g.to[i])
+        if a != b { parent[b.to_u64()] = a }
+    }
+    let comp_of: Vec<u32> = Vec.filled(g.n, NONE)
+    let groups: Vec<Vec<u64>> = []
+    for k in 0..g.n {
+        let r = find_root(mut parent, k.to_u32()).to_u64()
+        let cid = comp_of[r]
+        if cid == NONE {
+            cid = groups.len().to_u32()
+            comp_of[r] = cid
+            groups.push([])
+        }
+        groups[cid.to_u64()].push(cx.v.set_at(g.nodes, k))
+    }
+    let comps: Vec<u64> = Vec.with_capacity(groups.len())
+    for grp in groups {
+        let base = cx.v.tmp.len()
+        for elem in grp { cx.v.tmp.push(elem) }
+        comps.push(cx.v.mk_sorted_set(base))
+    }
+    let base = cx.v.tmp.len()
+    for c in comps { cx.v.tmp.push(c) }
+    cx.v.mk_set(base)?
+}

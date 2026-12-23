@@ -86,6 +86,11 @@ pub struct Run {
     judged: Vec<u64>
     renewed: u64
     singly: u64
+    /// Successors of state `i` inside the model, by number: `to[first[i]..first[i + 1]]`. Steps to the
+    /// state itself may be missing. Only filled when there are temporal properties to check.
+    record: bool
+    pub first: Vec<u32>
+    pub to: Vec<u32>
     pub rep: Report
 }
 
@@ -103,7 +108,7 @@ priv fn Run.new(memo: bool) -> Run {
         s: Space.new(), b: Batch.new(1, 1), p: Pos { id: 0, end: 0, g: 0, j: 0, any: 0, gen: 0, gen0: 0, n: 0, o: 0 }, memo, insts: [], roots: [], evals: [], split: [], direct: [],
         gslot: [], gi: [], checks: [], members: [], kinds: [], edge: 0, inv: 0, implied: 0, learned: false, stale: false, epoch: 1, fix: [], wr: [], cur: INFINITE,
         pair: false, keyed: false, symmetric: false, fresh: 0, next: [], rm: [], saved: [], sym: Sym.new(), view_root: 0,
-        view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, rep: Report.new()
+        view_vals: Dict { vals: [], table: [] }, judged: [], renewed: 0, singly: 0, record: false, first: [], to: [], rep: Report.new()
     }
 }
 
@@ -134,7 +139,7 @@ priv fn Cx.layout(mut cx: Cx, mut r: Run) {
     }
     let w = r.s.word[cx.ns - 1].to_u64() + 1
     r.s.w = w
-    r.s.exact = w == 1 && !r.keyed
+    r.s.exact = w == 1 && !r.keyed && !r.record
     r.k.w = w
     r.k.g = r.sym.count
     r.k.sslot = Vec.from_fn(cx.ns, { i => r.s.word[i].to_u64() << 32 | r.s.off[i].to_u64() << 8 | r.s.width[i].to_u64() })
@@ -603,11 +608,20 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     true
 }
 
+/// Keeps where the first `n` steps of the batch lead.
+priv fn note_edges(b: Batch, n: u64, mut first: Vec<u32>, mut to: Vec<u32>) {
+    for i in 0..n {
+        while first.len() <= b.par[i].to_u64() { first.push(to.len().to_u32()) }
+        to.push(b.ids[i])
+    }
+}
+
 /// Adds the batch to the reached states and checks the new ones. False: a violation was found.
 priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let first = r.s.n
     let w = r.s.w
     r.s.take(mut r.b, r.p.n)
+    if r.record { note_edges(r.b, r.p.n, mut r.first, mut r.to) }
     r.p.n = 0
     let at: u64 = 0
     while at < r.b.fresh.len() {
@@ -973,6 +987,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
         r.symmetric = true
     }
     r.pair = cx.plan.act_constraints.len() > 0 || cx.plan.implied.len() > 0
+    r.record = cx.plan.live.len() > 0
     cx.layout(mut r)
     r.s.clear_table(total)
     cx.make_checks(mut r)?
@@ -999,6 +1014,7 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run fails { Stop } {
     cx.generated = r.p.gen
     cx.distinct = r.s.n
     if done { cx.queue = 0 }
+    if r.record { while r.first.len() <= r.s.n { r.first.push(r.to.len().to_u32()) } }
     r
 }
 

@@ -175,6 +175,7 @@ pub struct Cx {
     pub queue: u64
     pub seed: u64
     pub printed: str
+    pub env: Vec<(str, str)>
 }
 
 pub fn act_of(node: u32, size: u32, fp: u64) -> Act { Act { node, size, fp, from: 0, n: 0 } }
@@ -195,7 +196,7 @@ pub fn Cx.new() -> Cx {
         st: Vec.filled(4096, 0), sp: 1, primed: false, given: false, init: false, nxt: [], left: 0, impure: false, conts: [], parts: [], patches: [],
         memo_keys: [], memo: [], memo_table: Vec.filled(1024, 0),
         shapes: [], var_shape: [], whole: Map.new(), misfit: 0, dicts: [], fam: [], cs: [], ns: 0, log: [], seen: [], got: [], epoch: 0, w: [], wstart: 0, wpos: [], sink: 0, out: [], inits: [], fresh: 0,
-        regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0, printed: ""
+        regs: Map.new(), level: 1, distinct: 0, generated: 0, queue: 0, seed: 0, printed: "", env: []
     }
 }
 

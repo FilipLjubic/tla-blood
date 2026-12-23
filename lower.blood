@@ -75,6 +75,19 @@ pub enum F {
     RandomSetOfSubsets
     DomErr
     FoldBag
+    GraphSimplePath
+    GraphAreConnectedIn
+    GraphIsStronglyConnected
+    GraphConnectionsIn
+    GraphIsTreeWithRoot
+    GraphHasCycle
+    GraphIsDag
+    UGraphSimplePath
+    UGraphAreConnectedIn
+    UGraphConnectedComponents
+    UGraphIsStronglyConnected
+    IOEnv
+    Atoi
 }
 
 /// (name, function, arity, parameters that are operators as bits)
@@ -181,6 +194,31 @@ priv fn native_community(module: str, name: str) -> Option<(F, u32, u32)> {
     } else if module == "BagsExt" {
         match name {
             "FoldBag" => (.FoldBag, 3, 1)
+            _ => return .None
+        }
+    } else if module == "Graphs" {
+        match name {
+            "SimplePath" => (.GraphSimplePath, 1, 0)
+            "AreConnectedIn" => (.GraphAreConnectedIn, 3, 0)
+            "IsStronglyConnected" => (.GraphIsStronglyConnected, 1, 0)
+            "ConnectionsIn" => (.GraphConnectionsIn, 1, 0)
+            "IsTreeWithRoot" => (.GraphIsTreeWithRoot, 2, 0)
+            "HasCycle" => (.GraphHasCycle, 1, 0)
+            "IsDag" => (.GraphIsDag, 1, 0)
+            _ => return .None
+        }
+    } else if module == "UndirectedGraphs" {
+        match name {
+            "SimplePath" => (.UGraphSimplePath, 1, 0)
+            "AreConnectedIn" => (.UGraphAreConnectedIn, 3, 0)
+            "ConnectedComponents" => (.UGraphConnectedComponents, 1, 0)
+            "IsStronglyConnected" => (.UGraphIsStronglyConnected, 1, 0)
+            _ => return .None
+        }
+    } else if module == "IOUtils" {
+        match name {
+            "IOEnv" => (.IOEnv, 0, 0)
+            "atoi" => (.Atoi, 1, 0)
             _ => return .None
         }
     } else { return .None }

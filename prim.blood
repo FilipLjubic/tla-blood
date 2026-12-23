@@ -674,6 +674,91 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             if b == 0 || a % b != 0 { return err("Division of real numbers is not supported")? }
             vint(a / b)
         }
+        .GraphSimplePath => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_simple_path(g, true)?
+        }
+        .GraphAreConnectedIn => {
+            let m = cx.evalc(cx.xs[at], fp)?
+            let n = cx.evalc(cx.xs[at + 1], fp)?
+            let g = cx.evalc(cx.xs[at + 2], fp)?
+            cx.graph_are_connected_in(m, n, g, true)?
+        }
+        .GraphIsStronglyConnected => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_is_strongly_connected(g, true)?
+        }
+        .GraphConnectionsIn => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_connections_in(g)?
+        }
+        .GraphIsTreeWithRoot => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            let r = cx.evalc(cx.xs[at + 1], fp)?
+            cx.graph_is_tree_with_root(g, r)?
+        }
+        .GraphHasCycle => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_has_cycle(g)?
+        }
+        .GraphIsDag => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_is_dag(g)?
+        }
+        .UGraphSimplePath => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_simple_path(g, false)?
+        }
+        .UGraphAreConnectedIn => {
+            let m = cx.evalc(cx.xs[at], fp)?
+            let n = cx.evalc(cx.xs[at + 1], fp)?
+            let g = cx.evalc(cx.xs[at + 2], fp)?
+            cx.graph_are_connected_in(m, n, g, false)?
+        }
+        .UGraphConnectedComponents => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.ugraph_connected_components(g)?
+        }
+        .UGraphIsStronglyConnected => {
+            let g = cx.evalc(cx.xs[at], fp)?
+            cx.graph_is_strongly_connected(g, false)?
+        }
+        .IOEnv => {
+            let base = cx.v.tmp.len()
+            let vals: Vec<u64> = Vec.with_capacity(cx.env.len())
+            for pair in cx.env {
+                cx.v.tmp.push(vstr(cx.v.names.id(pair.0)))
+                vals.push(vstr(cx.v.names.id(pair.1)))
+            }
+            for x in vals { cx.v.tmp.push(x) }
+            cx.v.mk_fcn_unsorted(base)?
+        }
+        .Atoi => {
+            let s = cx.evalf(cx.xs[at], fp)?
+            if s & 7 != T_STR { return err("The argument of atoi should be a string, but instead it is ${cx.show(s)}")? }
+            let text = cx.v.str_text(s)
+            if text.len() == 0 { return err("The argument of atoi should be a numeric string, but instead it is ${cx.show(s)}")? }
+            let i: u64 = 0
+            let neg = false
+            let first = text.byte(0)
+            if first == '-' {
+                neg = true
+                i = 1
+            } else if first == '+' {
+                i = 1
+            }
+            if i >= text.len() { return err("The argument of atoi should be a numeric string, but instead it is ${cx.show(s)}")? }
+            let acc: i64 = 0
+            let limit: i64 = if neg { 2_147_483_648 } else { 2_147_483_647 }
+            while i < text.len() {
+                let b = text.byte(i)
+                if b < '0' || b > '9' { return err("The argument of atoi should be a numeric string, but instead it is ${cx.show(s)}")? }
+                acc = acc * 10 + (b - '0').to_i64()
+                if acc > limit { return err("The argument of atoi overflows a 32-bit integer: ${cx.show(s)}")? }
+                i += 1
+            }
+            vint(if neg { -acc } else { acc })
+        }
         .DomErr => err("A recursive function was applied outside its domain")?
         .Nat | .Int | .Real | .Bools | .Strings | .AnySet => err("A set of numbers is a constant")?
     }
