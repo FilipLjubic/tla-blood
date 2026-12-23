@@ -226,8 +226,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             let a = cx.evals(x.a, fp)?
             let b = cx.evals(x.b, fp)?
             if a == cx.v.empty_set { return cx.v.mk1(O_SET, cx.v.empty_seq) }
-            let d = if cx.v.finite(a) { cx.v.explicit(a)? } else { a }
-            cx.v.mk2(O_FCNSET, d, b)
+            cx.v.mk2(O_FCNSET, a, b)
         }
         .Prod => {
             let base = cx.v.tmp.len()
@@ -281,8 +280,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         }
         .Subset => {
             let a = cx.evals(x.a, fp)?
-            let b = if cx.v.finite(a) { cx.v.explicit(a)? } else { a }
-            cx.v.mk1(O_SUBSET, b)
+            cx.v.mk1(O_SUBSET, a)
         }
         .Union => {
             let a = cx.evals(x.a, fp)?
@@ -542,9 +540,10 @@ priv fn Cx.choose(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
     let s0 = cx.as_set(from)?
     if !cx.v.finite(s0) { return err("Attempted to choose from the infinite set ${cx.show(s0)}")? }
     if cx.v.kind(s0) == O_SUBSET && cx.v.obj(s0).mat == 0 {
-        let of = cx.v.data[cx.v.obj(s0).at]
-        let n = cx.v.set_len(of)
+        let of0 = cx.v.data[cx.v.obj(s0).at]
+        let n = cx.v.card(of0)?
         if n > 12 {
+            let of = cx.v.explicit(of0)?
             // Subsets by size, smallest first, without listing them all.
             for k in 0..=n {
                 let pick: Vec<u64> = Vec.from_fn(k, { i => i })
