@@ -97,6 +97,8 @@ pub const FL_REC: u8 = 2
 pub const FL_IMPURE: u8 = 4
 pub const FL_PRIME: u8 = 8
 pub const FL_RAND: u8 = 16
+/// Mentions a parameter of the operator it is in, which may stand for something that changes.
+pub const FL_PARAM: u8 = 32
 
 @derive(Copy)
 pub struct Ir {

@@ -253,7 +253,7 @@ priv fn Cx.restore(mut cx: Cx, s: Saved) {
 pub fn Cx.node(mut cx: Cx, op: I, a: u32, b: u32, c: u32, lvl: u8, fl: u8, low: u32) -> u32 {
     let at = cx.ir.len().to_u32()
     let fold = lvl == 0 && low > cx.depth && fl & (FL_REC | FL_IMPURE | FL_PRIME | FL_RAND) == 0
-    cx.ir.push(Ir { op, lvl, fl: if fold { fl | FL_FOLD } else { fl & 30 }, a, b, c })
+    cx.ir.push(Ir { op, lvl, fl: if fold { fl | FL_FOLD } else { fl & 62 }, a, b, c })
     cx.low.push(low)
     at
 }
@@ -269,7 +269,7 @@ priv fn Cx.done(mut cx: Cx, op: I, a: u32, b: u32, c: u32, base: u64, lvl0: u8, 
         let k = cx.kids[i].to_u64()
         let n = cx.ir[k]
         if n.lvl > lvl { lvl = n.lvl }
-        fl = fl | (n.fl & 30)
+        fl = fl | (n.fl & 62)
         if cx.low[k] < low { low = cx.low[k] }
     }
     let at = cx.node(op, a, b, c, lvl, fl, low)
@@ -589,7 +589,9 @@ priv fn Cx.lower_in(mut cx: Cx, n: u32, s: u32) -> u32 fails { Stop } {
             let a = cx.lower(x.a, s)?
             cx.in_prime = old
             let k = cx.ir[a.to_u64()]
-            if k.lvl == 0 && k.fl & (FL_PRIME | FL_REC) == 0 { return a }
+            if k.lvl == 0 && k.fl & (FL_PRIME | FL_REC | FL_PARAM | FL_IMPURE) == 0 { return a }
+            // An operator that only names a variable counts as the variable.
+            while k.op == .Call && k.c == 0 && cx.ops[k.a.to_u64()].state == 2 { k = cx.ir[cx.ops[k.a.to_u64()].body.to_u64()] }
             if k.op == .Var { return cx.node(.VarP, k.a, 0, 0, 2, FL_PRIME, NONE) }
             let base = cx.kids.len()
             cx.kids.push(a)
@@ -703,11 +705,18 @@ priv fn Cx.arg_list(cx: Cx, at: u32, n: u32, s: u32) -> Vec<Arg> {
     out
 }
 
+/// Marks the scope entry of an operator's parameter.
+priv const PARAM: u32 = 1
+
+/// Level of a local definition; one that mentions a parameter is written out under a prime as well.
+priv fn let_level(x: Ir) -> u8 { if x.fl & FL_PARAM != 0 { x.lvl | 4 } else { x.lvl } }
+
 /// Reference to the local described by scope entry `e`.
 priv fn Cx.local(mut cx: Cx, e: u32) -> u32 {
     let sc = cx.scopes[e.to_u64()]
     let up = cx.flevel - sc.frame
-    if up == 0 { cx.node(.Loc, sc.a, 0, 0, sc.lvl, 0, sc.depth) } else { cx.node(.Up, up, sc.a, 0, sc.lvl, 0, sc.depth) }
+    let fl = if (sc.kind == S_VAL || sc.kind == S_FN) && sc.b == PARAM { FL_PARAM } else { 0 }
+    if up == 0 { cx.node(.Loc, sc.a, 0, 0, sc.lvl & 3, fl, sc.depth) } else { cx.node(.Up, up, sc.a, 0, sc.lvl & 3, fl, sc.depth) }
 }
 
 /// `f[e]`: a call when f is a recursive function definition.
@@ -850,7 +859,7 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
             inner = cx.push_scope(inner, name, S_NODE, 0, e, 0, 0, 0)
         } else {
             let slot = cx.new_slot()
-            inner = cx.push_scope(inner, name, S_LET, k.lvl, slot, body, cx.cur, inner)
+            inner = cx.push_scope(inner, name, S_LET, let_level(k), slot, body, cx.cur, inner)
             pairs.push(slot)
             pairs.push(e)
             kids.push(e)
@@ -1089,7 +1098,7 @@ priv fn Cx.apply_syntax(mut cx: Cx, f: u32, ctx: u32, s: u32, args: Vec<Arg>, n:
 priv fn Cx.detach(mut cx: Cx, r: u32) -> u32 {
     if cx.low[r.to_u64()] != NONE {
         cx.low[r.to_u64()] = 0
-        cx.ir[r.to_u64()].fl = cx.ir[r.to_u64()].fl & 14
+        cx.ir[r.to_u64()].fl = cx.ir[r.to_u64()].fl & (14 | FL_PARAM)
     }
     r
 }
@@ -1107,7 +1116,7 @@ priv fn Cx.bind_arg(mut cx: Cx, s: u32, name: u32, arity: u32, a: Arg, mut lets:
     if k == .Name || i.lvl >= 2 || i.fl & FL_PRIME != 0 || i.op == .Lam { return cx.push_scope(s, name, S_SUB, i.lvl, a.node, a.ctx, 0, a.scope) }
     let slot = cx.new_slot()
     lets.push((slot, cx.detach(e)))
-    let r = cx.push_scope(s, name, S_LET, i.lvl, slot, a.node, a.ctx, a.scope)
+    let r = cx.push_scope(s, name, S_LET, let_level(i), slot, a.node, a.ctx, a.scope)
     r
 }
 
@@ -1155,7 +1164,7 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
         let l = cx.ast.nodes[op.lam.to_u64()]
         for i in 0..l.b {
             let slot = cx.new_slot()
-            s = cx.push_scope(s, cx.ast.extra[(l.a + i).to_u64()], S_VAL, 0, slot, 0, 0, 0)
+            s = cx.push_scope(s, cx.ast.extra[(l.a + i).to_u64()], S_VAL, 0, slot, PARAM, 0, 0)
         }
         body = cx.lower(l.c, s)?
     } else {
@@ -1188,7 +1197,7 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
             let params = cx.ast.defs[d].params.clone()
             for p in params {
                 let slot = cx.new_slot()
-                s = cx.push_scope(s, p.name, if p.arity > 0 { S_FN } else { S_VAL }, 0, slot, 0, 0, 0)
+                s = cx.push_scope(s, p.name, if p.arity > 0 { S_FN } else { S_VAL }, 0, slot, PARAM, 0, 0)
             }
             body = cx.lower(cx.ast.defs[d].body, s)?
         }

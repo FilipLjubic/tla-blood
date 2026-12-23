@@ -856,6 +856,7 @@ priv fn Cx.judge(mut cx: Cx, mut r: Run, c: u64, beside: bool) -> bool fails { S
     let kind = r.kinds[c]
     while r.judged.len() <= c { r.judged.push(0) }
     r.judged[c] += 1
+    cx.level = r.rep.depth + if kind == INVARIANT || kind == CONSTRAINT { 1 } else { 0 }
     for i in 0..r.rm.len() { r.rm[i] = 0 }
     for i in r.members[c].clone() {
         let good = cx.holds(r.checks[i.to_u64()].act, r.checks[i.to_u64()].root, beside, r.memo) catch {
@@ -1384,6 +1385,7 @@ priv fn Cx.fill(mut cx: Cx, mut r: Run) -> u8 fails { Stop } {
     let lv0 = cx.trees.lv.len()
     let rec0 = r.k.rec.len()
     let before = cx.trees.misses
+    cx.level = r.rep.depth
     let leaf = cx.act_leaf(r.insts[i], r.roots[i], r.memo && !r.direct[i])?
     r.evals[i] += cx.trees.misses - before
     if cx.outgrown(mut r)? { return 1 }
@@ -1574,7 +1576,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool fails { Stop } {
     let since: u64 = 0
     let expanded: u64 = 0
     let plan: u64 = 1
-    r.rep.depth = if hi > 0 { 1 } else { 0 }
+    r.rep.depth = if r.rep.init_generated > 0 { 1 } else { 0 }
     while lo < hi {
         cx.level = r.rep.depth
         if r.k.nap {

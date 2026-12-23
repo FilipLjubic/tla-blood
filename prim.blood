@@ -368,7 +368,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             }
             if k & 7 != T_STR { return err("TLCGet needs a number or a string")? }
             let n: str = cx.v.str_text(k).to_owned()
-            if n == "level" { return vint(cx.level.to_i64()) }
+            if n == "level" { return vint(cx.level.to_i64() + if cx.primed { 1 } else { 0 }) }
             if n == "distinct" { return vint(cx.distinct.to_i64()) }
             if n == "generated" { return vint(cx.generated.to_i64()) }
             if n == "queue" { return vint(cx.queue.to_i64()) }

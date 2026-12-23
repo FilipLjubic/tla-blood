@@ -257,7 +257,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
         }
         .Call => {
             let op = cx.ops[x.a.to_u64()]
-            if op.memo || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
+            if op.memo && !(cx.init && x.lvl > 0) || (op.def != NONE && cx.ast.defs[op.def.to_u64()].fcn && cx.ast.defs[op.def.to_u64()].selfref) { return cx.guard(n, fp, k)? }
             let old = cx.sp
             let plain = cx.tests.plain
             if x.c > 0 || op.scope != NONE { cx.tests.plain = false }
@@ -288,6 +288,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
             }
             cx.guard(n, fp, k)?
         }
+        .App => cx.act_entry(n, fp, k)?
         .Unch => cx.act_unchanged(x.a, fp, k)?
         .SqAct => cx.act(x.a, fp, k)? || cx.act_unchanged(x.b, fp, k)?
         .AnAct => {
@@ -305,7 +306,7 @@ pub fn Cx.act(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
 /// looked at.
 priv fn Cx.next_value(mut cx: Cx, v: u64, n: u32, fp: u64) -> u64 fails { Stop } {
     let x = cx.ir[n.to_u64()]
-    if x.op != .Fcn || cx.init || v >= cx.vars.len() || !cx.covers(x, cx.var_shape[v], fp)? { return cx.eval(n, fp)? }
+    if x.op != .Fcn || cx.init || v >= cx.var_shape.len() || !cx.covers(x, cx.var_shape[v], fp)? { return cx.eval(n, fp)? }
     let sh = cx.shapes[cx.var_shape[v].to_u64()]
     let o = cx.v.obj(sh.proto)
     let vals: Vec<u64> = []
@@ -386,6 +387,46 @@ pub fn Cx.entry_value(mut cx: Cx, n: u32, fp: u64, s: u32) -> u64 fails { Stop }
         .App | .Field => if cx.shape_named(n, fp) == s { lazy(0, s) } else { cx.eval(n, fp)? }
         _ => cx.eval(n, fp)?
     }
+}
+
+/// `f[i]` for a function whose entries are actions; anything else is a plain test.
+priv fn Cx.act_entry(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { Stop } {
+    let x = cx.ir[n.to_u64()]
+    let (f, g) = (x.a, fp)
+    let old = cx.sp
+    loop {
+        let y = cx.ir[f.to_u64()]
+        if y.op == .Call && y.c == 0 && !cx.ops[y.a.to_u64()].memo && cx.ops[y.a.to_u64()].fl & FL_REC == 0 {
+            g = cx.enter(y, cx.ops[y.a.to_u64()], g)?
+            f = cx.ops[y.a.to_u64()].body
+        } else if y.op == .Loc && cx.st[g + y.a.to_u64()] & 7 == T_NONE && cx.st[g + y.a.to_u64()] != UNDEF {
+            let v = cx.st[g + y.a.to_u64()]
+            f = (v >> 35).to_u32()
+            g = (v >> 3) & 0xffff_ffff
+        } else { break }
+    }
+    let y = cx.ir[f.to_u64()]
+    if y.op != .Fcn || !cx.binds_entry(y, x.b, fp, g)? {
+        cx.sp = old
+        return cx.guard(n, fp, k)?
+    }
+    let plain = cx.bound()
+    let r = cx.act(y.c, g, k)?
+    cx.tests.plain = plain
+    cx.sp = old
+    r
+}
+
+/// Gives the bound names of function `y` in frame `g` the argument `i`, when that is in the domain.
+priv fn Cx.binds_entry(mut cx: Cx, y: Ir, i: u32, fp: u64, g: u64) -> bool fails { Stop } {
+    let v = cx.evalc(i, fp)?
+    if y.b > 1 && (cx.v.kind(v) != O_SEQ || cx.v.obj(v).n != y.b) { return false }
+    for j in 0..y.b.to_u64() {
+        let e = if y.b == 1 { v } else { cx.v.data[cx.v.obj(v).at + j] }
+        if !cx.v.member(e, cx.evals(cx.xs[y.a.to_u64() + 3 * j], g)?)? { return false }
+    }
+    if y.b == 1 { cx.bind(y.a.to_u64(), v, g)? } else { cx.bind_key(y, v, g)? }
+    true
 }
 
 /// The variable that `n` stands for on the left of an assignment, or NONE.
@@ -519,7 +560,7 @@ priv fn Cx.act_unchanged(mut cx: Cx, n: u32, fp: u64, k: u32) -> bool fails { St
     let x = cx.ir[n.to_u64()]
     if x.op == .Var && !cx.init && !cx.given {
         let v = x.a.to_u64()
-        if cx.nxt[v] == UNDEF { return cx.assign(v, lazy(0, cx.var_shape[v]), k)? }
+        if cx.nxt[v] == UNDEF { return cx.assign(v, if v < cx.var_shape.len() { lazy(0, cx.var_shape[v]) } else { cx.var_value(v, false)? }, k)? }
         return if cx.unchanged(n, fp)? { cx.run_cont(k)? } else { false }
     }
     if x.op == .Tuple {
@@ -584,8 +625,14 @@ pub fn Cx.act_all_ways(mut cx: Cx, a: Act) fails { Stop } {
 /// Whether some successor satisfies `a`.
 pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     let nxt = cx.nxt.clone()
-    let (sink, given, primed, init) = (cx.sink, cx.given, cx.primed, cx.init)
+    let (sink, given, primed, init, tests) = (cx.sink, cx.given, cx.primed, cx.init, cx.tests.on)
     let left = cx.left
+    if init {
+        if tests { for v in 0..nxt.len() { if nxt[v] != UNDEF { cx.tests.look(v) } } }
+        cx.tests.on = false
+        cx.prior = nxt.clone()
+    }
+    let plain = cx.bound()
     let total = cx.vars.len() + cx.vvars_n
     if cx.nxt.len() < total { cx.nxt = Vec.filled(total, UNDEF) }
     for i in 0..cx.nxt.len() { cx.nxt[i] = UNDEF }
@@ -601,6 +648,8 @@ pub fn Cx.enabled(mut cx: Cx, a: u32, fp: u64) -> bool fails { Stop } {
     cx.given = given
     cx.primed = primed
     cx.init = init
+    cx.tests.on = tests
+    cx.tests.plain = plain
     match move r {
         .Ok(b) => b
         .Err(e) => { fail e }

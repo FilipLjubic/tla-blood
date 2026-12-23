@@ -340,7 +340,7 @@ priv fn Cx.at_rest(mut cx: Cx, n: u32, fp: u64) -> bool {
 /// The shape of the current state that `n` names whatever the state is, or NONE.
 pub fn Cx.shape_named(mut cx: Cx, n: u32, fp: u64) -> u32 {
     let x = cx.ir[n.to_u64()]
-    if x.op == .Var { return cx.var_shape[x.a.to_u64()] }
+    if x.op == .Var { return if x.a.to_u64() < cx.var_shape.len() { cx.var_shape[x.a.to_u64()] } else { NONE } }
     if x.op == .Loc {
         let v = cx.st[fp + x.a.to_u64()]
         if v == UNDEF || v & 7 != T_NONE { return NONE }
