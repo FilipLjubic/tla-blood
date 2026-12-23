@@ -748,7 +748,7 @@ priv fn Cx.spec_part(mut cx: Cx, n: u32, fp: u64, size: u32) fails { Stop } {
 
 /// Whether the formula `n` that the configuration names is a constant and TRUE. Any other constant is refused.
 priv fn Cx.granted(mut cx: Cx, n: u32, fp: u64, what: str, name: u32) -> bool fails { Stop } {
-    if cx.ir[n.to_u64()].lvl != 0 || cx.cut { return false }
+    if cx.ir[n.to_u64()].lvl != 0 || cx.cut || cx.ir[n.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return false }
     let sp = cx.sp
     cx.impure = false
     let r = try cx.evalf(n, fp)
@@ -886,7 +886,11 @@ pub fn Cx.make_plan(mut cx: Cx) fails { Stop } {
         let vars: Vec<u32> = []
         if cx.just_vars(cx.plan.view.node, mut vars) { cx.plan.view_vars = move vars }
     }
-    if cx.cfg.alias != NONE && cx.telling { cx.plan.alias = cx.root(cx.cfg.alias)?.0 }
+    if cx.cfg.alias != NONE && cx.telling {
+        // One that cannot be used is left out, as in TLC.
+        let got = try cx.root(cx.cfg.alias)
+        if got is .Ok(a) { cx.plan.alias = a.0 }
+    }
     if cx.cfg.symmetry != NONE {
         let (a, _) = cx.root(cx.cfg.symmetry)?
         let v = cx.evalf(a.node, a.fp)?

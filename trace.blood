@@ -146,6 +146,71 @@ priv fn Cx.step_label(mut cx: Cx, r: Run, s: [u64], t: [u64]) -> str {
     }
 }
 
+/// The text of `x`, with a set of a great many elements by its description.
+priv fn Cx.show_whole(mut cx: Cx, x: u64) -> str {
+    if is_set_kind(cx.v.kind(x)) {
+        let n = try cx.v.card(x)
+        let few = match move n {
+            .Ok(k) => cx.v.finite(x) && k < 2000
+            .Err(_) => false
+        }
+        if !few { return cx.show(x) }
+    }
+    let c = try cx.canon(x)
+    match move c {
+        .Ok(y) => cx.show(y)
+        .Err(_) => cx.show(x)
+    }
+}
+
+/// The record that definition `n` comes down to where it is written out, with its frame.
+priv fn Cx.fields_at(mut cx: Cx, n: u32, fp: u64) -> (u32, u64) {
+    let (f, g) = (n, fp)
+    loop {
+        let x = cx.ir[f.to_u64()]
+        if x.op == .Let {
+            cx.bind_lets(x, g)
+            f = x.c
+        } else if x.op == .Call && x.c == 0 && !cx.ops[x.a.to_u64()].memo {
+            let op = cx.ops[x.a.to_u64()]
+            g = cx.enter(x, op, g) catch { _ => { return (n, fp) } }
+            f = op.body
+        } else { return (f, g) }
+    }
+}
+
+/// The fields of the ALIAS record and their values as text; none when it cannot be evaluated.
+priv fn Cx.alias_fields(mut cx: Cx, mut names: Vec<str>, mut vals: Vec<str>) {
+    let (n, fp) = cx.fields_at(cx.plan.alias.node, cx.plan.alias.fp)
+    let y = cx.ir[n.to_u64()]
+    if y.op == .Rec {
+        for i in 0..y.b.to_u64() {
+            let v = try cx.evalf(cx.xs[y.a.to_u64() + 2 * i + 1], fp)
+            match move v {
+                .Ok(x) => {
+                    names.push(cx.name(cx.xs[y.a.to_u64() + 2 * i]))
+                    vals.push(cx.show_whole(x))
+                }
+                .Err(_) => {
+                    names.clear()
+                    vals.clear()
+                    return
+                }
+            }
+        }
+        return
+    }
+    let got = try cx.evalc(n, fp)
+    if got is .Ok(x) {
+        if x & 7 != T_OBJ || cx.v.kind(x) != O_REC { return }
+        let o = cx.v.obj(x)
+        for i in 0..o.n.to_u64() {
+            names.push(cx.v.str_text(cx.v.data[o.at + i]).to_owned())
+            vals.push(cx.show(cx.v.data[o.at + o.n.to_u64() + i]))
+        }
+    }
+}
+
 /// One line per variable of the state in `s`; `t` is the one after it.
 priv fn Cx.state_lines(mut cx: Cx, r: Run, s: [u64], t: [u64]) -> str {
     cx.step_codes(r, s, t)
@@ -154,17 +219,8 @@ priv fn Cx.state_lines(mut cx: Cx, r: Run, s: [u64], t: [u64]) -> str {
     if cx.plan.alias.node != NONE {
         cx.fresh_eval()
         cx.given = true
-        let got = try cx.evalc(cx.plan.alias.node, cx.plan.alias.fp)
+        cx.alias_fields(mut names, mut vals)
         cx.given = false
-        if got is .Ok(x) {
-            if x & 7 == T_OBJ && cx.v.kind(x) == O_REC {
-                let o = cx.v.obj(x)
-                for i in 0..o.n.to_u64() {
-                    names.push(cx.v.str_text(cx.v.data[o.at + i]).to_owned())
-                    vals.push(cx.show(cx.v.data[o.at + o.n.to_u64() + i]))
-                }
-            }
-        }
     }
     if names.len() == 0 {
         for n in cx.hash_order() {

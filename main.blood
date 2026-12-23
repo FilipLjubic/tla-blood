@@ -113,6 +113,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     }
     cx.make_plan()?
     cx.check_tautology()?
+    let (regs, reg_keys, printed, writes, seed) = (cx.regs.clone(), cx.reg_keys.clone(), cx.printed.clone(), cx.writes.clone(), cx.seed)
     loop {
         cx.generated = 0
         cx.distinct = 0
@@ -127,6 +128,13 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
             }
             .Err(e) => {
                 if e.rc != RESHAPE { fail e }
+                // The search starts over, so what it did so far has not happened.
+                cx.regs = regs.clone()
+                cx.reg_keys = reg_keys.clone()
+                cx.printed = printed.clone()
+                cx.writes = writes.clone()
+                cx.seed = seed
+                cx.halt = false
                 if cx.misfit != NONE { cx.whole.insert(cx.shapes[cx.misfit.to_u64()].path, true) }
             }
         }
