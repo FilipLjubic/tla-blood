@@ -198,7 +198,8 @@ pub fn Trees.clear(mut f: Trees, roots: Vec<u64>) {
 
 /// Starts an evaluation whose reads are to be learned.
 pub fn Cx.fresh_eval(mut cx: Cx) {
-    cx.epoch += 1
+    cx.epochs += 1
+    cx.epoch = cx.epochs
     cx.log.clear()
     cx.patches.clear()
     cx.conts.clear()

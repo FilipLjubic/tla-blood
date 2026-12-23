@@ -97,6 +97,33 @@ pub fn Cx.undecided(mut cx: Cx, a: Alts) {
     if cx.nested == 0 { cx.pins.clear() }
 }
 
+/// Where the reads of a definition begin in `log`, and the epoch around it.
+@derive(Copy)
+pub struct Aside {
+    from: u64
+    epoch: u64
+}
+
+/// Before a value is worked out that is kept: within alternatives it logs all it looks at anew, as they
+/// may be dropped before the value is used again.
+@inline
+pub fn Cx.aside(mut cx: Cx) -> Aside {
+    let a = Aside { from: cx.log.len(), epoch: cx.epoch }
+    if cx.nested > 0 {
+        cx.epochs += 1
+        cx.epoch = cx.epochs
+    }
+    a
+}
+
+/// Keeps the reads since `a` for as long as the definition made at `born` stands.
+@inline
+pub fn Cx.pin(mut cx: Cx, a: Aside, born: u64) {
+    if cx.nested == 0 { return }
+    cx.epoch = a.epoch
+    if cx.log.len() > a.from { cx.pins.push((a.from.to_u32(), cx.log.len().to_u32(), born)) }
+}
+
 /// Ends the alternatives after the last one that was tried.
 pub fn Cx.settle_alts(mut cx: Cx, mut a: Alts, by_last: bool) {
     if by_last { return cx.decided(a) }
@@ -493,7 +520,7 @@ pub struct Entry {
     born: u64
     key: u64
     val: u64
-    epoch: u32
+    epoch: u64
 }
 
 pub fn no_entries() -> Vec<Entry> { Vec.filled(256, Entry { slot: 0, born: 0, key: 0, val: 0, epoch: 0 }) }
@@ -504,10 +531,10 @@ priv fn Cx.entry(mut cx: Cx, i: u64, n: u32, fp: u64, key0: u64) -> u64 fails { 
     let at = mix(mix(i, key), cx.born[i]) & 255
     let e = cx.entries[at]
     if !cx.blind && e.slot == i && e.key == key && e.born == cx.born[i] && e.epoch == cx.epoch { return e.val }
-    let from = cx.log.len()
+    let a = cx.aside()
     let r = cx.part(n, fp, key)?
     if cx.peeked { cx.sighted()? }
-    if cx.nested > 0 && cx.log.len() > from { cx.pins.push((from.to_u32(), cx.log.len().to_u32(), cx.born[i])) }
+    cx.pin(a, cx.born[i])
     cx.entries[at] = Entry { slot: i, born: cx.born[i], key, val: r, epoch: cx.epoch }
     r
 }

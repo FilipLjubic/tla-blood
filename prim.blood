@@ -546,7 +546,7 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
             while cx.v.set_len(s) > 0 {
                 let e = cx.apply_op(ch, [s])?
                 xs.push(cx.apply_op(g, [e])?)
-                let one = cx.v.mk1(O_SET, e)
+                let one = cx.v.one(e)
                 let c = cx.v.explicit(one)?
                 let rest = cx.v.diff(s, c)?
                 if rest == s { return err("The choice of MapThenFoldSet is not an element of the set")? }
