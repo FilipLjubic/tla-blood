@@ -100,9 +100,9 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     let root = cx.load(a.spec)?
     let inst = cx.new_inst([], 0, NONE, true)
     cx.root_ctx = cx.ctx_of(inst, root, NONE)?
-    cx.check_cfg_consts()?
     cx.check_scope()?
     cx.check_sany(root)?
+    cx.check_cfg_consts()?
     cx.check_assumes()?
     if cx.cfg.spec == NONE && cx.cfg.next == NONE {
         return Report.new()

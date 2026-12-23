@@ -530,6 +530,20 @@ pub fn Cx.check_cfg_consts(mut cx: Cx) fails { Stop } {
             }
         }
     }
+    let root_missing = (cx.cfg.spec != NONE && cx.resolve(cx.root_ctx, cx.cfg.spec) is .None) || (cx.cfg.spec == NONE && ((cx.cfg.init != NONE && cx.resolve(cx.root_ctx, cx.cfg.init) is .None) || (cx.cfg.next != NONE && cx.resolve(cx.root_ctx, cx.cfg.next) is .None)))
+    if root_missing {
+        let rm = cx.ctxs[cx.root_ctx.to_u64()].module
+        for u in cx.ast.modules[rm.to_u64()].units.clone() {
+            if u is .Def(d) {
+                let df = cx.ast.defs[d.to_u64()]
+                if df.inst == NONE && df.params.len() == 0 {
+                    if cx.resolve(cx.root_ctx, df.name) is .Some(b) {
+                        if b.k == B_OP { cx.ready(b.a)? }
+                    }
+                }
+            }
+        }
+    }
     if cx.cfg.spec != NONE && cx.resolve(cx.root_ctx, cx.cfg.spec) is .None {
         return stop(151, "The specification ${cx.name(cx.cfg.spec)} specified in the configuration file is not defined in the specification.")?
     }
