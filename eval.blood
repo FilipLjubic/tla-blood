@@ -2019,6 +2019,7 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
             cx.v.big_union(a)?
         }
         .Domain => {
+            if cx.ir[x.a.to_u64()].op == .FcnOp { return cx.evals(cx.ir[x.a.to_u64()].b, fp)? }
             let f = cx.eval(x.a, fp)?
             cx.domain(f)?
         }
