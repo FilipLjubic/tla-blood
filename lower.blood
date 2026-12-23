@@ -1104,7 +1104,7 @@ pub fn Cx.check_sany(cx: Cx, mod_id: u32) fails { Stop } {
 
 /// Whether `mod_id` exports definition `name` (via non-local defs, EXTENDS, or non-local unnamed INSTANCE).
 priv fn Cx.mod_exports(cx: Cx, mod_id: u32, name: u32, depth: u32) -> bool {
-    if depth > 32 { return false }
+    if depth.to_u64() > cx.ast.modules.len() { return false }
     let m = cx.ast.modules[mod_id.to_u64()]
     for u in m.units {
         match u {

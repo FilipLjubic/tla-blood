@@ -46,7 +46,7 @@ priv fn Cx.brought(cx: Cx, name: u32, depth: u32) -> u32 {
 
 /// Bits of the standard modules that module `m` sees, or that it brings when it is not its `own` view.
 priv fn Cx.in_sight(cx: Cx, m: u32, own: bool, depth: u32) -> u32 {
-    if depth > 64 { return std.u32.MAX }
+    if depth.to_u64() > cx.ast.modules.len() { return std.u32.MAX }
     let all: u32 = 0
     for e in cx.ast.modules[m.to_u64()].extends { all = all | cx.brought(e, depth) }
     for u in cx.ast.modules[m.to_u64()].units {

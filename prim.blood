@@ -654,7 +654,8 @@ pub fn Cx.builtin(mut cx: Cx, f: F, x: Ir, fp: u64) -> u64 fails { Stop } {
         .RandomSubset => {
             let k = cx.int_arg(cx.xs[at], fp)?
             let s = cx.evalf(cx.xs[at + 1], fp)?
-            cx.random_subset(if k < 0 { 0 } else { k.to_u64() }, s)?
+            if k < 0 { return err("RandomSubset cannot make a set of ${k} elements")? }
+            cx.random_subset(k.to_u64(), s)?
         }
         .RandomSetOfSubsets => {
             let k = cx.int_arg(cx.xs[at], fp)?
