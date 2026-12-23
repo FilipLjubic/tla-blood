@@ -2694,6 +2694,25 @@ priv fn Cx.filter(mut cx: Cx, x: Ir, fp: u64) -> u64 fails { Stop } {
         if st == 1 { return cx.v.mk_sorted_set(base) }
         cx.v.tmp.truncate(base)
     }
+    let k = cx.v.kind(s)
+    if (k == O_SET || k == O_RANGE) && cx.xs[t + 2] == 0 {
+        let is_r = k == O_RANGE
+        let so = cx.v.objs[s >> 3]
+        let at = so.at
+        let lo: u64 = if is_r { cx.v.data[at] } else { 0 }
+        let n = if is_r { (int_of(cx.v.data[at + 1]) - int_of(lo) + 1).to_u64() } else { so.n.to_u64() }
+        let slot = fp + cx.xs[t + 1].to_u64()
+        let base = cx.v.tmp.len()
+        for j in 0..n {
+            let e = if is_r { lo + (j << 3) } else { cx.v.data[at + j] }
+            cx.forget_calls(fp)
+            cx.st[slot] = e
+            let b = cx.evalb_r(x.c, fp)
+            if b == 2 { cx.v.tmp.truncate(base); fail cx.v.take_err() }
+            if b == 1 { cx.v.tmp.push(e) }
+        }
+        return cx.v.mk_sorted_set(base)
+    }
     let n = cx.v.card(s)?
     let sorted = cx.v.kind(s) != O_SUBSET
     let base = cx.v.tmp.len()
@@ -3061,9 +3080,16 @@ priv fn Cx.is_in_node(mut cx: Cx, e: u64, b: u32, fp: u64) -> bool fails { Stop 
         // Test the predicate instead of building the set.
         let t = y.a.to_u64()
         if !cx.is_in_node(e, cx.xs[t], fp)? { return false }
-        let c = cx.canon(e)?
-        cx.bind(t, c, fp)?
-        return cx.evalb(y.c, fp)?
+        let c = if e & 7 < T_OBJ || (e & 7 == T_OBJ && cx.v.objs[e >> 3].kind < O_SUBSET) { e } else { cx.canon(e)? }
+        if cx.xs[t + 2] == 0 {
+            cx.forget_calls(fp)
+            cx.st[fp + cx.xs[t + 1].to_u64()] = c
+        } else {
+            cx.bind(t, c, fp)?
+        }
+        let b = cx.evalb_r(y.c, fp)
+        if b == 2 { fail cx.v.take_err() }
+        return b == 1
     }
     if y.op == .Cup {
         let a = cx.alts()

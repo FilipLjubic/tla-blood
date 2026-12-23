@@ -52,7 +52,7 @@ pub fn Cx.is_bits(cx: Cx, x: u64) -> bool { x & 7 == T_LAZY && (lazy_kind(x) == 
 
 /// Number of element `x0` in universe `u`, added when new.
 pub fn Cx.elem(mut cx: Cx, u: u64, x0: u64) -> u32 fails { Stop } {
-    let x = cx.canon(x0)?
+    let x = if x0 & 7 < T_OBJ || (x0 & 7 == T_OBJ && cx.v.objs[x0 >> 3].kind < O_SUBSET) { x0 } else { cx.canon(x0)? }
     let known = cx.unis[u].dict.find(x)
     if known != NONE { return known }
     let n = cx.unis[u].dict.vals.len()
@@ -132,16 +132,22 @@ pub fn Cx.new_place(mut cx: Cx, shape: u32, path: u64) -> u32 {
 
 // ---------------------------------------------------------------- reading
 
-priv fn Cx.bit_at(cx: Cx, p: u64, e: u32, part: u64) -> u64 { 3 * cx.places[p].slots[e.to_u64() / CHUNK].to_u64() + part }
+priv fn Cx.bit_at(cx: Cx, p: u64, e: u32, part: u64) -> u64 {
+    if e < 31 { 3 * cx.places[p].slots[0].to_u64() + part } else { 3 * cx.places[p].slots[e.to_u64() / CHUNK].to_u64() + part }
+}
 
 /// Whether element `e` is there, without noting it.
-priv fn Cx.peek(cx: Cx, p: u64, e: u32, part: u64) -> bool { cx.cs[cx.bit_at(p, e, part)] >> (e % 31) & 1 != 0 }
+priv fn Cx.peek(cx: Cx, p: u64, e: u32, part: u64) -> bool {
+    let sh = if e < 31 { e } else { e % 31 }
+    cx.cs[cx.bit_at(p, e, part)] >> sh & 1 != 0
+}
 
 /// Whether element `e` is there.
 pub fn Cx.has_elem(mut cx: Cx, p: u64, e: u32, part: u64) -> bool {
     let at = cx.bit_at(p, e, part)
-    cx.touch_bits(at, 1u32 << (e % 31))
-    cx.cs[at] >> (e % 31) & 1 != 0
+    let sh = if e < 31 { e } else { e % 31 }
+    cx.touch_bits(at, 1u32 << sh)
+    cx.cs[at] >> sh & 1 != 0
 }
 
 /// Notes the bits `mask` per chunk, and that no element unknown so far is there.
@@ -336,7 +342,7 @@ pub fn Cx.meet(mut cx: Cx, a: u64, b: u64) -> u64 fails { Stop } {
 
 /// Whether `e` is in the unbuilt set `s`.
 pub fn Cx.in_bits(mut cx: Cx, e: u64, s: u64) -> bool fails { Stop } {
-    let c = cx.canon(e)?
+    let c = if e & 7 < T_OBJ || (e & 7 == T_OBJ && cx.v.objs[e >> 3].kind < O_SUBSET) { e } else { cx.canon(e)? }
     if lazy_kind(s) == 3 {
         let p = cx.patches[lazy_id(s)]
         if cx.v.member(c, p.val)? { return true }
@@ -844,17 +850,44 @@ pub fn Cx.exists_bits(mut cx: Cx, x: Ir, fp: u64, i: u64, want: bool, s: u64, mo
     let last = i + 1 == x.b.to_u64()
     sifts.push(under(x, i, fp, want))
     let c = if sifts.len() == 1 { cx.matter1(sifts[0], u)? } else { cx.matter(sifts, u)? }
+    let clen = cx.cands[c].list.len()
+    if clen == 0 {
+        cx.read_known_cand(p, part, c)
+        return false
+    }
     if cx.cands[c].all_sure {
-        for j in 0..cx.cands[c].list.len() {
+        for j in 0..clen {
             let e = cx.cands[c].list[j]
             if cx.peek(p, e, part) { return cx.has_elem(p, e, part) }
         }
         cx.read_known_cand(p, part, c)
         return false
     }
-    if cx.cands[c].list.len() == 0 {
-        cx.read_known_cand(p, part, c)
-        return false
+    if clen == 1 {
+        let e = cx.cands[c].list[0]
+        if !cx.peek(p, e, part) {
+            cx.read_known_cand(p, part, c)
+            return false
+        }
+        let _ = cx.has_elem(p, e, part)
+        let r = cx.cands[c].sure[0]
+        if !r {
+            let v = cx.elem_value(u, e)
+            r = true
+            for k in 0..sifts.len() - 1 {
+                cx.bind(sifts[k].t, v, sifts[k].fp)?
+                if !cx.evalb(sifts[k].body, sifts[k].fp)? {
+                    r = false
+                    break
+                }
+            }
+            if r {
+                cx.bind(x.a.to_u64() + 3 * i, v, fp)?
+                r = if last { cx.evalb(x.c, fp)? == want } else { cx.exists(x, fp, i + 1, want)? }
+            }
+        }
+        if !r { cx.read_known_cand(p, part, c) }
+        return r
     }
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
@@ -968,9 +1001,93 @@ pub fn Cx.filter_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     cx.v.mk_sorted_set(base)
 }
 
-/// Fast single-formula `matter` avoiding `Vec<Under>` allocation.
+/// Fast single-formula `matter` avoiding `Vec<Under>` and `key` allocations on cache hits.
+@overflow(wrap)
 priv fn Cx.matter1(mut cx: Cx, w: Under, u: u64) -> u64 fails { Stop } {
-    cx.matter([w], u)?
+    let f = cx.frees_of(w)
+    let nf = cx.frees[f].len()
+    if cx.lost[f] || nf > 4 { return cx.matter([w], u)? }
+    let blind = cx.blind
+    cx.blind = true
+    let loose = false
+    let k0: u64 = 0
+    let k1: u64 = 0
+    let k2: u64 = 0
+    let k3: u64 = 0
+    for j in 0..nf {
+        let (up, slot) = cx.frees[f][j]
+        let g = w.fp
+        for _ in 0..up { g = cx.st[g - 1] }
+        let at = g + slot.to_u64()
+        let v = cx.st[at]
+        if v & 7 == T_NONE && v != UNDEF {
+            let sp = cx.sp
+            let tmp = cx.v.tmp.len()
+            cx.peeked = false
+            let r = try cx.slot(at)
+            if r is .Err(_) {
+                cx.sp = sp
+                cx.v.tmp.truncate(tmp)
+            }
+            cx.peeked = false
+            v = cx.st[at]
+        }
+        if v & 7 == T_LAZY && lazy_kind(v) > 1 || v & 7 == T_OP && (v >> 3) & 0xffff_ffff != 0 {
+            loose = true
+            break
+        }
+        let kv = if v & 7 == T_NONE { UNDEF } else { v }
+        if j == 0 { k0 = kv } else if j == 1 { k1 = kv } else if j == 2 { k2 = kv } else { k3 = kv }
+    }
+    cx.blind = blind
+    if loose { return cx.matter([w], u)? }
+    if cx.v.cand1_cache.len() == 0 {
+        cx.v.cand1_cache = Vec.filled(4096, Memo4 { tag: 0, k0: 0, k1: 0, k2: 0, k3: 0, val: 0 })
+    }
+    let tag = ((u << 32) | (w.t << 1) | (if w.want { 1u64 } else { 0u64 })) | 0x8000_0000_0000_0000
+    let h = mix(mix(mix(mix(tag, k0), k1), k2), k3) & 4095
+    let e = cx.v.cand1_cache[h]
+    let n = cx.unis[u].dict.vals.len()
+    if e.tag == tag && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 && e.k3 == k3 {
+        let c = e.val
+        if cx.cands[c].seen == n { return c }
+    }
+    let key: Vec<u64> = Vec.with_capacity(3 + nf)
+    key.push(u)
+    key.push(if w.want { 2 } else { 3 })
+    key.push(w.t)
+    for j in 0..nf {
+        key.push(if j == 0 { k0 } else if j == 1 { k1 } else if j == 2 { k2 } else { k3 })
+    }
+    let c = cx.cands_at(move key, u)
+    if cx.cands[c].seen != n {
+        let how: Vec<u8> = []
+        for el in cx.cands[c].seen..n {
+            let res: u8 = 2
+            let fits = try cx.bind(w.t, cx.unis[u].dict.vals[el], w.fp)
+            if fits is .Err(_) {
+                res = 1
+            } else {
+                for j in 1..w.n {
+                    let t = w.t + 3 * j
+                    let width = if cx.xs[t + 2] == 0 { 1 } else { cx.xs[t + 2].to_u64() }
+                    for s in 0..width { cx.st[w.fp + cx.xs[t + 1].to_u64() + s] = UNDEF }
+                }
+                cx.blind = true
+                let q = cx.quick(w.body, w.fp)
+                cx.blind = blind
+                if q != 2 && (q == 1) != w.want {
+                    res = 0
+                } else if q == 2 || w.n > 1 {
+                    res = 1
+                }
+            }
+            how.push(res)
+        }
+        cx.sort_out(c, how)
+    }
+    cx.v.cand1_cache[h] = Memo4 { tag, k0, k1, k2, k3, val: c }
+    c
 }
 
 /// The first element of the unbuilt set `s` that satisfies the body of `x`, or UNDEF.
@@ -979,9 +1096,20 @@ pub fn Cx.choose_bits(mut cx: Cx, x: Ir, s: u64, fp: u64) -> u64 fails { Stop } 
     let p = cx.shapes[lazy_id(s)].slot.to_u64()
     let u = cx.places[p].uni.to_u64()
     let c = cx.matter1(under(x, 0, fp, true), u)?
-    if cx.cands[c].list.len() == 0 {
+    let clen = cx.cands[c].list.len()
+    if clen == 0 {
         cx.read_known(p, part_of(s), [])
         return UNDEF
+    }
+    if clen == 1 {
+        let e = cx.cands[c].list[0]
+        let is_sure = cx.cands[c].sure[0]
+        cx.read_known(p, part_of(s), [])
+        if !cx.has_elem(p, e, part_of(s)) { return UNDEF }
+        let v = cx.elem_value(u, e)
+        if is_sure { return v }
+        cx.bind(x.a.to_u64(), v, fp)?
+        return if cx.evalb(x.c, fp)? { v } else { UNDEF }
     }
     let list = cx.cands[c].list.clone()
     let sure = cx.cands[c].sure.clone()
