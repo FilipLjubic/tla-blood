@@ -58,6 +58,16 @@ pub struct Obj {
     pub hash: u64
 }
 
+@derive(Copy)
+pub struct Memo4 {
+    pub tag: u64
+    pub k0: u64
+    pub k1: u64
+    pub k2: u64
+    pub k3: u64
+    pub val: u64
+}
+
 pub struct Vals {
     pub objs: Vec<Obj>
     pub data: Vec<u64>
@@ -70,6 +80,17 @@ pub struct Vals {
     pub empty_set: u64
     pub empty_seq: u64
     pub booleans: u64
+    pub err_rc: u32
+    pub err_msg: str
+    pub op_meta: Vec<u8>
+    pub op_free_from: Vec<u32>
+    pub op_free_len: Vec<u32>
+    pub op_free_data: Vec<(u32, u32)>
+    pub nm_meta: Vec<u8>
+    pub nm_from: Vec<u32>
+    pub nm_len: Vec<u32>
+    pub nm_free: Vec<(u32, u32)>
+    pub nm_cache: Vec<Memo4>
 }
 
 pub fn stop<T>(rc: u32, msg: str) -> T fails { Stop } { fail Stop { rc, msg: msg.clone() } }
@@ -95,7 +116,10 @@ pub fn name_of(x: u64) -> u32 { (x >> 3).to_u32() }
 pub fn Vals.new() -> Vals {
     let v = Vals {
         objs: Vec.with_capacity(1024), data: Vec.with_capacity(4096), table: Vec.filled(4096, 0), mask: 4095,
-        names: Names.new(), tmp: Vec.with_capacity(1024), aux: [], empty_set: 0, empty_seq: 0, booleans: 0
+        names: Names.new(), tmp: Vec.with_capacity(1024), aux: [], empty_set: 0, empty_seq: 0, booleans: 0,
+        err_rc: 0, err_msg: "",
+        op_meta: [], op_free_from: [], op_free_len: [], op_free_data: [],
+        nm_meta: [], nm_from: [], nm_len: [], nm_free: [], nm_cache: []
     }
     v.empty_set = v.mk(O_SET, 0)
     v.empty_seq = v.mk(O_SEQ, 0)
@@ -517,8 +541,28 @@ priv fn cmp_words_raw(objs: [Obj], data: [u64], pa: u64, pb: u64, n: u64) -> i32
         let x = sa[i]
         let y = sb[i]
         if x == y { continue }
-        let c = if (x | y) & 7 == 0 {
+        let c: i32 = if (x | y) & 7 == 0 {
             if x.to_i64() < y.to_i64() { -1 } else { 1 }
+        } else if x & 7 == T_OBJ && y & 7 == T_OBJ {
+            let ox = objs[x >> 3]
+            let oy = objs[y >> 3]
+            if ox.kind == O_SEQ && oy.kind == O_SEQ && ox.n == 2 && oy.n == 2 {
+                let x0 = data[ox.at]
+                let y0 = data[oy.at]
+                if x0 != y0 && (x0 | y0) & 7 == 0 {
+                    if x0.to_i64() < y0.to_i64() { -1 } else { 1 }
+                } else {
+                    let x1 = data[ox.at + 1]
+                    let y1 = data[oy.at + 1]
+                    if x0 == y0 && x1 != y1 && (x1 | y1) & 7 == 0 {
+                        if x1.to_i64() < y1.to_i64() { -1 } else { 1 }
+                    } else {
+                        cmp_raw(objs, data, x, y)
+                    }
+                }
+            } else {
+                cmp_raw(objs, data, x, y)
+            }
         } else {
             cmp_raw(objs, data, x, y)
         }
@@ -643,6 +687,22 @@ priv fn eq_canon_raw(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     if is_set_kind(ka) != is_set_kind(kb) { return CMP_ERR }
     if is_set_kind(ka) {
         if ka >= O_SUBSET || kb >= O_SUBSET { return 0 }
+        if ka == O_SET && kb == O_SET {
+            if oa.n != ob.n { return 0 }
+            let n = oa.n.to_u64()
+            if oa.at + n > data.len() || ob.at + n > data.len() { return CMP_ERR }
+            let sa = data[oa.at..oa.at + n]
+            let sb = data[ob.at..ob.at + n]
+            for i in 0..n {
+                let ea = sa[i]
+                let eb = sb[i]
+                if ea == eb { continue }
+                if (ea | eb) & 7 == 0 { return 0 }
+                let r = eq_canon_raw(objs, data, ea, eb)
+                if r != 1 { return r }
+            }
+            return 1
+        }
         let n = if ka == O_RANGE { (int_of(data[oa.at + 1]) - int_of(data[oa.at]) + 1).to_u64() } else { oa.n.to_u64() }
         let nb = if kb == O_RANGE { (int_of(data[ob.at + 1]) - int_of(data[ob.at]) + 1).to_u64() } else { ob.n.to_u64() }
         if n != nb { return 0 }
@@ -1192,6 +1252,89 @@ pub fn Vals.find_key(v: Vals, o: Obj, x: u64) -> u64 fails { Stop } {
         if c < 0 { lo = mid + 1 } else { hi = mid }
     }
     INFINITE
+}
+
+pub fn Vals.set_err(mut v: Vals, rc: u32, msg: str) -> u64 {
+    v.err_rc = rc
+    v.err_msg = msg.clone()
+    UNDEF
+}
+
+pub fn Vals.capture_err(mut v: Vals, move e: Stop) -> u64 {
+    v.err_rc = e.rc
+    v.err_msg = move e.msg
+    UNDEF
+}
+
+pub fn Vals.take_err(mut v: Vals) -> Stop {
+    let rc = v.err_rc
+    let msg = std.mem.take(mut v.err_msg)
+    v.err_rc = 0
+    Stop { rc, msg }
+}
+
+/// Fast membership test returning 0 (false), 1 (true), or 2 (needs slow path).
+@overflow(wrap)
+pub fn Vals.member_fast(v: Vals, e: u64, s: u64) -> i32 {
+    if e & 7 == T_LAZY { return 2 }
+    if s & 7 != T_OBJ { return 2 }
+    let objs = v.objs.view_of()
+    let data = v.data.view_of()
+    let o = objs[s >> 3]
+    let k = o.kind
+    if k == O_RANGE {
+        if e & 7 == T_INT {
+            return if e.to_i64() >= data[o.at].to_i64() && e.to_i64() <= data[o.at + 1].to_i64() { 1 } else { 0 }
+        }
+        if e & 7 == T_MV && mv_type(e) == 0 { return 0 }
+        return 2
+    }
+    if k == O_SET {
+        if e & 7 == T_OBJ && objs[e >> 3].kind >= O_SUBSET { return 2 }
+        return member_explicit_raw(objs, data, e, o)
+    }
+    if k == O_ANY { return 1 }
+    if k == O_NAT || k == O_INT || k == O_REAL {
+        if e & 7 != T_INT { return 2 }
+        return if k != O_NAT || e.to_i64() >= 0 { 1 } else { 0 }
+    }
+    if k == O_STRING {
+        return if e & 7 == T_STR { 1 } else { 2 }
+    }
+    2
+}
+
+/// Fast `f[x]` returning `UNDEF` on error (recording error in `v`).
+@overflow(wrap)
+pub fn Vals.apply_raw(mut v: Vals, f: u64, x0: u64) -> u64 {
+    if f & 7 == T_OBJ {
+        let objs = v.objs.view_of()
+        let data = v.data.view_of()
+        let o = objs[f >> 3]
+        let k = o.kind
+        if k == O_SEQ && x0 & 7 == T_INT {
+            let i = int_of(x0)
+            if i >= 1 && i.to_u64() <= o.n.to_u64() { return data[o.at + i.to_u64() - 1] }
+        } else if (k == O_REC || k == O_FCN) && (x0 & 7 < T_OBJ || (x0 & 7 == T_OBJ && objs[x0 >> 3].kind < O_SUBSET)) {
+            let i = find_key_raw(objs, data, o, x0)
+            if i < KEY_ERR { return data[o.at + o.n.to_u64() + i] }
+        }
+    }
+    let r = try v.apply(f, x0)
+    match move r {
+        .Ok(val) => val
+        .Err(e) => v.capture_err(move e)
+    }
+}
+
+/// Fast canonical key lookup returning index, `INFINITE`, or `KEY_ERR`.
+pub fn Vals.find_key_fast(v: Vals, o: Obj, x: u64) -> u64 {
+    find_key_raw(v.objs.view_of(), v.data.view_of(), o, x)
+}
+
+/// Fast canonical equality returning 0 (false), 1 (true), or 2 (error).
+pub fn Vals.eq_canon_fast(v: Vals, a: u64, b: u64) -> i32 {
+    eq_canon_raw(v.objs.view_of(), v.data.view_of(), a, b)
 }
 
 /// f[x]
