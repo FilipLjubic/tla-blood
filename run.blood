@@ -2235,11 +2235,7 @@ priv fn Run.nth_new(r: Run, i: u64, w: u64) -> u64 {
 priv fn Cx.make_checks(mut cx: Cx, mut r: Run) fails { Stop } {
     let all: Vec<(u8, u32, Act)> = []
     for a in cx.plan.act_constraints { all.push((ACT_CONSTRAINT, NONE, a)) }
-    for a in cx.plan.constraints.clone() {
-        let parts: Vec<Act> = []
-        cx.split_and(a.node, a.fp, a.size, a, CONSTRAINT, NONE, mut parts)?
-        for x in parts { all.push((CONSTRAINT, NONE, x)) }
-    }
+    for a in cx.plan.constraints.clone() { all.push((CONSTRAINT, NONE, a)) }
     for i in 0..cx.plan.invs.len() {
         let a = cx.plan.invs[i]
         let parts: Vec<Act> = []
