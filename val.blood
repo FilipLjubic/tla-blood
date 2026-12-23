@@ -946,7 +946,7 @@ priv fn eq_canon_raw_more(objs: [Obj], data: [u64], a: u64, b: u64) -> i32 {
     let kb = ob.kind
     if is_set_kind(ka) != is_set_kind(kb) { return CMP_ERR }
     if is_set_kind(ka) {
-        if ka >= O_SUBSET || kb >= O_SUBSET { return 0 }
+        if ka >= O_SUBSET || kb >= O_SUBSET { return CMP_ERR }
         let n = if ka == O_RANGE { (int_of(data[oa.at + 1]) - int_of(data[oa.at]) + 1).to_u64() } else { oa.n.to_u64() }
         let nb = if kb == O_RANGE { (int_of(data[ob.at + 1]) - int_of(data[ob.at]) + 1).to_u64() } else { ob.n.to_u64() }
         if n != nb { return 0 }
@@ -984,7 +984,45 @@ priv fn Vals.eq_canon_slow(v: Vals, a: u64, b: u64) -> bool fails { Stop } {
     let ob = v.objs[b >> 3]
     if is_set_kind(oa.kind) != is_set_kind(ob.kind) { return v.mixed("check equality of", a, b)? }
     if is_set_kind(oa.kind) {
-        if oa.kind >= O_SUBSET || ob.kind >= O_SUBSET { return false }
+        if oa.kind >= O_SUBSET || ob.kind >= O_SUBSET {
+            if v.is_empty(a) && v.is_empty(b) { return true }
+            if oa.kind != ob.kind {
+                if oa.kind == O_SET || ob.kind == O_SET {
+                    let (s_lazy, s_expl) = if oa.kind == O_SET { (b, a) } else { (a, b) }
+                    if v.objs[s_expl >> 3].n == 1 && v.is_empty(s_lazy) { return false }
+                    if v.kind(s_lazy) == O_FCNSET && v.is_empty(v.data[v.objs[s_lazy >> 3].at]) && v.objs[s_expl >> 3].n == 1 {
+                        return v.eq_canon_slow(v.data[v.objs[s_expl >> 3].at], v.empty_seq)?
+                    }
+                    if v.kind(s_lazy) == O_SEQSET && v.is_empty(v.data[v.objs[s_lazy >> 3].at]) && v.objs[s_expl >> 3].n == 1 {
+                        return v.eq_canon_slow(v.data[v.objs[s_expl >> 3].at], v.empty_seq)?
+                    }
+                }
+                return false
+            }
+            if oa.kind == O_SUBSET || oa.kind == O_SEQSET {
+                return v.eq_canon_slow(v.data[oa.at], v.data[ob.at])?
+            }
+            if oa.kind == O_FCNSET {
+                return v.eq_canon_slow(v.data[oa.at], v.data[ob.at])? && v.eq_canon_slow(v.data[oa.at + 1], v.data[ob.at + 1])?
+            }
+            if oa.kind == O_PROD {
+                if oa.words != ob.words { return false }
+                for i in 0..oa.words.to_u64() {
+                    if !v.eq_canon_slow(v.data[oa.at + i], v.data[ob.at + i])? { return false }
+                }
+                return true
+            }
+            if oa.kind == O_RECSET {
+                if oa.words != ob.words { return false }
+                let m = oa.words.to_u64() / 2
+                for i in 0..m { if v.data[oa.at + i] != v.data[ob.at + i] { return false } }
+                for i in m..2 * m {
+                    if !v.eq_canon_slow(v.data[oa.at + i], v.data[ob.at + i])? { return false }
+                }
+                return true
+            }
+            return false
+        }
         let n = v.set_len(a)
         if n != v.set_len(b) { return false }
         for i in 0..n {
@@ -1010,6 +1048,30 @@ pub fn Vals.canon(mut v: Vals, x: u64) -> u64 fails { Stop } {
     if o.kind < O_SUBSET { return x }
     if o.mat != 0 { return vobj(o.mat.to_u64()) }
     if o.kind >= O_SEQSET && o.kind <= O_ANY { return x }
+    if v.is_empty(x) { return v.empty_set }
+    if o.kind == O_FCNSET {
+        let d = v.data[o.at]
+        let r = v.data[o.at + 1]
+        if v.is_empty(d) { return v.one(v.empty_seq) }
+        if !v.finite(d) || !v.finite(r) { return x }
+        let n = v.card(x)?
+        if n > 0x7fff_ffff { return x }
+        if v.is_singleton(r) && v.card(d)? > 65536 { return x }
+        return v.explicit(x)?
+    }
+    if o.kind == O_SUBSET {
+        if !v.finite(v.data[o.at]) { return x }
+        let n = v.card(x)?
+        if n > 0x7fff_ffff { return x }
+        return v.explicit(x)?
+    }
+    if o.kind == O_RECSET || o.kind == O_PROD {
+        let from: u64 = if o.kind == O_RECSET { o.words.to_u64() / 2 } else { 0 }
+        for i in from..o.words.to_u64() { if !v.finite(v.data[o.at + i]) { return x } }
+        let n = v.card(x)?
+        if n > 0x7fff_ffff { return x }
+        return v.explicit(x)?
+    }
     if !v.finite(x) { return x }
     v.explicit(x)?
 }
@@ -1139,22 +1201,32 @@ pub fn Vals.card(mut v: Vals, s: u64) -> u64 fails { Stop } {
     if o.mat != 0 { return v.set_len(vobj(o.mat.to_u64())) }
     if k == O_SUBSET {
         let n = v.card(v.data[o.at])?
+        if n == 0 { return 1 }
+        if n == 1 { return 2 }
         return pow_sat(2, n)
     }
     if k == O_FCNSET {
+        if v.is_empty(v.data[o.at]) { return 1 }
+        if v.is_empty(v.data[o.at + 1]) { return 0 }
+        if v.is_singleton(v.data[o.at + 1]) { return 1 }
         let d = v.card(v.data[o.at])?
-        if d == 0 { return 1 }
         let r = v.card(v.data[o.at + 1])?
         return pow_sat(r, d)
     }
     if k == O_RECSET || k == O_PROD {
         let from = if k == O_RECSET { o.words.to_u64() / 2 } else { 0 }
+        for i in from..o.words.to_u64() {
+            if v.is_empty(v.data[o.at + i]) { return 0 }
+        }
         let r: u64 = 1
         for i in from..o.words.to_u64() {
             let c = v.card(v.data[o.at + i])?
-            r = if c == 0 { 0 } else if r > 0x7fff_ffff_ffff / c { 0x7fff_ffff_ffff_ffff } else { r * c }
+            r = if r > 0x7fff_ffff_ffff / c { 0x7fff_ffff_ffff_ffff } else { r * c }
         }
         return r
+    }
+    if k == O_SEQSET {
+        if v.is_empty(v.data[o.at]) { return 1 }
     }
     if k == O_CUP || k == O_CAP || k == O_DIFF {
         let e = v.explicit(s)?
@@ -1163,16 +1235,75 @@ pub fn Vals.card(mut v: Vals, s: u64) -> u64 fails { Stop } {
     stop(75, "Attempted to enumerate a set that has infinitely many elements: ${v.show(s)}")?
 }
 
+/// Whether set `s` is empty without enumerating infinite or huge components.
+pub fn Vals.is_empty(v: Vals, s: u64) -> bool {
+    let k = v.kind(s)
+    if k == O_SET { return v.objs[s >> 3].n == 0 }
+    if k == O_RANGE {
+        let o = v.objs[s >> 3]
+        return int_of(v.data[o.at]) > int_of(v.data[o.at + 1])
+    }
+    if k == O_SUBSET || k == O_SEQSET || k >= O_NAT { return false }
+    let o = v.objs[s >> 3]
+    if o.mat != 0 { return v.objs[o.mat.to_u64()].n == 0 }
+    if k == O_FCNSET { return !v.is_empty(v.data[o.at]) && v.is_empty(v.data[o.at + 1]) }
+    if k == O_RECSET || k == O_PROD {
+        let from: u64 = if k == O_RECSET { o.words.to_u64() / 2 } else { 0 }
+        for i in from..o.words.to_u64() {
+            if v.is_empty(v.data[o.at + i]) { return true }
+        }
+        return false
+    }
+    if k == O_CUP { return v.is_empty(v.data[o.at]) && v.is_empty(v.data[o.at + 1]) }
+    false
+}
+
+/// Whether set `s` has exactly one element without enumerating infinite or huge components.
+pub fn Vals.is_singleton(v: Vals, s: u64) -> bool {
+    let k = v.kind(s)
+    if k == O_SET { return v.objs[s >> 3].n == 1 }
+    if k == O_RANGE {
+        let o = v.objs[s >> 3]
+        return int_of(v.data[o.at]) == int_of(v.data[o.at + 1])
+    }
+    if k >= O_NAT { return false }
+    let o = v.objs[s >> 3]
+    if o.mat != 0 { return v.objs[o.mat.to_u64()].n == 1 }
+    if k == O_SUBSET || k == O_SEQSET { return v.is_empty(v.data[o.at]) }
+    if k == O_FCNSET { return v.is_empty(v.data[o.at]) || v.is_singleton(v.data[o.at + 1]) }
+    if k == O_RECSET || k == O_PROD {
+        let from: u64 = if k == O_RECSET { o.words.to_u64() / 2 } else { 0 }
+        for i in from..o.words.to_u64() {
+            if !v.is_singleton(v.data[o.at + i]) { return false }
+        }
+        return true
+    }
+    false
+}
+
 /// Whether the elements can be listed at all.
 pub fn Vals.finite(v: Vals, s: u64) -> bool {
     let k = v.kind(s)
     if k == O_SET || k == O_RANGE { return true }
-    if k >= O_SEQSET { return false }
+    if k >= O_NAT { return false }
     let o = v.objs[s >> 3]
     if o.mat != 0 { return true }
-    let from: u64 = if k == O_RECSET { o.words.to_u64() / 2 } else { 0 }
+    if k == O_SEQSET { return v.is_empty(v.data[o.at]) }
+    if k == O_FCNSET {
+        return v.is_empty(v.data[o.at]) || v.is_empty(v.data[o.at + 1]) || v.is_singleton(v.data[o.at + 1]) || (v.finite(v.data[o.at]) && v.finite(v.data[o.at + 1]))
+    }
+    if k == O_RECSET || k == O_PROD {
+        let from: u64 = if k == O_RECSET { o.words.to_u64() / 2 } else { 0 }
+        for i in from..o.words.to_u64() {
+            if v.is_empty(v.data[o.at + i]) { return true }
+        }
+        for i in from..o.words.to_u64() {
+            if !v.finite(v.data[o.at + i]) { return false }
+        }
+        return true
+    }
     let to = if k == O_DIFF || k == O_CAP { 1 } else { o.words.to_u64() }
-    for i in from..to { if !v.finite(v.data[o.at + i]) { return false } }
+    for i in 0..to { if !v.finite(v.data[o.at + i]) { return false } }
     true
 }
 
@@ -1685,6 +1816,21 @@ pub fn Vals.big_union(mut v: Vals, s0: u64) -> u64 fails { Stop } {
     let n = v.set_len(s)
     if n == 0 { return v.empty_set }
     if n == 1 { return v.set_at(s, 0) }
+    let lazy_u = false
+    for i in 0..n {
+        let p = v.set_at(s, i)
+        let pk = v.kind(p)
+        if !is_set_kind(pk) { return stop(75, "Attempted to take UNION of non-set ${v.show(p)}")? }
+        if pk >= O_SUBSET || (pk == O_RANGE && v.set_len(p) > 65536) { lazy_u = true; break }
+    }
+    if lazy_u {
+        let acc = v.set_at(s, 0)
+        for i in 1..n {
+            let p = v.set_at(s, i)
+            acc = v.mk2(O_CUP, acc, p)
+        }
+        return acc
+    }
     let base = v.tmp.len()
     for i in 0..n {
         let part = v.explicit(v.set_at(s, i))?

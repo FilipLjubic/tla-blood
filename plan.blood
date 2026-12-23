@@ -634,6 +634,7 @@ pub fn Cx.split_and(mut cx: Cx, n: u32, fp: u64, size: u32, of: Act, kind: u8, n
 priv fn Cx.split_in(mut cx: Cx, x: Ir, fp: u64) -> Vec<u32> fails { Stop } {
     let y = cx.ir[x.b.to_u64()]
     if y.lvl != 0 || y.fl & (FL_IMPURE | FL_RAND) != 0 { return [] }
+    if cx.is_in_structural(x.b, fp) { return [] }
     let s = cx.shape_always(x.a, fp)
     if s == NONE { return [] }
     let sh = cx.shapes[s.to_u64()]

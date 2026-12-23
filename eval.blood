@@ -1935,9 +1935,8 @@ priv fn Cx.eval_rest(mut cx: Cx, n: u32, x: Ir, fp: u64) -> u64 fails { Stop } {
         .FcnSet => {
             let a = cx.evals(x.a, fp)?
             let b = cx.evals(x.b, fp)?
-            if b == cx.v.empty_set && cx.v.finite(a) { a = cx.v.explicit(a)? }
-            if a == cx.v.empty_set { return cx.v.one(cx.v.empty_seq) }
-            if b == cx.v.empty_set { return b }
+            if cx.v.is_empty(a) { return cx.v.one(cx.v.empty_seq) }
+            if cx.v.is_empty(b) { return cx.v.empty_set }
             cx.v.mk2(O_FCNSET, a, b)
         }
         .Prod => {
@@ -2167,7 +2166,7 @@ priv fn Cx.described(mut cx: Cx, kind: u8, base: u64, skip: u64) -> u64 fails { 
     for i in base + skip..cx.v.tmp.len() {
         let e = cx.v.tmp[i]
         if !is_set_kind(cx.v.kind(e)) { return err("Expected a set but got ${cx.show(e)}")? }
-        if e == cx.v.empty_set {
+        if cx.v.is_empty(e) {
             cx.v.tmp.truncate(base)
             return cx.v.empty_set
         }
@@ -3248,7 +3247,6 @@ priv fn Cx.is_in(mut cx: Cx, a: u32, b: u32, fp: u64) -> bool fails { Stop } {
     cx.is_in_node(e, b, fp)?
 }
 
-/// Whether `n` (looking through Call/Let/Memo/Loc) leads to a Filter or Cup set description.
 /// Whether set `n`, which could not be made, is one that is only tested for elements: a filter over a set that
 /// has no list, or a union with one. Their parts have to be sound all the same.
 priv fn Cx.unlisted(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
@@ -3274,7 +3272,8 @@ priv fn Cx.unlisted(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
     r
 }
 
-priv fn Cx.is_in_structural(cx: Cx, n: u32, fp: u64) -> bool {
+/// Whether `n` (looking through Call/Let/Memo/Loc) leads to a Filter or Cup set description.
+pub fn Cx.is_in_structural(cx: Cx, n: u32, fp: u64) -> bool {
     let y = cx.ir[n.to_u64()]
     match y.op {
         .Filter | .Cup => true
