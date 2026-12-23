@@ -98,6 +98,7 @@ priv fn Cx.check(mut cx: Cx, a: Args, text: [u8]) -> Report needs { std.sys.Fs }
     cx.cfg = move cfg
     if !a.deadlock { cx.cfg.deadlock = false }
     let root = cx.load(a.spec)?
+    cx.root_mod = root
     let inst = cx.new_inst([], 0, NONE, true)
     cx.root_ctx = cx.ctx_of(inst, root, NONE)?
     cx.check_scope()?
