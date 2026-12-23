@@ -1096,6 +1096,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fails
             r.p.o = 0
         }
     }
+    let odd = Odd.new(r.b, r.p.o, w)
     let i: u64 = 0
     let j: u64 = 0
     while i < r.b.fresh.len() {
@@ -1103,6 +1104,7 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fails
         i = at.0
         j = at.1
         if i >= r.b.fresh.len() { break }
+        if odd.par.len() > 0 && !cx.odd_ones(mut r, mut odd, r.s.parent[first + i].to_u64())? { return false }
         for x in 0..w { r.next[x] = r.s.data[(first + i) * w + x] }
         let c = r.k.needs[(r.b.fresh[i] & 0xffff_ffff) + 2 + j].to_u64()
         j += 1
@@ -1112,28 +1114,50 @@ priv fn Cx.flush(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fails
         if !cx.judge(mut r, c, false)? { return false }
     }
     if r.safety.hit_at < r.p.id { return cx.safety_fail(mut r) }
-    if r.p.o == 0 { return true }
-    let from = r.b.need.len() - r.p.o
-    let left: Vec<u64> = Vec.from_fn(r.p.o, { x => r.b.need[from + x] })
-    r.outside = true
     r.p.o = 0
-    i = 0
-    j = 0
-    while i < left.len() {
-        let at = settle(r.k.ok, r.k.needs, r.s.w, r.b.v[from * w..r.b.v.len()], left, i, j)
-        i = at.0
-        j = at.1
-        if i >= left.len() { break }
-        for x in 0..w { r.next[x] = r.b.v[(from + i) * w + x] }
-        let c = r.k.needs[(left[i] & 0xffff_ffff) + 2 + j].to_u64()
-        j += 1
-        if r.memo && cx.holds_packed(mut r, c) { continue }
-        cx.unpack(mut r)
-        r.under = r.b.par[from + i].to_u64()
-        if !cx.judge(mut r, c, false)? { return false }
+    if odd.par.len() == 0 { return true }
+    cx.odd_ones(mut r, mut odd, INFINITE)?
+}
+
+/// Successors outside the model, in the order of the search, and how far their checks are.
+struct Odd {
+    v: Vec<u64>
+    need: Vec<u64>
+    par: Vec<u32>
+    i: u64
+    j: u64
+}
+
+/// Takes the last `n` places of a batch, which it fills from its end.
+priv fn Odd.new(b: Batch, n: u64, w: u64) -> Odd {
+    let last = b.need.len() - 1
+    Odd { v: Vec.from_fn(n * w, { x => b.v[(last - x / w) * w + x % w] }), need: Vec.from_fn(n, { x => b.need[last - x] }), par: Vec.from_fn(n, { x => b.par[last - x] }), i: 0, j: 0 }
+}
+
+/// Checks those that come from states before `end`. False: a violation was found.
+priv fn Cx.odd_ones(mut cx: Cx, mut r: Run, mut l: Odd, end: u64) -> bool fails { Stop } {
+    let w = r.s.w
+    while l.i < l.par.len() && l.par[l.i].to_u64() < end {
+        let at = settle(r.k.ok, r.k.needs, w, l.v, l.need, l.i, l.j)
+        l.i = at.0
+        l.j = at.1
+        if l.i >= l.par.len() || l.par[l.i].to_u64() >= end { break }
+        for x in 0..w { r.next[x] = l.v[l.i * w + x] }
+        let c = r.k.needs[(l.need[l.i] & 0xffff_ffff) + 2 + l.j].to_u64()
+        l.j += 1
+        r.under = l.par[l.i].to_u64()
+        r.outside = true
+        if !cx.beyond(mut r, c)? { return false }
+        r.outside = false
     }
-    r.outside = false
     true
+}
+
+/// Whether check `c` holds for the state in `next`, which is outside the model.
+pub fn Cx.beyond(mut cx: Cx, mut r: Run, c: u64) -> bool fails { Stop } {
+    if r.k.ok.find(c, r.next) != 0 || r.memo && cx.holds_packed(mut r, c) { return true }
+    cx.unpack(mut r)
+    cx.judge(mut r, c, false)?
 }
 
 // ---------------------------------------------------------------- compiled leaves
@@ -2304,7 +2328,9 @@ pub fn Cx.explore(mut cx: Cx, memo: bool) -> Run needs { std.tasks.Tasks } fails
 
 /// Whether anything looks at how the search goes, or changes something outside of the states.
 priv fn Cx.impure_plan(cx: Cx) -> bool {
-    for all in [cx.plan.next.clone(), cx.plan.invs.clone(), cx.plan.constraints.clone(), cx.plan.act_constraints.clone(), cx.plan.implied.clone()] { for a in all { if cx.ir[a.node.to_u64()].fl & (FL_IMPURE | FL_RAND) != 0 { return true } } }
+    // It prints what differs, but its value is always the same.
+    for f in cx.fns { if f == .AssertEq { return true } }
+    for all in [cx.plan.next.clone(), cx.plan.invs.clone(), cx.plan.constraints.clone(), cx.plan.act_constraints.clone(), cx.plan.implied.clone()] { for a in all { if !cx.steady(a) { return true } } }
     false
 }
 

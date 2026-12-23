@@ -43,6 +43,9 @@ priv const USAGE: str = """
 
     """
 
+/// A round has six pieces for each, and the number of a piece has 16 bits.
+const MOST_WORKERS: u64 = 65535 / 6
+
 priv struct Args {
     cfg: str
     spec: str
@@ -187,7 +190,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fail
     let workers = std.os.cpu_count()
     if a.workers != "auto" {
         let given: Option<u64> = try std.num.parse_u64(a.workers)
-        workers = if given is .Some(n) && n > 0 { n } else { 1 }
+        workers = if given is .Some(n) && n > 0 { if n < MOST_WORKERS { n } else { MOST_WORKERS } } else { 1 }
     }
     let deepest: u32 = 512
     provide { Stack } {

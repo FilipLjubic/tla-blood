@@ -831,7 +831,7 @@ priv fn Cx.prop_part(mut cx: Cx, n: u32, fp: u64, size: u32, outer: u32) fails {
 }
 
 /// Whether doing `a` again comes to the same.
-priv fn Cx.steady(cx: Cx, a: Act) -> bool {
+pub fn Cx.steady(cx: Cx, a: Act) -> bool {
     if a.node == NONE { return true }
     let fl = cx.ir[a.node.to_u64()].fl
     if fl & (FL_IMPURE | FL_RAND) != 0 { return false }

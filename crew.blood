@@ -964,7 +964,8 @@ pub fn Cx.commit(mut cx: Cx, mut r: Run, cut: u64) -> bool needs { std.tasks.Tas
     for h in 0..r.crew.desks.len() { for q in 0..r.crew.desks[h].news.len() { r.crew.made[r.crew.desks[h].news[q].0] = h << 32 | q } }
     r.crew.lap(5)
     let here = std.mem.replace(mut r.p, Pos { id: 0, end: r.crew.until, g: 0, x: 0, j: 0, any: 0, gen: r.crew.gen, gen0: 0, n: 0, o: 0, done: 0, none: 0, summed: 0 })
-    let fine = true
+    // How far the successors outside the model in `extra` are checked.
+    let e: u64 = 0
     for i in 0..r.crew.count {
         let (d, m) = (r.crew.made[i] >> 32, r.crew.made[i] & 0xffff_ffff)
         let (o, q) = (r.crew.at[i] >> 32, r.crew.at[i] & 0xffff_ffff)
@@ -984,8 +985,10 @@ pub fn Cx.commit(mut cx: Cx, mut r: Run, cut: u64) -> bool needs { std.tasks.Tas
         }
         r.p.gen += gen
         r.p.id = (if r.crew.hands[o].pieces[q].1.to < cut { r.crew.hands[o].pieces[q].1.to } else { cut }) - 1
+        let y: u64 = 0
         for z in 0..r.crew.desks[d].news[m].1.open.len() {
             let (at, j) = r.crew.desks[d].news[m].1.open[z]
+            if !cx.odd_ones_of(mut r, o, q, d, m, mut y, mut e, r.s.parent[first + at].to_u64())? { return false }
             for x in 0..w { r.next[x] = r.s.data[(first + at) * w + x] }
             let c = r.k.needs[(r.crew.desks[d].news[m].1.need[at] & 0xffff_ffff) + 2 + j].to_u64()
             if r.k.ok.find(c, r.next) != 0 || cx.holds_packed(mut r, c) { continue }
@@ -993,27 +996,8 @@ pub fn Cx.commit(mut cx: Cx, mut r: Run, cut: u64) -> bool needs { std.tasks.Tas
             r.under = r.s.parent[first + at].to_u64()
             if !cx.judge(mut r, c, false)? { return false }
         }
-        r.outside = true
-        for z in 0..r.crew.desks[d].news[m].1.oopen.len() {
-            let (at, j) = r.crew.desks[d].news[m].1.oopen[z]
-            if r.crew.hands[o].pieces[q].1.left.opar[at].to_u64() >= cut { break }
-            for x in 0..w { r.next[x] = r.crew.hands[o].pieces[q].1.left.ov[at * w + x] }
-            let c = r.k.needs[(r.crew.hands[o].pieces[q].1.left.oneed[at] & 0xffff_ffff) + 2 + j].to_u64()
-            r.under = r.crew.hands[o].pieces[q].1.left.opar[at].to_u64()
-            if !cx.beyond(mut r, c)? { return false }
-        }
-        r.outside = false
+        if !cx.odd_ones_of(mut r, o, q, d, m, mut y, mut e, r.p.id + 1)? { return false }
     }
-    r.outside = true
-    for at in 0..r.crew.extra.oneed.len() {
-        let list = r.crew.extra.oneed[at] & 0xffff_ffff
-        for j in 0..r.k.needs[list].to_u64() {
-            for x in 0..w { r.next[x] = r.crew.extra.ov[at * w + x] }
-            r.under = r.crew.extra.opar[at].to_u64()
-            if !cx.beyond(mut r, r.k.needs[list + 2 + j].to_u64())? { return false }
-        }
-    }
-    r.outside = false
     // What the state that was cut off has generated so far.
     let done = r.p.gen
     let part = here.gen - r.crew.gen
@@ -1023,12 +1007,33 @@ pub fn Cx.commit(mut cx: Cx, mut r: Run, cut: u64) -> bool needs { std.tasks.Tas
     r.p.end = r.crew.until
     r.cur = INFINITE
     r.crew.lap(6)
-    fine
+    true
 }
 
-/// Whether check `c` holds for the state in `next`, which is outside the model.
-priv fn Cx.beyond(mut cx: Cx, mut r: Run, c: u64) -> bool fails { Stop } {
-    if r.k.ok.find(c, r.next) != 0 || cx.holds_packed(mut r, c) { return true }
-    cx.unpack(mut r)
-    cx.judge(mut r, c, false)?
+/// Checks the successors outside the model that come from states before `end`, in the order of the search: those
+/// left open in piece `q` of worker `o`, from `y` on, and those in `extra`, from `e` on. False: a violation was found.
+priv fn Cx.odd_ones_of(mut cx: Cx, mut r: Run, o: u64, q: u64, d: u64, m: u64, mut y: u64, mut e: u64, end: u64) -> bool fails { Stop } {
+    let w = r.s.w
+    loop {
+        let mine = if y < r.crew.desks[d].news[m].1.oopen.len() { r.crew.hands[o].pieces[q].1.left.opar[r.crew.desks[d].news[m].1.oopen[y].0].to_u64() } else { INFINITE }
+        let more = if e < r.crew.extra.opar.len() { r.crew.extra.opar[e].to_u64() } else { INFINITE }
+        if mine >= end && more >= end { return true }
+        r.outside = true
+        if mine < more {
+            let (at, j) = r.crew.desks[d].news[m].1.oopen[y]
+            for x in 0..w { r.next[x] = r.crew.hands[o].pieces[q].1.left.ov[at * w + x] }
+            r.under = mine
+            if !cx.beyond(mut r, r.k.needs[(r.crew.hands[o].pieces[q].1.left.oneed[at] & 0xffff_ffff) + 2 + j].to_u64())? { return false }
+            y += 1
+        } else {
+            let list = r.crew.extra.oneed[e] & 0xffff_ffff
+            for j in 0..r.k.needs[list].to_u64() {
+                for x in 0..w { r.next[x] = r.crew.extra.ov[e * w + x] }
+                r.under = more
+                if !cx.beyond(mut r, r.k.needs[list + 2 + j].to_u64())? { return false }
+            }
+            e += 1
+        }
+        r.outside = false
+    }
 }
