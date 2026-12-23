@@ -853,7 +853,7 @@ priv fn Cx.target_let(cx: Cx, n: u32, fp: u64, mut lets: Vec<(u32, u32)>) -> u32
 /// The variable that `n` stands for on the left of an assignment, or NONE.
 pub fn Cx.target(cx: Cx, n: u32, fp: u64) -> u32 {
     let l = cx.ir[n.to_u64()]
-    if l.op == .VarP || cx.init && l.op == .Var { return l.a }
+    if l.op == (if cx.init { I.Var } else { I.VarP }) { return l.a }
     if l.op == .Prime && l.b != 0 && cx.sink == SINK_ANY { return cx.vars.len().to_u32() + l.b - 1 }
     if l.op == .Prime && l.c != 0 {
         let (y, f) = (cx.ir[l.a.to_u64()], fp)

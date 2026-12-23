@@ -195,6 +195,7 @@ pub fn Cx.unchanged(mut cx: Cx, n: u32, fp: u64) -> bool fails { Stop } {
     let x = cx.ir[n.to_u64()]
     let about = x.fl & FL_PARAM != 0
     if x.lvl == 0 && !about { return true }
+    if cx.init { return err("Attempted to evaluate UNCHANGED where no next state is available.")? }
     if x.op == .Tuple {
         let a = cx.alts()
         for i in 0..x.b.to_u64() {

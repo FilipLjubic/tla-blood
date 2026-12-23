@@ -1685,6 +1685,8 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
     let pairs: Vec<u32> = []
     let kids: Vec<u32> = []
     let rec_ops: Vec<u32> = []
+    // To TLC, LET is about the state as soon as one of its definitions is, used or not.
+    let about = false
     for i in 0..x.b {
         let d = cx.ast.extra[(x.a + i).to_u64()]
         let (name, body, inst, fcn, selfref, is_rec) = (cx.ast.defs[d.to_u64()].name, cx.ast.defs[d.to_u64()].body, cx.ast.defs[d.to_u64()].inst, cx.ast.defs[d.to_u64()].fcn, cx.ast.defs[d.to_u64()].selfref, cx.ast.defs[d.to_u64()].recursive)
@@ -1703,11 +1705,13 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
                 for ro in rec_ops { cx.ops[ro.to_u64()].scope = inner }
             }
             if fcn { cx.fcn_params(op, d) }
+            if cx.ast_level(body, cx.ctxs[cx.cur.to_u64()].module, 0) > 0 { about = true }
             continue
         }
         let e = cx.lower(body, inner)?
         let k = cx.ir[e.to_u64()]
         if k.lvl >= 2 || k.fl & FL_PRIME != 0 {
+            if k.lvl > 0 { about = true }
             inner = cx.push_scope(inner, name, S_SUB, k.lvl, body, cx.cur, 0, inner)
         } else if k.fl & FL_FOLD != 0 {
             cx.wrap(e)
@@ -1722,12 +1726,13 @@ priv fn Cx.lower_let(mut cx: Cx, x: Node, s: u32) -> u32 fails { Stop } {
         }
     }
     let body = cx.lower(x.c, inner)?
-    if pairs.len() == 0 { return body }
+    about = about && cx.ir[body.to_u64()].lvl == 0
+    if pairs.len() == 0 && !about { return body }
     let base = cx.kids.len()
     for k in kids { cx.kids.push(k) }
     cx.kids.push(body)
     let at = cx.xlist(pairs)
-    cx.done(.Let, at, pairs.len().to_u32() / 2, body, base, 0, 0)
+    cx.done(.Let, at, pairs.len().to_u32() / 2, body, base, if about { 1 } else { 0 }, 0)
 }
 
 priv fn Cx.product(mut cx: Cx, sets: [u32]) -> u32 {

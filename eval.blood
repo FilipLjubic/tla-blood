@@ -3589,11 +3589,14 @@ priv fn Cx.blind_r(mut cx: Cx) -> u64 {
     cx.v.set_err(BLIND, "")
 }
 
+priv const NO_NEXT: str = "Attempted to evaluate a primed expression where no next state is available (the expression is not a state-level expression)."
+
 /// Value of a variable in the current or the next state.
 @overflow(wrap)
 priv fn Cx.var_value_r(mut cx: Cx, v: u64, next: bool) -> u64 {
     if cx.init || (next && !cx.given) {
         if cx.blind { return cx.blind_r() }
+        if next && cx.init { return cx.v.set_err(75, NO_NEXT) }
         let x = cx.nxt[v]
         if cx.tests.on { cx.tests.look(v) }
         if x == UNDEF {
