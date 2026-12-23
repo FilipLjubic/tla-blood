@@ -1885,7 +1885,8 @@ pub fn Cx.ready(mut cx: Cx, o: u32) fails { Stop } {
     cx.ops[o.to_u64()].fl = (b.fl & (FL_IMPURE | FL_PRIME | FL_RAND)) | rec
     // Locals of the defining frame stay free in the operator.
     cx.ops[o.to_u64()].low = if low <= own { low } else { NONE }
-    cx.ops[o.to_u64()].memo = !ext && b.lvl == 0 && op.nparams > 0 && low > own && b.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && (rec != 0 || cx.heavy(body))
+    let is_inline_rec = op.def != NONE && cx.ast.defs[op.def.to_u64()].recursive && op.ctx != NONE && cx.insts[cx.ctxs[op.ctx.to_u64()].inst.to_u64()].inline
+    cx.ops[o.to_u64()].memo = !is_inline_rec && !ext && b.lvl == 0 && op.nparams > 0 && low > own && b.fl & (FL_IMPURE | FL_PRIME | FL_RAND) == 0 && (rec != 0 || cx.heavy(body))
     cx.ops[o.to_u64()].state = 2
     cx.restore(saved)
 }
@@ -1929,6 +1930,8 @@ priv fn Cx.declared_cycle(cx: Cx, o: u32) -> bool {
 priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { Stop } {
     let op0 = cx.ops[o.to_u64()]
     let selfref = op0.def != NONE && cx.ast.defs[op0.def.to_u64()].fcn && cx.ast.defs[op0.def.to_u64()].selfref
+    let is_rec_def = op0.def != NONE && cx.ast.defs[op0.def.to_u64()].recursive
+    let no_inline = selfref || is_rec_def
     if selfref && op0.nparams == 0 { cx.fcn_params(o, op0.def) }
     let nparams = cx.ops[o.to_u64()].nparams
     if selfref && args.len() == 0 {
@@ -1955,9 +1958,10 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
         return stop(150, "$what takes $nparams arguments, not ${args.len()} (${cx.at(n)})")?
     }
     let forced = op0.ctx != NONE && op0.native == NONE && cx.insts[cx.ctxs[op0.ctx.to_u64()].inst.to_u64()].inline
-    if !forced || selfref { cx.ready(o)? }
+    if forced && is_rec_def && op0.state == 0 { cx.ops[o.to_u64()].frame = cx.flevel }
+    if !forced || no_inline { cx.ready(o)? }
     let op = cx.ops[o.to_u64()]
-    if op.state == 1 && !forced {
+    if op.state == 1 && (!forced || no_inline) {
         if !cx.declared_cycle(o) { return stop(150, "Unknown operator: `${cx.name(cx.ast.defs[op.def.to_u64()].name)}' (${cx.at(n)})")? }
         cx.ops[o.to_u64()].fl = cx.ops[o.to_u64()].fl | FL_REC
         for idx in 0..cx.ready_stack.len() {
@@ -1967,13 +1971,13 @@ priv fn Cx.call_op(mut cx: Cx, o: u32, args: Vec<Arg>, n: u32) -> u32 fails { St
             }
         }
     }
-    if (forced && !selfref) || op.fl & FL_PRIME != 0 || (op.state == 2 && op.lvl >= 2) { return cx.expand(o, args)? }
+    if (forced && !no_inline) || op.fl & FL_PRIME != 0 || (op.state == 2 && op.lvl >= 2) { return cx.expand(o, args)? }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Memo { return op.body }
     if op.nparams == 0 && op.state == 2 && cx.ir[op.body.to_u64()].op == .Const { return op.body }
     let list: Vec<u32> = []
     let kids: Vec<u32> = []
     let primed = false
-    list.push(if op.scope == NONE { 0 } else { cx.flevel - op.frame + 1 })
+    list.push(if op.scope == NONE && !(forced && is_rec_def) { 0 } else { cx.flevel - op.frame + 1 })
     for i in 0..args.len() {
         let a = args[i]
         let isop = if op.native != NONE { cx.natives[op.native.to_u64()].2 >> i.to_u32() & 1 == 1 } else if op.lam != NONE || selfref { false } else { cx.ast.defs[op.def.to_u64()].params[i].arity > 0 }
