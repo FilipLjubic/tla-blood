@@ -121,10 +121,8 @@ pub struct Crew {
     pub workers: u64
     hands: Vec<Hand>
     desks: Vec<Desk>
-    /// How many pieces the round has, how large they are, and where each is: worker << 32 | place there.
+    /// How many pieces the round has, the state after the last, and where each piece is: worker << 32 | place there.
     count: u64
-    each: u64
-    from: u64
     to: u64
     at: Vec<u64>
     made: Vec<u64>
@@ -139,9 +137,9 @@ pub struct Crew {
     pub open: bool
     until: u64
     gen: u64
-    /// States that one worker takes before the next round, after rounds that did not pay.
-    pub calm: u64
-    /// `calm` when it was last needed, and states for each piece in the next round.
+    /// The state that the next round has to wait for, after rounds that did not pay.
+    pub quiet: u64
+    /// How many states it was the last time, and how many each worker takes in the next round.
     rest: u64
     /// Grows whenever the groups of checks or the places of the slots change.
     pub checks: u64
@@ -151,11 +149,15 @@ pub struct Crew {
     /// Nanoseconds in each phase, for `--stats`.
     pub spent: Vec<u64>
     clock: u64
+    /// Nanoseconds one worker takes for a state, when the round began, and the state after the last round.
+    alone: u64
+    began: u64
+    last: u64
 }
 
 pub fn Left.new() -> Left { Left { v: [], lo: [], hi: [], need: [], par: [], rest: [], lots: Vec.from_fn(LOTS, { _ => [] }), ov: [], oneed: [], opar: [] } }
 
-pub fn Crew.new() -> Crew { Crew { workers: 1, hands: [], desks: [], count: 0, each: 1, from: 0, to: 0, at: [], made: [], extra: Left.new(), none: Seen { map: [], asked: 0, had: 0, turn: 0 }, roots: [], tests: [], open: false, until: 0, gen: 0, calm: 0, rest: 0, checks: 1, size: LEAST, rounds: 0, hard: 0, spent: Vec.filled(8, 0), clock: 0 } }
+pub fn Crew.new() -> Crew { Crew { workers: 1, hands: [], desks: [], count: 0, to: 0, at: [], made: [], extra: Left.new(), none: Seen { map: [], asked: 0, had: 0, turn: 0 }, roots: [], tests: [], open: false, until: 0, gen: 0, quiet: 0, rest: 0, checks: 1, size: LEAST, rounds: 0, hard: 0, spent: Vec.filled(8, 0), clock: 0, alone: 0, began: 0, last: 0 } }
 
 priv fn Left.clear(mut l: Left) {
     l.v.clear()
@@ -751,44 +753,66 @@ priv fn split_lot(table: [u64], mut l: Lot, i: u64, exact: bool, about: u64) {
     }
 }
 
-/// Adds a state to its lot. False: it is there.
-priv fn Space.insert(mut s: Space, v: u64, lo: u64, hi: u64) -> bool {
-    let i = (if s.exact { spread(v) } else { place(lo, hi | 1u64 << 32) }) >> 64 - LOT_BITS
-    while s.lots[i].crowded(s.exact, 1) { s.lots[i].grow(s.exact) }
-    let new = if s.exact { insert1(mut s.lots[i].table, v) } else { insert_line(mut s.lots[i].table, lo, hi) }
-    if new { s.lots[i].n += 1 }
-    new
-}
-
 /// `Space.take` with the table in lots.
+@overflow(wrap)
 pub fn Space.take_lots(mut s: Space, mut b: Batch, n: u64) -> u64 {
     let more: u64 = 0
-    for i in 0..n {
-        if !s.insert(if s.exact { b.v[i] } else { 0 }, b.lo[i], b.hi[i]) { continue }
-        for j in 0..s.w { s.data.push(b.v[i * s.w + j]) }
-        s.parent.push(b.par[i])
-        b.fresh.push(b.need[i])
-        if s.nap {
-            s.rest.push(b.rest[2 * i])
-            s.rest.push(b.rest[2 * i + 1])
+    let from: u64 = 0
+    let seen: u64 = 0
+    while from < n {
+        let to = if from + 256 < n { from + 256 } else { n }
+        // As in `fill_lot`: this loop only has the lines brought from memory.
+        for i in from..to {
+            let h = if s.exact { spread(b.v[i]) } else { place(b.lo[i], b.hi[i] | 1u64 << 32) }
+            b.at[i] = h >> 64 - LOT_BITS
+            let t = s.lots[h >> 64 - LOT_BITS].table.view_of()
+            seen = seen ^ t[SPAN * start_of(h << LOT_BITS, t.len / SPAN)]
         }
-        more += 1
+        for i in from..to {
+            let l = b.at[i]
+            while s.lots[l].crowded(s.exact, 1) { s.lots[l].grow(s.exact) }
+            if !(if s.exact { insert1(mut s.lots[l].table, b.v[i]) } else { insert_line(mut s.lots[l].table, b.lo[i], b.hi[i]) }) { continue }
+            s.lots[l].n += 1
+            for j in 0..s.w { s.data.push(b.v[i * s.w + j]) }
+            s.parent.push(b.par[i])
+            b.fresh.push(b.need[i])
+            if s.nap {
+                s.rest.push(b.rest[2 * i])
+                s.rest.push(b.rest[2 * i + 1])
+            }
+            more += 1
+        }
+        from = to
     }
+    let _ = seen.black_box()
     more
 }
 
 // ---------------------------------------------------------------- rounds
 
-/// Chooses the size of the next round after one that got `some` states done, `hard` of them by the main thread.
+/// Chooses the size of the next round after one that got `some` states done, `hard` of them by the main thread;
+/// or lets one worker go on for a while, when that is about as fast.
 priv fn Crew.pace(mut c: Crew, some: u64, hard: u64) {
-    if hard * 4 > some {
-        c.rest = if c.rest == 0 { 256 } else { 2 * c.rest }
-        c.calm = c.rest
+    let took = c.clock - c.began
+    c.last += some
+    if hard * 4 > some || c.alone > 0 && took * 10 > some * c.alone * 9 {
+        c.rest = if c.rest == 0 { 2 * some + 256 } else if c.rest < 1u64 << 40 { 2 * c.rest } else { c.rest }
+        c.quiet = c.last + c.rest
         c.size = LEAST
         return
     }
     c.rest = c.rest / 2
     if hard < ENOUGH { if c.size < MOST { c.size *= 2 } } else if c.size > LEAST { c.size /= 2 }
+}
+
+/// Learns how fast one worker got from the last round to the state `id`.
+priv fn Crew.meet(mut c: Crew, id: u64) {
+    let before = c.clock
+    c.lap(0)
+    c.began = c.clock
+    let some = id - c.last
+    if before > 0 && some >= 256 { c.alone = (c.clock - before) / some }
+    c.last = id
 }
 
 /// Counts the time since the last look at the clock to `phase`.
@@ -820,12 +844,12 @@ priv fn put_by<T: std.Storable>(mut from: Vec<(u64, T)>, mut to: Vec<T>) {
 
 /// Whether the next states can be taken by several workers.
 pub fn Run.many(r: Run) -> bool {
-    r.crew.workers > 1 && r.crew.calm == 0 && r.p.end - r.p.id >= 1024 && r.p.n == 0 && r.p.o == 0 && r.p.g == 0 && r.p.x == 0 && r.p.j == 0
+    r.crew.workers > 1 && r.p.id >= r.crew.quiet && r.p.end - r.p.id >= 1024 && r.p.n == 0 && r.p.o == 0 && r.p.g == 0 && r.p.x == 0 && r.p.j == 0
 }
 
 /// Takes the next states with all workers; answers like `fill`.
 pub fn Cx.round(mut cx: Cx, mut r: Run) -> u8 needs { std.tasks.Tasks } fails { Stop } {
-    r.crew.lap(0)
+    r.crew.meet(r.p.id)
     if r.s.lots.len() == 0 { r.s.split() }
     r.crew.lap(1)
     r.crew.roots = Vec.from_fn(r.insts.len(), { i => if r.direct[i] || r.insts[i].cells != NONE { 0 } else { r.roots[i] } })
@@ -889,7 +913,7 @@ pub fn Cx.round(mut cx: Cx, mut r: Run) -> u8 needs { std.tasks.Tasks } fails { 
                 }
                 if code == GO_FULL || code == GO_DEAD {
                     let fine = cx.commit(mut r, id)?
-                    r.crew.calm = 256
+                    r.crew.quiet = id + 256
                     return if fine { 0 } else { 2 }
                 }
                 what = if code == GO_GROUP { cx.open(mut r)? } else { cx.fill(mut r)? }

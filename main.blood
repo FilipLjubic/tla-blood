@@ -36,7 +36,7 @@ priv const USAGE: str = """
       -config FILE   configuration (default: SPEC.cfg)
       -deadlock      do not report deadlocks
       -json          print the result as one line of JSON
-      -workers N     accepted; the search always runs on one core
+      -workers N     threads for the search, or auto for one per core (default: 1)
       --stats        also print how the search went
       --no-memo      do not reuse what was learned about transitions (slow, for tests)
       -version       print the version

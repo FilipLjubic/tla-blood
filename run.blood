@@ -327,7 +327,7 @@ priv fn Cx.refit(mut cx: Cx, mut r: Run) fails { Stop } {
     if !r.keyed { cx.reindex(mut r) }
     r.cur = INFINITE
     r.crew.checks += 1
-    r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
+    r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 14)
     for c in 0..r.members.len() { let _ = r.k.ok.add(c.to_u32()) }
     // Paths that listed a set do not know of its new chunk, nor does what is known about steps.
     if short {
@@ -742,7 +742,7 @@ priv fn Cx.recluster(mut cx: Cx, mut r: Run, since: u64) {
         for s in 0..cx.ns { sums[to][s] = sums[to][s] | r.checks[i.to_u64()].reads[s] }
     }
     r.crew.checks += 1
-    r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 16)
+    r.k.ok = Spots.new_set(r.s.w == 1, r.s.w == 2, 1 << 14)
     r.k.needs = [0, 0]
     r.lists = Map.new()
     for c in 0..r.members.len() {
@@ -2432,10 +2432,7 @@ priv fn Cx.levels(mut cx: Cx, mut r: Run) -> bool needs { std.tasks.Tasks } fail
                     if r.stale { r.renew() }
                     continue
                 }
-                if r.crew.calm > 0 && r.p.n == 0 {
-                    if r.p.end - r.p.id > r.crew.calm { r.p.end = r.p.id + r.crew.calm }
-                    r.crew.calm = 0
-                }
+                if r.p.id < r.crew.quiet && r.crew.quiet < r.p.end { r.p.end = r.crew.quiet }
             }
             let code = if r.symmetric { gen_sym(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b, mut r.orb) } else if r.s.exact { gen1(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b) } else {
                 gen_n(r.k, r.s.data, cx.cfg.deadlock, mut r.p, mut r.b)
